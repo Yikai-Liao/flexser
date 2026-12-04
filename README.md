@@ -1,6 +1,6 @@
 # Velori
 
-Velori provides C++20 parsing, serialization, and typed deserialization for XML, JSON, TOML, YAML, INI, and dotenv files. The public interface is available through <code>&lt;velori/velori.hpp&gt;</code>. Use the CMake target `velori::velori` to link Google Highway, Expat, and libfyaml.
+Velori provides C++20 parsing, serialization, and typed deserialization for XML, JSON, TOML, YAML, INI, and dotenv files. The public interface is available through <code>&lt;velori/velori.hpp&gt;</code>. Use the CMake target `velori::velori` to link Google Highway (zero external C parser dependencies).
 
 ```cpp
 #include <velori/velori.hpp>
@@ -37,7 +37,7 @@ Supported sequence containers provide `clear`, `push_back`, and const iteration.
 
 ## Format behavior
 
-- XML DOM uses strict XML 1.0 rules by default. Expat handles XML declarations, encoded input and internal DTDs with an expansion budget. External entities remain unloaded. The DOM can preserve comments and whitespace through parse options. Pull and incremental streaming APIs retain their streaming contracts.
+- XML DOM uses strict XML 1.0 rules by default. A native zero-dependency XML 1.0 and internal DTD processor handles XML declarations, encoded input, and entity expansion within a strict expansion budget. External entities remain unloaded. The DOM can preserve comments and whitespace through parse options. Pull and incremental streaming APIs retain their streaming contracts.
 - TOML uses 1.0 table semantics and preserves local dates, local times, local date-times and offset date-times as distinct node kinds.
 - YAML uses the 1.2 Core Schema, with `<<` merges as an extension. A document contains one root and represents mappings with scalar keys. Aliases expand within bounded depth and work limits. Alias cycles are rejected.
 - INI uses inih-style sections, `=` or `:` assignment, full-line `#` and `;` comments, and whitespace-prefixed inline `;`. Velori extends this syntax with dotted sections, quoted keys and escaped strings. The DOM does not implement inih continuation callbacks. [inih](https://github.com/benhoyt/inih)

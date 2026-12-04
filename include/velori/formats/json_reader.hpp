@@ -13,7 +13,6 @@ struct JsonString {
     uint32_t close = 0;
 };
 
-// Borrowed source bytes and lexical facts remain fixed as the cursor advances.
 struct JsonSource {
     std::string_view input;
     bool has_backslash;
@@ -29,7 +28,7 @@ struct JsonSource {
     [[nodiscard]] VELORI_AINLINE bool validate_string(JsonString token, Error& err) const {
         if (!has_backslash) return true;
         const auto raw = bytes(token);
-        if (escape::validate_json_escapes(raw.data(), raw.size())) return true;
+        if (escape::validate_backslash_escapes(raw.data(), raw.size())) return true;
         err = Error{ErrorCode::InvalidEscape, token.open, "invalid JSON string escape"};
         return false;
     }
@@ -37,8 +36,6 @@ struct JsonSource {
 
 template <typename Read>
 [[nodiscard]] Result<void> with_json_scratch(Read read) {
-    // A custom typed container can call a parser from push_back or assignment.
-    // The active cursor's offsets are leased until its entire root is consumed.
     struct Lease {
         JsonScratch& spare = tls_json_scratch();
         JsonScratch active = std::move(spare);
@@ -51,23 +48,26 @@ template <typename Read>
     return read(lease.active);
 }
 
-// Cursor over indexed JSON tokens. Container and member boundaries are consumed
-// here so tape construction, typed reads and skipped values follow the same rules.
 class JsonCursor {
 public:
     JsonCursor(std::string_view input, const uint32_t* first, size_t count,
-               bool has_backslash, uint32_t max_depth)
+               bool has_backslash, uint32_t max_depth) noexcept
         : source_{input, has_backslash}, current_(first), end_(first + count), remaining_depth_(max_depth) {}
 
     [[nodiscard]] const JsonSource& source() const noexcept { return source_; }
-    [[nodiscard]] size_t remaining() const noexcept { return static_cast<size_t>(end_ - current_); }
+    [[nodiscard]] VELORI_AINLINE size_t remaining() const noexcept { return static_cast<size_t>(end_ - current_); }
 
     [[nodiscard]] VELORI_AINLINE bool empty() const noexcept { return current_ == end_; }
     [[nodiscard]] VELORI_AINLINE uint32_t offset() const noexcept { return current_[0]; }
     [[nodiscard]] VELORI_AINLINE char peek() const noexcept { return empty() ? '\0' : source_.input[current_[0]]; }
+    [[nodiscard]] VELORI_AINLINE const uint32_t* raw_tokens() const noexcept { return current_; }
+    VELORI_AINLINE void set_raw_tokens(const uint32_t* p) noexcept { current_ = p; }
+    VELORI_AINLINE void close_raw_tokens(const uint32_t* p) noexcept { current_ = p; ++remaining_depth_; }
+    [[nodiscard]] VELORI_AINLINE uint32_t remaining_depth() const noexcept { return remaining_depth_; }
+    VELORI_AINLINE void restore_one_depth() noexcept { ++remaining_depth_; }
 
     [[nodiscard]] VELORI_AINLINE bool take(char value) noexcept {
-        if (empty() || source_.input[offset()] != value) return false;
+        if (empty() || source_.input[current_[0]] != value) return false;
         ++current_;
         return true;
     }
@@ -99,8 +99,8 @@ public:
     }
 
     [[nodiscard]] VELORI_AINLINE bool member_key(JsonString& key, Error& err) {
-        // The two EOF entries keep this lookahead within the index allocation.
-        if (current_ + 2 >= end_ || source_.input[current_[0]] != '"' || source_.input[current_[2]] != ':') [[unlikely]]
+        const char* const base = source_.input.data();
+        if (current_ + 2 >= end_ || base[current_[0]] != '"' || base[current_[2]] != ':') [[unlikely]]
             return fail(err, ErrorCode::InvalidSyntax, "expected JSON object member");
         key = {current_[0], current_[1]};
         current_ += 3;
@@ -114,12 +114,15 @@ public:
     }
 
     [[nodiscard]] VELORI_AINLINE std::string_view scalar() const noexcept {
+        const char* const base = source_.input.data();
         const uint32_t start = current_[0];
         uint32_t stop = current_[1];
-        while (stop > start && is_json_whitespace(source_.input[stop - 1u])) --stop;
-        return std::string_view(source_.input.data() + start, stop - start);
+        if (stop > start && static_cast<uint8_t>(base[stop - 1u]) <= 0x20u) [[unlikely]] {
+            while (stop > start && is_json_whitespace(base[stop - 1u])) --stop;
+        }
+        return std::string_view(base + start, stop - start);
     }
-    // Advance after the caller has accepted the current unquoted scalar.
+
     VELORI_AINLINE void advance_scalar() noexcept { ++current_; }
 
     template <typename ReadMember>
@@ -139,15 +142,12 @@ private:
     uint32_t remaining_depth_;
 };
 
-// Visit one value in source order. Open initializes an empty container. Close
-// runs after visiting a nonempty container's children. Key and string callbacks validate escapes.
 template <typename Visitor>
 [[nodiscard]] bool walk_json_value(JsonCursor& cursor, Visitor& visitor, Error& err) {
     auto cur = cursor;
     using Container = typename Visitor::Container;
     struct Frame { [[no_unique_address]] Container container; char closer; };
     velori::detail::SmallStack<Frame, 32> stack;
-    // The visitor's value-initialized handle denotes the virtual root.
     Frame frame{};
     for (;;) {
         typename Visitor::Key key{};
@@ -207,8 +207,6 @@ template <typename Visitor>
     return walk_json_value(cur, visitor, err);
 }
 
-// Admit the input once, then require a consumer to read exactly one root.
-// All errors reported by the consumer use offsets in the BOM-stripped input.
 template <typename ReadRoot>
 [[nodiscard]] Result<void> read_json_input(std::string_view input, ParseOptions opts,
                                           JsonScratch& scratch, ReadRoot read_root) {

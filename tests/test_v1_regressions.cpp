@@ -214,12 +214,10 @@ void xml_and_configs() {
     auto attrs = velori::xml::xpath(xml, "//@foo").value();
     check(attrs.size() == 2 && attrs[1].value() == "2", "descendant attributes");
 
-#ifdef VELORI_WITH_EXPAT
     auto dtd = velori::xml::parse(
         R"(<!DOCTYPE r [<!ENTITY % decl "<!ENTITY word 'hello'>"> %decl; <!ATTLIST r tokens NMTOKENS #IMPLIED>]><r tokens="  a   b ">&word;</r>)");
     check(dtd && dtd->root().text() == "hello" && dtd->root().attr("tokens").value() == "a b", "DTD parameter entity and attribute type");
     check(!velori::xml::parse(R"(<!DOCTYPE r [<!ENTITY loop "&loop;">]><r>&loop;</r>)"), "reject recursive entity");
-#endif
 
     auto toml = velori::toml::parse(R"([root.leaf]
 time=2024-02-29T12:34:56Z
@@ -250,15 +248,28 @@ time=2024-02-29T12:34:56Z
     }
 }
 
+namespace {
+struct DirectEndpointCfg {
+    std::string_view host;
+    int port = 0;
+    bool tls = false;
+};
+struct DirectNestedYamlCfg {
+    DirectEndpointCfg upstream;
+    DirectEndpointCfg admin;
+};
+} // namespace
+
 void optimized_parser_paths() {
     using namespace velori;
     for (const auto invalid : {"<r a=>", "<r a=/>", R"(<r a="v"a="w"/>)",
                                R"(<r common01suffix="v" common01suffix="w"/>)"}) {
         check(!xml::parse(invalid), "fused XML tag lexer rejects malformed attributes");
     }
-    auto xml_doc = xml::parse("<r common01a=\"x>y\" common01b='z&#10;\tq'/>");
+    auto xml_doc = xml::parse("<?xml version=\"1.0\" encoding=\"UTF-8\"?><r common01a=\"x>y\" common01b='z&#10;\tq'/>");
     check(xml_doc && xml_doc->root().attr("common01a").value() == "x>y" &&
-          xml_doc->root().attr("common01b").value() == "z\n q", "fused XML tag lexer preserves attribute spans");
+          xml_doc->root().attr("common01b").value() == "z\n q",
+          "fused XML tag lexer preserves attribute spans with XML declaration");
 
     constexpr std::string_view records =
         "host: example.test\r\n"
@@ -271,15 +282,48 @@ void optimized_parser_paths() {
     auto yaml_doc = yaml::parse(records);
     check(yaml_doc && yaml_doc->root()["service"][1]["name"].text() == "db" &&
           yaml_doc->root()["state"].text() == "ready", "plain YAML records followed by a root field");
-#ifdef VELORI_WITH_FYAML
-    Document reference;
-    TapeBuilder tape(reference, Format::Yaml, records.data(), records.size());
-    auto parsed = yaml::detail::EventParser(tape, records).parse();
-    check(parsed && json::write_string(*yaml_doc) == json::write_string(reference),
-          "plain YAML lexer agrees with event parser");
-#endif
     check(!yaml::parse("service:\n  - name: web\n    name: db\n"), "duplicate YAML record key");
     check(!yaml::parse("host: -\n"), "YAML sequence marker cannot be a plain inline scalar");
+
+    constexpr std::string_view nested_yaml =
+        "# Gateway config\n"
+        "upstream: # primary\n"
+        "  host: api.velori.dev\n"
+        "  port: 8443\n"
+        "  tls: true\n"
+        "admin:\n"
+        "  host: 127.0.0.1\n"
+        "  port: 9090\n"
+        "  tls: false\n";
+    auto direct_yaml = from_yaml<DirectNestedYamlCfg>(nested_yaml);
+    check(direct_yaml && direct_yaml->upstream.host == "api.velori.dev" &&
+          direct_yaml->upstream.port == 8443 && direct_yaml->upstream.tls &&
+          direct_yaml->admin.host == "127.0.0.1" && direct_yaml->admin.port == 9090 && !direct_yaml->admin.tls,
+          "direct multi-level YAML serde with comments");
+
+    constexpr std::string_view direct_toml_src = "host = \"edge.velori.dev\"\nport = 443\ntls = true\n";
+    auto direct_toml = from_toml<DirectEndpointCfg>(direct_toml_src);
+    check(direct_toml && direct_toml->host == "edge.velori.dev" && direct_toml->port == 443 && direct_toml->tls,
+          "direct TOML zero-copy serde");
+    auto bad_toml_view = from_toml<Views>("value = \"a\\nb\"\n");
+    check(!bad_toml_view && bad_toml_view.error().code == ErrorCode::UnbufferedEscapeInView,
+          "direct TOML rejects escaped view");
+
+    constexpr std::string_view direct_ini_src = "host = ini.velori.dev\nport = 8080\ntls = true\n";
+    auto direct_ini = from_ini<DirectEndpointCfg>(direct_ini_src);
+    check(direct_ini && direct_ini->host == "ini.velori.dev" && direct_ini->port == 8080 && direct_ini->tls,
+          "direct INI zero-copy serde");
+
+    constexpr std::string_view direct_env_src = "host=env.velori.dev\nport=7070\ntls=true\n";
+    auto direct_env = from_env<DirectEndpointCfg>(direct_env_src);
+    check(direct_env && direct_env->host == "env.velori.dev" && direct_env->port == 7070 && direct_env->tls,
+          "direct ENV zero-copy serde");
+
+    constexpr std::string_view direct_xml_src =
+        "<?xml version=\"1.0\"?><cfg host=\"xml.velori.dev\"><port>6060</port><tls>true</tls></cfg>";
+    auto direct_xml = from_xml<DirectEndpointCfg>(direct_xml_src);
+    check(direct_xml && direct_xml->host == "xml.velori.dev" && direct_xml->port == 6060 && direct_xml->tls,
+          "direct XML zero-copy attribute and child serde");
 
     check(!toml::parse("a = 1\nb = 2\nc = 3\nd = 4\ne = 5\na = 6\n"),
           "indexed TOML table retains keys inserted through its sibling list");

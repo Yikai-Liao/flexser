@@ -7,14 +7,16 @@
 // Portable across macOS, Windows, and Linux on x86_64/x86, ARM64/ARMv7 (NEON/SVE),
 // RISC-V (`RV64GC` Scalar & `RV64GCV` RVV 1.0), and WebAssembly.
 //
-// Core Architecture (`software-design-philosophy`):
-//   - Layer 0 (Core)     : Google Highway SIMD + `CLMulLower` + Shift-DFA
-//                          (`velori::simd`, `velori::utf8`, `velori::num`)
-//   - Layer 1 (Streaming): `velori::xml::PullParser` & `velori::xml::StreamReader`
-//   - Layer 2 (Tape DOM) : Sealed thread-safe 16B `velori::Document`, `velori::Node`,
-//                          `velori::xml::xpath`, and `DocumentBuilder`
-//   - Layer 3 (Serde)    : Zero-Macro C++20 Reflection with `CompileTimeKeyMap<T>`
-//                          O(1) Perfect Hash & Zero-Tape Direct `from_json<T>`!
+// Unified Four-Layer Deep Architecture (`velori::core`):
+//   - L0 Lexical & Scalar Core : `simd_scan.hpp` (`BitsFromMask`, `prefix_xor64`,
+//                                8B SWAR), `numbers.hpp` (`fdiv`-free Eisel-Lemire
+//                                + Radix-100), `escape.hpp` & `utf8_dfa.hpp`
+//   - L1 Staging & Merge Graph : `staging.hpp` (`GenerationKeyTable` O(1) reset +
+//                                `CoreStagingTree` unchecked `TapeNode*` emitter)
+//   - L2 Pull-Cursor Serde     : `serde.hpp` (`ValueCursor` single authority for
+//                                C++20 reflection across DOM & direct cursors)
+//   - L3 Pre-Formatted Writers : `struct_writer.hpp` (`PreFormattedKeys<T, Spec>`)
+//                                & Zero-Dependency Native Format Dialects
 // ============================================================================
 
 #include "core/arena.hpp"
@@ -29,6 +31,8 @@
 #include "core/serde.hpp"
 #include "core/simd_scan.hpp"
 #include "core/small_stack.hpp"
+#include "core/staging.hpp"
+#include "core/struct_writer.hpp"
 #include "core/tape.hpp"
 #include "core/utf8_dfa.hpp"
 
@@ -75,7 +79,7 @@ namespace velori {
     }
     const size_t nl = trimmed.find('\n');
     const std::string_view first_line = trimmed.substr(0, nl);
-    if (first_line == "---") return Format::Yaml;
+    if (first_line == "---" || first_line.starts_with("%YAML") || first_line.starts_with("%TAG")) return Format::Yaml;
     return (first_line.find('=') != std::string_view::npos) ? Format::Toml : Format::Yaml;
 }
 
@@ -90,6 +94,20 @@ namespace detail {
         case Format::Yaml: return yaml::parse_into(doc, src);
         case Format::Ini:  return ini::parse_into(doc, src);
         case Format::Env:  return env::parse_into(doc, src);
+        default: return Error{ErrorCode::InvalidSyntax, 0, "unsupported format"};
+    }
+}
+
+template <typename T>
+[[nodiscard]] Result<T> read_direct_any(std::string_view src, Format fmt, bool forbid_views) {
+    if (fmt == Format::Auto) fmt = detect_format(src);
+    switch (fmt) {
+        case Format::Xml:  return xml::read_direct<T>(src, {}, forbid_views);
+        case Format::Json: return json::read_direct<T>(src, {}, forbid_views);
+        case Format::Toml: return toml::read_direct<T>(src, true, forbid_views);
+        case Format::Yaml: return yaml::read_direct<T>(src, true, forbid_views);
+        case Format::Ini:  return ini::read_direct<T>(src, true, forbid_views);
+        case Format::Env:  return env::read_direct<T>(src, true, forbid_views);
         default: return Error{ErrorCode::InvalidSyntax, 0, "unsupported format"};
     }
 }
@@ -126,118 +144,117 @@ template <typename T>
     return serde::from_node<T>(node);
 }
 
+// ============================================================================
+// Unified Zero-Tape Direct Deserialization Across ALL 6 Formats!
+// ============================================================================
+
 template <typename T>
 [[nodiscard]] Result<T> from_xml(std::string_view src, xml::ParseOptions opts = {}) {
-    auto doc = xml::parse(src, opts);
-    if (!doc) return doc.error();
-    return serde::from_document<T>(std::move(*doc));
+    return xml::read_direct<T>(src, opts, false);
 }
 
-// Breakthrough 1: `from_json<T>` uses Zero-Tape single-pass direct struct deserialization!
+template <typename T>
+[[nodiscard]] Result<void> from_xml_into(std::string_view src, T& out, xml::ParseOptions opts = {}) {
+    return xml::read_direct_into<T>(src, out, opts);
+}
+
 template <typename T>
 [[nodiscard]] Result<T> from_json(std::string_view src, json::ParseOptions opts = {}) {
-    return json::read_direct<T>(src, opts);
+    return json::read_direct<T>(src, opts, false);
 }
 
 template <typename T>
 [[nodiscard]] Result<void> from_json_into(std::string_view src, T& out, json::ParseOptions opts = {}) {
-    return json::read_direct_into<T>(src, out, opts);
+    return json::read_direct_into<T>(src, out, opts, false);
 }
 
 template <typename T>
 [[nodiscard]] Result<T> from_toml(std::string_view src, bool validate_utf8 = true) {
-    auto doc = toml::parse(src, validate_utf8);
-    if (!doc) return doc.error();
-    return serde::from_document<T>(std::move(*doc));
+    return toml::read_direct<T>(src, validate_utf8, false);
+}
+
+template <typename T>
+[[nodiscard]] Result<void> from_toml_into(std::string_view src, T& out, bool validate_utf8 = true) {
+    return toml::read_direct_into<T>(src, out, validate_utf8, false);
 }
 
 template <typename T>
 [[nodiscard]] Result<T> from_yaml(std::string_view src, bool validate_utf8 = true) {
-    auto doc = yaml::parse(src, validate_utf8);
-    if (!doc) return doc.error();
-    return serde::from_document<T>(std::move(*doc));
+    return yaml::read_direct<T>(src, validate_utf8, false);
+}
+
+template <typename T>
+[[nodiscard]] Result<void> from_yaml_into(std::string_view src, T& out, bool validate_utf8 = true) {
+    return yaml::read_direct_into<T>(src, out, validate_utf8, false);
 }
 
 template <typename T>
 [[nodiscard]] Result<T> from_ini(std::string_view src, bool validate_utf8 = true) {
-    auto doc = ini::parse(src, validate_utf8);
-    if (!doc) return doc.error();
-    return serde::from_document<T>(std::move(*doc));
+    return ini::read_direct<T>(src, validate_utf8, false);
+}
+
+template <typename T>
+[[nodiscard]] Result<void> from_ini_into(std::string_view src, T& out, bool validate_utf8 = true) {
+    return ini::read_direct_into<T>(src, out, validate_utf8, false);
 }
 
 template <typename T>
 [[nodiscard]] Result<T> from_env(std::string_view src, bool validate_utf8 = true) {
-    auto doc = env::parse(src, validate_utf8);
-    if (!doc) return doc.error();
-    return serde::from_document<T>(std::move(*doc));
+    return env::read_direct<T>(src, validate_utf8, false);
+}
+
+template <typename T>
+[[nodiscard]] Result<void> from_env_into(std::string_view src, T& out, bool validate_utf8 = true) {
+    return env::read_direct_into<T>(src, out, validate_utf8, false);
 }
 
 template <typename T>
 [[nodiscard]] Result<T> from_str(std::string_view src, Format fmt = Format::Auto) {
-    if (fmt == Format::Json || (fmt == Format::Auto && !num::trim_ascii(src).empty() && detect_format(src) == Format::Json)) {
-        return json::read_direct<T>(src);
-    }
-    auto doc = parse(src, fmt);
-    if (!doc) return doc.error();
-    return serde::from_document<T>(std::move(*doc));
+    return detail::read_direct_any<T>(src, fmt, false);
 }
 
-// Rvalue strings are kept by a temporary Document. The rvalue serde
-// overload rejects every non-empty view into that Document.
+// Rvalue `std::string&&` overloads: also use Zero-Tape Direct Serde while
+// strictly rejecting every non-empty `std::string_view` (`UnbufferedEscapeInView`)!
 template <typename T, typename S>
     requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
 [[nodiscard]] Result<T> from_str(S&& src, Format fmt = Format::Auto) {
-    auto doc = parse(std::forward<S>(src), fmt);
-    if (!doc) return doc.error();
-    return serde::from_document<T>(std::move(*doc));
+    return detail::read_direct_any<T>(std::string_view(src), fmt, true);
 }
 
 template <typename T, typename S>
     requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
 [[nodiscard]] Result<T> from_json(S&& src, json::ParseOptions opts = {}) {
-    auto doc = json::parse(std::forward<S>(src), opts);
-    if (!doc) return doc.error();
-    return serde::from_document<T>(std::move(*doc));
+    return json::read_direct<T>(std::string_view(src), opts, true);
 }
 
 template <typename T, typename S>
     requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
 [[nodiscard]] Result<T> from_xml(S&& src, xml::ParseOptions opts = {}) {
-    auto doc = xml::parse(std::forward<S>(src), opts);
-    if (!doc) return doc.error();
-    return serde::from_document<T>(std::move(*doc));
+    return xml::read_direct<T>(std::string_view(src), opts, true);
 }
 
 template <typename T, typename S>
     requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
 [[nodiscard]] Result<T> from_toml(S&& src, bool validate_utf8 = true) {
-    auto doc = toml::parse(std::forward<S>(src), validate_utf8);
-    if (!doc) return doc.error();
-    return serde::from_document<T>(std::move(*doc));
+    return toml::read_direct<T>(std::string_view(src), validate_utf8, true);
 }
 
 template <typename T, typename S>
     requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
 [[nodiscard]] Result<T> from_yaml(S&& src, bool validate_utf8 = true) {
-    auto doc = yaml::parse(std::forward<S>(src), validate_utf8);
-    if (!doc) return doc.error();
-    return serde::from_document<T>(std::move(*doc));
+    return yaml::read_direct<T>(std::string_view(src), validate_utf8, true);
 }
 
 template <typename T, typename S>
     requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
 [[nodiscard]] Result<T> from_ini(S&& src, bool validate_utf8 = true) {
-    auto doc = ini::parse(std::forward<S>(src), validate_utf8);
-    if (!doc) return doc.error();
-    return serde::from_document<T>(std::move(*doc));
+    return ini::read_direct<T>(std::string_view(src), validate_utf8, true);
 }
 
 template <typename T, typename S>
     requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
 [[nodiscard]] Result<T> from_env(S&& src, bool validate_utf8 = true) {
-    auto doc = env::parse(std::forward<S>(src), validate_utf8);
-    if (!doc) return doc.error();
-    return serde::from_document<T>(std::move(*doc));
+    return env::read_direct<T>(std::string_view(src), validate_utf8, true);
 }
 
 template <typename T>

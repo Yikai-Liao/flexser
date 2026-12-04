@@ -5,7 +5,7 @@
 // core/reflect.hpp — Zero-Macro C++20 Reflection & `CompileTimeKeyMap<T>`
 // ----------------------------------------------------------------------------
 // Supports 0..32 fields on plain C++20 aggregates without registration macros,
-// owns the single authoritative `singularize_xml_tag` rule for XML arrays, and
+// owns the single authoritative `singularize_plural` rule for sequence tags, and
 // generates a `consteval` SplitMix64 zero-collision perfect hash map (`O(1)`
 // key dispatch + 8-byte speculative quoted-key pattern) for every struct `T`.
 // ============================================================================
@@ -129,11 +129,10 @@ template <typename T> inline constexpr bool is_vector_v = is_vector<T>::value;
 template <typename T> struct is_string_map : std::bool_constant<StringMapLike<std::remove_cvref_t<T>>> {};
 template <typename T> inline constexpr bool is_string_map_v = is_string_map<T>::value;
 
-// Single authoritative plural-to-singular tag heuristic shared by XML reader & writer!
-[[nodiscard]] constexpr std::string_view singularize_xml_tag(std::string_view plural) noexcept {
+// Single authoritative plural-to-singular tag heuristic shared by markup readers & writers.
+[[nodiscard]] constexpr std::string_view singularize_plural(std::string_view plural) noexcept {
     if (plural.size() > 3u && plural.ends_with("ies")) {
-        // Cannot synthesize 'y' in a zero-copy string_view without allocation; keep stem only when exact
-        // For lossless round-trip between `to_xml` and `from_xml`, both sides use this exact authority!
+        // Keep stem untouched when singularization would require synthesizing 'y'.
         return plural;
     }
     if (plural.size() > 3u && (plural.ends_with("ses") || plural.ends_with("xes") || plural.ends_with("zes"))) {
@@ -347,13 +346,13 @@ struct CompileTimeKeyMap {
     using Clean = std::remove_cvref_t<T>;
     static constexpr size_t kFields = field_count_v<Clean>;
     static constexpr auto kNames = field_names_v<Clean>;
-    // Also map XML singularized array element names (e.g. `<tool>` -> `tools` field!)
+    // Also map singularized sequence element names (e.g. `tool` -> `tools` field).
     using TupleT = decltype(detail::tie_fields<kFields>(detail::kExternalObj<Clean>.value));
     static constexpr auto kSingularNames = []() constexpr {
         std::array<std::string_view, kFields ? kFields : 1> s{};
         [&]<size_t... Is>(std::index_sequence<Is...>) {
             ((s[Is] = is_vector_v<std::tuple_element_t<Is, TupleT>>
-                          ? singularize_xml_tag(kNames[Is])
+                          ? singularize_plural(kNames[Is])
                           : kNames[Is]), ...);
         }(std::make_index_sequence<kFields>{});
         return s;
@@ -487,8 +486,8 @@ struct CompileTimeKeyMap {
         }
     }
 
-    // Ultra-fast padded lookup when `p + 8 <= buf_end` is guaranteed (used by Direct JSON Reader!)
-    [[nodiscard]] VELORI_AINLINE static int lookup_json_padded(const char* p, size_t len) noexcept {
+    // Ultra-fast padded lookup when `p + 8 <= buf_end` is guaranteed.
+    [[nodiscard]] VELORI_AINLINE static int lookup_padded(const char* p, size_t len) noexcept {
         if constexpr (kFields == 0) {
             (void)p; (void)len;
             return -1;

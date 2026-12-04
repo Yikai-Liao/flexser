@@ -2,16 +2,12 @@
 #pragma once
 
 // ============================================================================
-// core/serde.hpp — O(1) Perfect-Hash DOM Deserializer & Unified Multi-Format
-//                  Reflection Encoder (`from_document`, `from_node`)
+// core/serde.hpp — Unified Pull-Cursor Deserializer (`ValueCursor` + `Node`)
 // ----------------------------------------------------------------------------
-// Resolves all 3 Red-Team Serde findings simultaneously:
-//   1. Replaces linear `O(N_fields)` child/attribute loops with `O(1)`
-//      `CompileTimeKeyMap<T>::lookup` across all 6 formats.
-//   2. Propagates exact `node.byte_offset()` on every `TypeMismatch` error.
-//   3. Provides unified reflection value-unwrapping helpers so XML, JSON, TOML,
-//      YAML, INI, and `.env` serialize directly into `ByteSink` with ZERO
-//      intermediate JSON roundtrips!
+// Single authority for C++20 reflection, container, optional, wrapper (`Attr`,
+// `Text`, `Rename`), and `ViewLifetime` (`ErrorCode::UnbufferedEscapeInView`)
+// deserialization across BOTH materialized `Document`/`Node` trees AND zero-Tape
+// streaming value cursors with zero virtual calls and zero function-pointer tables.
 // ============================================================================
 
 #include "document.hpp"
@@ -20,22 +16,26 @@
 #include "result.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
-#include <vector>
+#include <utility>
 
 namespace velori::serde {
 
 namespace detail {
 
 struct ViewLifetime {
-    // Engaged for a temporary document, with the bytes that outlive it.
+    // Engaged (`has_value()`) when decoding from a transient/rvalue source:
+    //   - `*borrowed` is the caller buffer that outlives the operation (or empty if rvalue!).
     std::optional<std::string_view> borrowed;
 
-    [[nodiscard]] bool allows(std::string_view value) const noexcept {
-        if (!borrowed || value.empty()) return true;
+    [[nodiscard]] VELORI_AINLINE bool allows(std::string_view value, bool in_temp_arena = false) const noexcept {
+        if (!borrowed) return true; // Retained `const Document&` owns both `input` and `arena`!
+        if (in_temp_arena) return false;
+        if (value.empty()) return true;
         const auto base = reinterpret_cast<uintptr_t>(borrowed->data());
         const auto pos = reinterpret_cast<uintptr_t>(value.data());
         return pos >= base && pos - base <= borrowed->size()
@@ -43,52 +43,6 @@ struct ViewLifetime {
     }
 };
 
-[[nodiscard]] inline Error json_scalar_mismatch(size_t offset) {
-    return Error{ErrorCode::TypeMismatch, offset, "JSON scalar does not match target type or range"};
-}
-
-template <typename T>
-[[nodiscard]] VELORI_AINLINE Result<void> decode_json_number(std::string_view value, size_t offset, T& out) {
-    if (num::detail::read_json_number(value, out)) return {};
-    return json_scalar_mismatch(offset);
-}
-
-template <typename T>
-[[nodiscard]] Result<void> decode_json_scalar(NodeKind kind, std::string_view value,
-                                               size_t offset, T& out) {
-    if constexpr (std::same_as<T, bool>) {
-        if (kind == NodeKind::Bool) {
-            out = value == "true";
-            return {};
-        }
-    } else if constexpr (std::is_arithmetic_v<T>) {
-        if (kind == NodeKind::Int || (std::is_floating_point_v<T> && kind == NodeKind::Float))
-            return decode_json_number(value, offset, out);
-    }
-    return json_scalar_mismatch(offset);
-}
-
-template <typename T>
-[[nodiscard]] Result<void> decode_node(Node node, T& out, const ViewLifetime& lifetime);
-
-template <typename T>
-[[nodiscard]] VELORI_AINLINE Result<void> decode_scalar_sv(
-    std::string_view sv, size_t err_offset, T& out, const ViewLifetime& lifetime) {
-    if constexpr (std::same_as<T, std::string_view>) {
-        if (!lifetime.allows(sv))
-            return Error{ErrorCode::UnbufferedEscapeInView, err_offset, "string_view requires a retained Document"};
-        out = sv.empty() ? std::string_view{} : sv;
-        return {};
-    }
-    auto parsed = num::parse_scalar<T>(sv);
-    if (!parsed) [[unlikely]] {
-        return Error{ErrorCode::TypeMismatch, err_offset, "failed to parse scalar field value"};
-    }
-    out = std::move(*parsed);
-    return Result<void>{};
-}
-
-// Unwraps `Rename<Name, Inner>` transparently
 template <typename F>
 constexpr decltype(auto) unwrap_rename(F&& field) noexcept {
     using Clean = std::remove_cvref_t<F>;
@@ -99,230 +53,390 @@ constexpr decltype(auto) unwrap_rename(F&& field) noexcept {
     }
 }
 
-template <typename FieldT>
-[[nodiscard]] inline Result<void> accept_attr_value(
-    std::string_view attr_val, size_t err_offset, FieldT& raw_field, const ViewLifetime& lifetime) {
-    auto& field = unwrap_rename(raw_field);
-    using Clean = std::remove_cvref_t<decltype(field)>;
-    if constexpr (reflect::is_attr_v<Clean>) {
-        using Inner = typename Clean::value_type;
-        if constexpr (reflect::is_optional_v<Inner>) {
-            typename Inner::value_type tmp{};
-            auto r = decode_scalar_sv(attr_val, err_offset, tmp, lifetime);
-            if (!r) return r;
-            field.get() = std::move(tmp);
-            return Result<void>{};
-        } else {
-            return decode_scalar_sv(attr_val, err_offset, field.get(), lifetime);
-        }
-    } else if constexpr (reflect::is_optional_v<Clean>) {
-        using ValT = typename Clean::value_type;
-        if constexpr (!reflect::ReflectableAggregate<ValT> && !reflect::is_vector_v<ValT> && !reflect::is_string_map_v<ValT>) {
-            ValT tmp{};
-            auto r = decode_scalar_sv(attr_val, err_offset, tmp, lifetime);
-            if (!r) return r;
-            field = std::move(tmp);
-        }
-        return Result<void>{};
-    } else if constexpr (!reflect::is_text_v<Clean> && !reflect::ReflectableAggregate<Clean> &&
-                         !reflect::is_vector_v<Clean> && !reflect::is_string_map_v<Clean>) {
-        return decode_scalar_sv(attr_val, err_offset, field, lifetime);
+template <typename F>
+constexpr decltype(auto) unwrap_all(F&& field) noexcept {
+    using Clean = std::remove_cvref_t<F>;
+    if constexpr (reflect::is_rename_v<Clean> || reflect::is_attr_v<Clean> || reflect::is_text_v<Clean>) {
+        return unwrap_all(field.get());
     } else {
-        return Result<void>{};
-    }
-}
-
-template <typename FieldT>
-[[nodiscard]] inline Result<void> accept_child_node(
-    Node child, std::string_view field_wire_name, FieldT& raw_field, const ViewLifetime& lifetime) {
-    auto& field = unwrap_rename(raw_field);
-    using Clean = std::remove_cvref_t<decltype(field)>;
-    if constexpr (reflect::is_attr_v<Clean>) {
-        // Non-XML formats (`JSON`, `TOML`, `YAML`, `INI`, `.env`) represent `Attr<T>` as regular keys!
-        return decode_node(child, field.get(), lifetime);
-    } else if constexpr (reflect::is_text_v<Clean>) {
-        return decode_node(child, field.get(), lifetime);
-    } else if constexpr (reflect::is_vector_v<Clean>) {
-        using ElemT = typename Clean::value_type;
-        if (!child.is_element()) return decode_node(child, field, lifetime);
-        // In XML, either `<tools><tool/><tool/></tools>` (wrapper element) OR repeated `<tools/>` / `<tool/>`!
-        const std::string_view cname = child.name();
-        const std::string_view sing = reflect::singularize_xml_tag(field_wire_name);
-        if (child.is_element() && velori::detail::fast_eq(cname, field_wire_name) && sing != field_wire_name) {
-            // Check if wrapper element containing singular children
-            Node fc = child.first_child();
-            while (fc && fc.kind() != NodeKind::Element) fc = fc.next_sibling();
-            if (fc && velori::detail::fast_eq(fc.name(), sing)) {
-                for (Node it = child.first_child(); it; it = it.next_sibling()) {
-                    if (it.kind() != NodeKind::Element) continue;
-                    ElemT elem{};
-                    auto r = decode_node(it, elem, lifetime);
-                    if (!r) return r;
-                    field.push_back(std::move(elem));
-                }
-                return Result<void>{};
-            }
-            if (!fc && !child.has_attrs() && child.text().empty()) {
-                return Result<void>{}; // Empty `<tools/>` wrapper
-            }
-        }
-        ElemT elem{};
-        auto r = decode_node(child, elem, lifetime);
-        if (!r) return r;
-        field.push_back(std::move(elem));
-        return Result<void>{};
-    } else {
-        return decode_node(child, field, lifetime);
+        return (std::forward<F>(field));
     }
 }
 
 template <typename T>
-[[nodiscard]] Result<void> decode_node(Node node, T& out, const ViewLifetime& lifetime) {
-    using Clean = std::remove_cvref_t<T>;
-    if constexpr (reflect::is_rename_v<Clean> || reflect::is_attr_v<Clean> || reflect::is_text_v<Clean>) {
-        return decode_node(node, out.get(), lifetime);
-    }
-    if (!node || node.is_null()) {
-        if constexpr (reflect::is_optional_v<Clean>) {
-            out.reset();
-            return {};
-        }
-        return Error{node && node.format() == Format::Json ? ErrorCode::TypeMismatch : ErrorCode::MissingField,
-                     node.byte_offset(), "unexpected null or missing node"};
-    }
+[[nodiscard]] VELORI_AINLINE bool decode_strict_number(std::string_view value, size_t offset, T& out, Error& err) {
+    if (num::detail::read_strict_number(value, out)) return true;
+    err = Error{ErrorCode::TypeMismatch, offset, "numeric scalar does not match target type or range"};
+    return false;
+}
 
-    if constexpr (reflect::is_rename_v<Clean> || reflect::is_attr_v<Clean> || reflect::is_text_v<Clean>) {
-        return {};
+template <typename T>
+[[nodiscard]] VELORI_AINLINE bool decode_scalar_leaf(
+    NodeKind kind, std::string_view sv, bool temp_buf, size_t err_offset,
+    bool strict_types, T& raw_out, const ViewLifetime& lifetime, Error& err) {
+    auto& out = unwrap_all(raw_out);
+    using Clean = std::remove_cvref_t<decltype(out)>;
+
+    if constexpr (reflect::is_optional_v<Clean>) {
+        if (kind == NodeKind::Null) { out.reset(); return true; }
+        typename Clean::value_type inner{};
+        if (!decode_scalar_leaf(kind, sv, temp_buf, err_offset, strict_types, inner, lifetime, err)) return false;
+        out = std::move(inner);
+        return true;
+    } else if constexpr (std::same_as<Clean, std::string_view>) {
+        if (strict_types && kind != NodeKind::String && kind != NodeKind::Text && kind != NodeKind::CData) {
+            err = Error{ErrorCode::TypeMismatch, err_offset, "expected string scalar"};
+            return false;
+        }
+        if (!lifetime.allows(sv, temp_buf)) {
+            err = Error{ErrorCode::UnbufferedEscapeInView, err_offset, "string_view requires a retained Document"};
+            return false;
+        }
+        out = sv.empty() ? std::string_view{} : sv;
+        return true;
+    } else if constexpr (std::same_as<Clean, std::string>) {
+        if (strict_types && kind != NodeKind::String && kind != NodeKind::Text && kind != NodeKind::CData) {
+            err = Error{ErrorCode::TypeMismatch, err_offset, "expected string scalar"};
+            return false;
+        }
+        out.assign(sv.data(), sv.size());
+        return true;
+    } else if constexpr (std::same_as<Clean, bool>) {
+        if (strict_types) {
+            if (kind != NodeKind::Bool) {
+                err = Error{ErrorCode::TypeMismatch, err_offset, "expected boolean scalar"};
+                return false;
+            }
+            out = (sv == "true");
+            return true;
+        }
+        const auto parsed = num::parse_bool(sv);
+        if (!parsed) {
+            err = Error{ErrorCode::TypeMismatch, err_offset, "failed to parse boolean field"};
+            return false;
+        }
+        out = *parsed;
+        return true;
+    } else if constexpr (std::is_arithmetic_v<Clean>) {
+        if (strict_types) {
+            if (kind != NodeKind::Int && !(std::is_floating_point_v<Clean> && kind == NodeKind::Float)) {
+                err = Error{ErrorCode::TypeMismatch, err_offset, "numeric kind mismatch"};
+                return false;
+            }
+            return decode_strict_number(sv, err_offset, out, err);
+        }
+        const auto parsed = num::parse_scalar<Clean>(sv);
+        if (!parsed) {
+            err = Error{ErrorCode::TypeMismatch, err_offset, "failed to parse scalar field value"};
+            return false;
+        }
+        out = *parsed;
+        return true;
+    } else {
+        err = Error{ErrorCode::TypeMismatch, err_offset, "unsupported scalar target"};
+        return false;
+    }
+}
+
+template <typename FieldT>
+[[nodiscard]] VELORI_AINLINE bool accept_attr_kv(
+    std::string_view attr_val, bool temp_buf, size_t err_offset,
+    FieldT& raw_field, const ViewLifetime& lifetime, Error& err) {
+    auto& field = unwrap_rename(raw_field);
+    using Clean = std::remove_cvref_t<decltype(field)>;
+    if constexpr (reflect::is_attr_v<Clean>) {
+        return decode_scalar_leaf(NodeKind::String, attr_val, temp_buf, err_offset, false, field.get(), lifetime, err);
+    } else if constexpr (!reflect::is_text_v<Clean> && !reflect::ReflectableAggregate<Clean> &&
+                         !reflect::is_vector_v<Clean> && !reflect::is_string_map_v<Clean>) {
+        return decode_scalar_leaf(NodeKind::String, attr_val, temp_buf, err_offset, false, field, lifetime, err);
+    } else {
+        return true;
+    }
+}
+
+template <typename Cursor, typename T>
+[[nodiscard]] bool decode_cursor(Cursor& cur, T& raw_out, const ViewLifetime& lifetime, Error& err);
+
+template <typename Cursor, typename FieldT>
+[[nodiscard]] bool decode_member_field(
+    Cursor& child_cur, std::string_view field_wire_name,
+    FieldT& raw_field, const ViewLifetime& lifetime, Error& err) {
+    auto& field = unwrap_rename(raw_field);
+    using Clean = std::remove_cvref_t<decltype(field)>;
+    if constexpr (reflect::is_attr_v<Clean> || reflect::is_text_v<Clean>) {
+        return decode_cursor(child_cur, field.get(), lifetime, err);
+    } else if constexpr (reflect::is_vector_v<Clean> && Cursor::kPluralizeTags) {
+        using ElemT = typename Clean::value_type;
+        return child_cur.read_plural_or_single(field_wire_name, err, [&](auto& item_cur) -> bool {
+            ElemT elem{};
+            if (!decode_cursor(item_cur, elem, lifetime, err)) return false;
+            field.push_back(std::move(elem));
+            return true;
+        });
+    } else if constexpr (reflect::is_vector_v<Clean>) {
+        return decode_cursor(child_cur, field, lifetime, err);
+    } else {
+        return decode_cursor(child_cur, field, lifetime, err);
+    }
+}
+
+template <typename Cursor, typename T>
+[[nodiscard]] bool decode_cursor(Cursor& cur, T& raw_out, const ViewLifetime& lifetime, Error& err) {
+    auto& out = unwrap_rename(raw_out);
+    using Clean = std::remove_cvref_t<decltype(out)>;
+
+    if constexpr (reflect::is_attr_v<Clean> || reflect::is_text_v<Clean>) {
+        return decode_cursor(cur, out.get(), lifetime, err);
+    } else if (cur.is_null()) {
+        if constexpr (reflect::is_optional_v<Clean>) {
+            cur.consume_null();
+            out.reset();
+            return true;
+        } else {
+            err = Error{cur.strict_types() ? ErrorCode::TypeMismatch : ErrorCode::MissingField,
+                        cur.offset(), "unexpected null or missing node"};
+            return false;
+        }
     } else if constexpr (reflect::is_optional_v<Clean>) {
         typename Clean::value_type inner{};
-        auto r = decode_node(node, inner, lifetime);
-        if (!r) return r;
+        if (!decode_cursor(cur, inner, lifetime, err)) return false;
         out = std::move(inner);
-        return Result<void>{};
-    } else if constexpr (reflect::is_vector_v<Clean>) {
+        return true;
+    } else if constexpr (reflect::SequenceContainerLike<Clean>) {
         using ElemT = typename Clean::value_type;
-        if (!node.is_array() && !node.is_element())
-            return Error{ErrorCode::TypeMismatch, node.byte_offset(), "expected sequence"};
+        if (!cur.check_sequence(err)) return false;
         out.clear();
-        for (Node c = node.first_child(); c; c = c.next_sibling()) {
-            if (node.kind() == NodeKind::Element && c.kind() != NodeKind::Element) continue;
+        return cur.for_each_element(err, [&](auto& elem_cur) -> bool {
             ElemT elem{};
-            auto r = decode_node(c, elem, lifetime);
-            if (!r) return r;
+            if (!decode_cursor(elem_cur, elem, lifetime, err)) return false;
             out.push_back(std::move(elem));
-        }
-        return Result<void>{};
-    } else if constexpr (reflect::is_string_map_v<Clean>) {
+            return true;
+        });
+    } else if constexpr (reflect::StringMapLike<Clean>) {
         using MappedT = typename Clean::mapped_type;
         using KeyT = typename Clean::key_type;
-        if (!node.is_object() && !node.is_element())
-            return Error{ErrorCode::TypeMismatch, node.byte_offset(), "expected mapping"};
-        auto insert = [&](std::string_view key, MappedT&& value) -> Result<void> {
-            if constexpr (std::same_as<KeyT, std::string_view>) {
-                if (!lifetime.allows(key))
-                    return Error{ErrorCode::UnbufferedEscapeInView, node.byte_offset(), "key view requires a retained Document"};
-            }
-            out[KeyT(key.empty() ? std::string_view{} : key)] = std::move(value);
-            return {};
-        };
+        if (!cur.check_mapping(err)) return false;
+        const size_t map_off = cur.offset();
         out.clear();
-        if (node.has_attrs()) {
-            for (Attribute a : node.attributes()) {
-                MappedT v{};
-                if constexpr (reflect::ReflectableAggregate<MappedT> || reflect::is_vector_v<MappedT> || reflect::is_string_map_v<MappedT>) {
-                    return Error{ErrorCode::TypeMismatch, node.byte_offset(), "cannot decode attribute into composite map value"};
-                } else {
-                    auto r = decode_scalar_sv(a.value(), node.byte_offset(), v, lifetime);
-                    if (!r) return r;
-                    if (auto r = insert(a.name(), std::move(v)); !r) return r;
+
+        auto insert_kv = [&](std::string_view k, bool k_temp, size_t koff, MappedT&& val) -> bool {
+            if constexpr (std::same_as<KeyT, std::string_view>) {
+                if (!lifetime.allows(k, k_temp)) {
+                    err = Error{ErrorCode::UnbufferedEscapeInView, koff, "key view requires a retained Document"};
+                    return false;
                 }
             }
-        }
-        for (Node c = node.first_child(); c; c = c.next_sibling()) {
-            if (node.is_element() && c.name().empty()) continue;
-            MappedT v{};
-            auto r = decode_node(c, v, lifetime);
-            if (!r) return r;
-            if (auto r = insert(c.name(), std::move(v)); !r) return r;
-        }
-        return Result<void>{};
-    } else if constexpr (reflect::ReflectableAggregate<Clean>) {
-        if (!node.is_object() && !node.is_element())
-            return Error{ErrorCode::TypeMismatch, node.byte_offset(), "expected object"};
-        using KeyMap = reflect::CompileTimeKeyMap<Clean>;
-        const size_t node_off = node.byte_offset();
+            out[KeyT(k.empty() ? std::string_view{} : k)] = std::move(val);
+            return true;
+        };
 
-        // Clear any vector fields up front in case `out` had pre-populated defaults
+        if constexpr (Cursor::kHasAttributes) {
+            const bool attr_ok = cur.for_each_attribute(err, [&](std::string_view k, std::string_view v, bool temp, size_t off) -> bool {
+                if constexpr (reflect::ReflectableAggregate<MappedT> || reflect::is_vector_v<MappedT> || reflect::is_string_map_v<MappedT>) {
+                    err = Error{ErrorCode::TypeMismatch, off, "cannot decode attribute into composite map value"};
+                    return false;
+                } else {
+                    MappedT mv{};
+                    return decode_scalar_leaf(NodeKind::String, v, temp, off, false, mv, lifetime, err) &&
+                           insert_kv(k, temp, off, std::move(mv));
+                }
+            });
+            if (!attr_ok) return false;
+        }
+
+        return cur.for_each_member(
+            err,
+            [&](std::string_view k, bool k_temp, size_t koff, auto& val_cur) -> bool {
+                MappedT mv{};
+                return decode_cursor(val_cur, mv, lifetime, err) &&
+                       insert_kv(k, k_temp, koff ? koff : map_off, std::move(mv));
+            },
+            [](std::string_view, bool, size_t) noexcept { return true; });
+    } else if constexpr (reflect::ReflectableAggregate<Clean>) {
+        if (!cur.check_mapping(err)) return false;
+        using KeyMap = reflect::CompileTimeKeyMap<Clean>;
+        const size_t obj_off = cur.offset();
+
         reflect::for_each_field(out, [](std::string_view, auto& f, auto) {
             auto& uf = unwrap_rename(f);
-            if constexpr (reflect::is_vector_v<std::remove_cvref_t<decltype(uf)>>) {
-                uf.clear();
-            }
+            if constexpr (reflect::is_vector_v<std::remove_cvref_t<decltype(uf)>>) uf.clear();
         });
 
-        // 1. O(1) Perfect-Hash dispatch over XML attributes (if present)
-        if (node.has_attrs()) {
-            for (Attribute a : node.attributes()) {
-                const int fidx = KeyMap::lookup(a.name(), false);
-                if (fidx >= 0) {
-                    auto r = reflect::dispatch_field(out, fidx, [&](auto& fref, auto) {
-                        return accept_attr_value(a.value(), node_off, fref, lifetime);
-                    });
-                    if (!r) return r;
-                }
-            }
-        }
-
-        // 2. Single-pass O(1) Perfect-Hash dispatch over child nodes + XML `Text<T>`!
-        const bool is_xml_elem = (node.kind() == NodeKind::Element);
-        std::string_view first_text{};
-        bool saw_text = false;
-
-        for (Node c = node.first_child(); c; c = c.next_sibling()) {
-            const NodeKind ck = c.kind();
-            if (ck == NodeKind::Text || ck == NodeKind::CData) {
-                if (!saw_text) { first_text = c.text(); saw_text = true; }
-                continue;
-            }
-            if (ck == NodeKind::Comment || ck == NodeKind::PI) continue;
-
-            const std::string_view cname = c.name();
-            if (is_xml_elem && cname.empty()) continue;
-
-            const int fidx = KeyMap::lookup(cname, is_xml_elem);
-            if (fidx >= 0) {
-                auto r = reflect::dispatch_field(out, fidx, [&](auto& fref, auto ic) {
-                    return accept_child_node(c, KeyMap::kNames[ic.value], fref, lifetime);
+        if constexpr (Cursor::kHasAttributes) {
+            const bool attr_ok = cur.for_each_attribute(err, [&](std::string_view k, std::string_view v, bool temp, size_t off) -> bool {
+                const int fidx = KeyMap::lookup(k, false);
+                if (fidx < 0) return true;
+                return reflect::dispatch_field(out, fidx, [&](auto& fref, auto) {
+                    return accept_attr_kv(v, temp, off, fref, lifetime, err);
                 });
-                if (!r) return r;
-            }
+            });
+            if (!attr_ok) return false;
         }
 
-        // 3. Populate any `Text<T>` member from XML element body text if present
+        std::string_view first_text{};
+        bool first_text_temp = false;
+        bool saw_text = false;
+        size_t text_off = obj_off;
+
+        const bool members_ok = cur.for_each_member(
+            err,
+            [&](std::string_view k, bool /*k_temp*/, size_t /*koff*/, auto& val_cur) -> bool {
+                const int fidx = KeyMap::lookup(k, cur.allow_singular_tags());
+                if (fidx < 0) return val_cur.skip(err);
+                return reflect::dispatch_field(out, fidx, [&](auto& fref, auto ic) {
+                    return decode_member_field(val_cur, KeyMap::kNames[ic.value], fref, lifetime, err);
+                });
+            },
+            [&](std::string_view txt, bool txt_temp, size_t off) noexcept {
+                if (!saw_text) {
+                    saw_text = true;
+                    first_text = txt;
+                    first_text_temp = txt_temp;
+                    text_off = off;
+                }
+                return true;
+            });
+        if (!members_ok) return false;
+
         if (saw_text) {
-            Result<void> text_err{};
+            bool ok_txt = true;
             reflect::for_each_field(out, [&](std::string_view, auto& f, auto) {
-                if (!text_err) return;
+                if (!ok_txt) return;
                 auto& uf = unwrap_rename(f);
                 using UClean = std::remove_cvref_t<decltype(uf)>;
                 if constexpr (reflect::is_text_v<UClean>) {
-                    text_err = decode_scalar_sv(first_text, node_off, uf.get(), lifetime);
+                    ok_txt = decode_scalar_leaf(NodeKind::Text, first_text, first_text_temp,
+                                                text_off, false, uf.get(), lifetime, err);
                 }
             });
-            if (!text_err) return text_err;
+            if (!ok_txt) return false;
         }
-        return Result<void>{};
+        return true;
     } else {
-        if (node.format() == Format::Json) {
-            if constexpr (std::same_as<Clean, std::string> || std::same_as<Clean, std::string_view>) {
-                if (!node.is_string())
-                    return Error{ErrorCode::TypeMismatch, node.byte_offset(), "expected JSON string"};
-            } else {
-                return decode_json_scalar(node.kind(), node.text(), node.byte_offset(), out);
-            }
-        }
-        return decode_scalar_sv(node.text(), node.byte_offset(), out, lifetime);
+        NodeKind kind = NodeKind::Null;
+        std::string_view sv{};
+        bool temp_buf = false;
+        size_t off = cur.offset();
+        if (!cur.read_scalar(kind, sv, temp_buf, off, err)) return false;
+        return decode_scalar_leaf(kind, sv, temp_buf, off, cur.strict_types(), out, lifetime, err);
     }
+}
+
+// ============================================================================
+// `NodeValueCursor`: Zero-Overhead `ValueCursor` Adapter Over `velori::Node`
+// ============================================================================
+
+class NodeValueCursor {
+public:
+    static constexpr bool kHasAttributes = true;
+    static constexpr bool kPluralizeTags = true;
+
+    explicit constexpr NodeValueCursor(Node n) noexcept : node_(n) {}
+
+    [[nodiscard]] VELORI_AINLINE size_t offset() const noexcept { return node_.byte_offset(); }
+    [[nodiscard]] VELORI_AINLINE bool is_null() const noexcept { return !node_ || node_.is_null(); }
+    VELORI_AINLINE void consume_null() noexcept {}
+    [[nodiscard]] VELORI_AINLINE bool strict_types() const noexcept { return node_ && node_.format() == Format::Json; }
+    [[nodiscard]] VELORI_AINLINE bool allow_singular_tags() const noexcept { return node_.kind() == NodeKind::Element; }
+    [[nodiscard]] VELORI_AINLINE bool skip(Error&) noexcept { return true; }
+
+    [[nodiscard]] VELORI_AINLINE bool check_sequence(Error& err) const noexcept {
+        if (node_.is_array() || node_.is_element()) return true;
+        err = Error{ErrorCode::TypeMismatch, offset(), "expected sequence"};
+        return false;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool check_mapping(Error& err) const noexcept {
+        if (node_.is_object() || node_.is_element()) return true;
+        err = Error{ErrorCode::TypeMismatch, offset(), "expected mapping"};
+        return false;
+    }
+
+    template <typename Fn>
+    [[nodiscard]] bool for_each_element(Error&, Fn&& fn) {
+        const bool is_elem = (node_.kind() == NodeKind::Element);
+        for (Node c = node_.first_child(); c; c = c.next_sibling()) {
+            if (is_elem && c.kind() != NodeKind::Element) continue;
+            NodeValueCursor sub(c);
+            if (!fn(sub)) return false;
+        }
+        return true;
+    }
+
+    template <typename Fn>
+    [[nodiscard]] bool for_each_attribute(Error&, Fn&& fn) {
+        if (!node_.has_attrs()) return true;
+        const size_t off = offset();
+        const bool temp = node_.attrs_in_arena();
+        for (Attribute a : node_.attributes()) {
+            if (!fn(a.name(), a.value(), temp, off)) return false;
+        }
+        return true;
+    }
+
+    template <typename MemberFn, typename TextFn>
+    [[nodiscard]] bool for_each_member(Error&, MemberFn&& on_member, TextFn&& on_text) {
+        const bool is_elem = (node_.kind() == NodeKind::Element);
+        const size_t off = offset();
+        for (Node c = node_.first_child(); c; c = c.next_sibling()) {
+            const NodeKind ck = c.kind();
+            if (ck == NodeKind::Text || ck == NodeKind::CData) {
+                if (!on_text(c.text(), c.val_in_arena(), off)) return false;
+                continue;
+            }
+            if (ck == NodeKind::Comment || ck == NodeKind::PI) continue;
+            const std::string_view cname = c.name();
+            if (is_elem && cname.empty()) continue;
+            NodeValueCursor sub(c);
+            if (!on_member(cname, c.key_in_arena(), c.byte_offset(), sub)) return false;
+        }
+        return true;
+    }
+
+    template <typename ItemFn>
+    [[nodiscard]] bool read_plural_or_single(std::string_view wire_name, Error& err, ItemFn&& on_item) {
+        if (!node_.is_element()) return for_each_element(err, on_item);
+        const std::string_view cname = node_.name();
+        const std::string_view sing = reflect::singularize_plural(wire_name);
+        if (velori::detail::fast_eq(cname, wire_name) && sing != wire_name) {
+            Node fc = node_.first_child();
+            while (fc && fc.kind() != NodeKind::Element) fc = fc.next_sibling();
+            if (fc && velori::detail::fast_eq(fc.name(), sing)) {
+                for (Node it = node_.first_child(); it; it = it.next_sibling()) {
+                    if (it.kind() != NodeKind::Element) continue;
+                    NodeValueCursor sub(it);
+                    if (!on_item(sub)) return false;
+                }
+                return true;
+            }
+            if (!fc && !node_.has_attrs() && node_.text().empty()) return true;
+        }
+        return on_item(*this);
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool read_scalar(
+        NodeKind& kind, std::string_view& sv, bool& temp_buf, size_t& out_off, Error& err) {
+        if (node_.is_object() || node_.is_array()) {
+            err = Error{ErrorCode::TypeMismatch, offset(), "expected scalar, got container"};
+            return false;
+        }
+        kind = node_.kind();
+        sv = node_.text();
+        temp_buf = node_.val_in_arena();
+        out_off = offset();
+        return true;
+    }
+
+private:
+    Node node_;
+};
+
+template <typename T>
+[[nodiscard]] Result<void> decode_node(Node node, T& out, const ViewLifetime& lifetime) {
+    Error err{};
+    NodeValueCursor cur(node);
+    if (!decode_cursor(cur, out, lifetime, err)) return err;
+    return {};
 }
 
 } // namespace detail

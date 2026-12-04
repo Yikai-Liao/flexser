@@ -32,7 +32,7 @@ namespace detail {
 class StringArena {
 public:
     StringArena() noexcept = default;
-    ~StringArena() noexcept { std::free(buf_); }
+    ~StringArena() noexcept { if (buf_) std::free(buf_); }
 
     StringArena(const StringArena&) = delete;
     StringArena& operator=(const StringArena&) = delete;
@@ -44,7 +44,7 @@ public:
 
     StringArena& operator=(StringArena&& o) noexcept {
         if (this != &o) {
-            std::free(buf_);
+            if (buf_) std::free(buf_);
             buf_ = std::exchange(o.buf_, nullptr);
             size_ = std::exchange(o.size_, 0);
             cap_ = std::exchange(o.cap_, 0);
@@ -53,6 +53,15 @@ public:
     }
 
     void clear() noexcept { size_ = 0; }
+
+    void shrink_if_huge(size_t max_cap_bytes) noexcept {
+        if (cap_ > max_cap_bytes) {
+            std::free(buf_);
+            buf_ = nullptr;
+            size_ = 0;
+            cap_ = 0;
+        }
+    }
 
     void reserve(size_t new_cap) {
         if (new_cap <= cap_) return;
@@ -111,7 +120,7 @@ class PodBuffer {
     static_assert(std::is_trivially_copyable_v<T>, "PodBuffer requires trivially copyable T");
 public:
     PodBuffer() noexcept = default;
-    ~PodBuffer() noexcept { std::free(data_); }
+    ~PodBuffer() noexcept { if (data_) std::free(data_); }
 
     PodBuffer(const PodBuffer&) = delete;
     PodBuffer& operator=(const PodBuffer&) = delete;
@@ -123,7 +132,7 @@ public:
 
     PodBuffer& operator=(PodBuffer&& o) noexcept {
         if (this != &o) {
-            std::free(data_);
+            if (data_) std::free(data_);
             data_ = std::exchange(o.data_, nullptr);
             size_ = std::exchange(o.size_, 0);
             cap_ = std::exchange(o.cap_, 0);

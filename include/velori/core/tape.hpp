@@ -5,8 +5,8 @@
 // core/tape.hpp — Single Authoritative 16-Byte Flat Tape (`TapeNode`)
 // ----------------------------------------------------------------------------
 // Encapsulates all bitfield layout rules privately inside `TapeNode` and
-// `TapeBuilder` so format parsers, XPath, and writers never hand-roll shifts.
-// Sealed-tape invariant: all escaped text and escaped XML attributes are
+// `TapeBuilder` so format parsers, query engines, and writers never hand-roll shifts.
+// Sealed-tape invariant: all escaped text and escaped element attributes are
 // materialized once during parsing into `StringArena`, so `Document` is 100%
 // immutable and thread-safe on `const` reads with zero `const_cast` or `mutable`.
 // ============================================================================
@@ -67,8 +67,10 @@ struct alignas(16) TapeNode {
     uint32_t parent;     // Parent node index (`0xFFFFFFFF` for sentinel root)
 
     static constexpr uint32_t kNullIdx    = 0xFFFFFFFFu;
-    static constexpr uint32_t kMaxFastKey = 0x3FEu;  // 1022 (`0x3FF` = overflow marker)
-    static constexpr uint32_t kMaxFastVal = 0x3FFEu; // 16382 (`0x3FFF` = overflow marker)
+    static constexpr uint32_t kMaxFastKey  = 0x3FEu;  // 1022 (`0x3FF` = overflow marker)
+    static constexpr uint32_t kMaxFastVal  = 0x3FFEu; // 16382 (`0x3FFF` = overflow marker)
+    static constexpr uint32_t kKeySentinel = 0x3FFu;
+    static constexpr uint32_t kValSentinel = 0x3FFFu;
 
     [[nodiscard]] VELORI_AINLINE NodeKind kind() const noexcept {
         return static_cast<NodeKind>(meta & kKindMask);
@@ -82,7 +84,7 @@ struct alignas(16) TapeNode {
     [[nodiscard]] VELORI_AINLINE bool has_key_in_arena() const noexcept { return (meta & kKeyArenaFlag) != 0; }
     [[nodiscard]] VELORI_AINLINE bool has_val_in_arena() const noexcept { return (meta & kValArenaFlag) != 0; }
     // For `NodeKind::Element`: when `has_arena_attrs()` is true, `key_or_len` still points to the
-    // element tag name in source XML, while `kValArenaFlag` indicates that pre-unescaped binary
+    // element tag name in source input, while `kValArenaFlag` indicates that pre-unescaped binary
     // attribute records live in `StringArena` starting at byte offset `arena_attrs_offset` stored
     // in `OverflowSpan::val_len` (since `val_or_end` holds `subtree_end`)!
     [[nodiscard]] VELORI_AINLINE bool has_arena_attrs() const noexcept {
@@ -143,8 +145,6 @@ private:
     static constexpr uint32_t kValArenaFlag    = 0x40u;
     static constexpr uint32_t kKeyLenShift     = 8u;
     static constexpr uint32_t kValLenShift     = 18u;
-    static constexpr uint32_t kKeySentinel     = 0x3FFu;
-    static constexpr uint32_t kValSentinel     = 0x3FFFu;
 
     friend class TapeBuilder;
     friend class DocumentStorage;
@@ -152,7 +152,7 @@ private:
 
 static_assert(sizeof(TapeNode) == 16, "TapeNode must be strictly 16 bytes");
 
-// Helper functions to pack/read pre-unescaped XML attributes in `StringArena`
+// Helper functions to pack/read pre-unescaped element attributes in `StringArena`
 // Format in `StringArena`: `[uint32_t count]` followed by `count` entries of:
 //   `[uint32_t name_len][uint32_t val_len][name bytes][unescaped val bytes]`
 namespace detail {

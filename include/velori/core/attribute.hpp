@@ -2,12 +2,12 @@
 #pragma once
 
 // ============================================================================
-// core/attribute.hpp — Stateless Zero-Copy & Arena-Backed XML Attributes
+// core/attribute.hpp — Stateless Zero-Copy & Arena-Backed Tag Attributes
 // ----------------------------------------------------------------------------
 // 100% immutable and thread-safe on `const Document`:
-//   - Unescaped XML tags (`>99%`): zero-copy slice scan directly over raw input
+//   - Unescaped tags (`>99%`): zero-copy slice scan directly over raw input
 //     (`0` parse overhead, `0` heap bytes).
-//   - Escaped XML tags (`<1%`): reads pre-unescaped length-prefixed records from
+//   - Escaped tags (`<1%`): reads pre-unescaped length-prefixed records from
 //     `Document::arena_` (`0` delimiter collisions, `0` `const_cast`, `0` alloc).
 // ============================================================================
 
@@ -61,8 +61,8 @@ private:
 
 namespace detail {
 
-// Single-authority raw XML attribute slice scanner shared by `Iterator` and `find`.
-[[nodiscard]] inline bool next_raw_xml_attr(
+// Single-authority raw quoted attribute slice scanner shared by `Iterator` and `find`.
+[[nodiscard]] inline bool next_raw_quoted_attr(
     const char*& cur, const char* end, std::string_view& out_name, std::string_view& out_val) noexcept {
     const char* p = cur;
     while (p < end && (static_cast<uint8_t>(*p) <= 0x20u || *p == '/')) ++p;
@@ -93,7 +93,7 @@ class AttributeRange {
 public:
     constexpr AttributeRange() noexcept = default;
 
-    // Mode 0: Zero-copy raw XML attribute slice `[raw.data(), raw.data() + raw.size())`
+    // Mode 0: Zero-copy raw attribute slice `[raw.data(), raw.data() + raw.size())`
     explicit constexpr AttributeRange(std::string_view raw) noexcept
         : raw_ptr_(raw.data()), raw_len_(static_cast<uint32_t>(raw.size())), is_arena_(false) {}
 
@@ -141,7 +141,7 @@ public:
                 return;
             }
             std::string_view nm, vl;
-            if (!detail::next_raw_xml_attr(cur_, end_, nm, vl)) {
+            if (!detail::next_raw_quoted_attr(cur_, end_, nm, vl)) {
                 done_ = true;
                 current_ = Attribute{};
                 return;
@@ -186,7 +186,7 @@ public:
         const char* cur = raw_ptr_;
         const char* const e = raw_ptr_ + raw_len_;
         std::string_view nm, vl;
-        while (detail::next_raw_xml_attr(cur, e, nm, vl)) {
+        while (detail::next_raw_quoted_attr(cur, e, nm, vl)) {
             if (detail::fast_eq(nm, target_name)) {
                 return Attribute(nm, vl);
             }

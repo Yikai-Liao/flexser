@@ -2,27 +2,29 @@
 #pragma once
 
 // ============================================================================
-// core/small_stack.hpp — Bounded Small-Buffer Container Stack (`SmallStack`)
+// core/small_stack.hpp — Bounded Zero-Init-Free Small-Buffer Stack (`SmallStack`)
 // ----------------------------------------------------------------------------
-// Single authority for parser/writer nesting depth enforcement. Keeps the
-// common `<= InlineCap` depth completely on the CPU stack with 0 heap allocs,
-// seamlessly spills to `PodBuffer<T>` when `max_depth > InlineCap`, and rejects
-// inputs exceeding `max_depth` cleanly without stack buffer overflow.
+// Single authority for parser/writer nesting depth enforcement. Uses raw
+// uninitialized storage for `InlineCap` slots so construction is O(1) (`0` bytes
+// zeroed on stack entry), spills to `PodBuffer<T>` when `max_depth > InlineCap`,
+// and rejects inputs exceeding `max_depth` cleanly without stack overflow.
 // ============================================================================
 
 #include "arena.hpp"
 
 #include <cstddef>
 #include <cstring>
+#include <new>
 #include <type_traits>
 
 namespace velori::detail {
 
 template <typename T, size_t InlineCap = 64>
 class SmallStack {
-    static_assert(std::is_trivially_copyable_v<T>, "SmallStack requires trivially copyable T");
+    static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>,
+                  "SmallStack requires trivially copyable & destructible T");
 public:
-    SmallStack() noexcept : ptr_(inline_) {}
+    SmallStack() noexcept : ptr_(reinterpret_cast<T*>(raw_inline_)) {}
 
     SmallStack(const SmallStack&) = delete;
     SmallStack& operator=(const SmallStack&) = delete;
@@ -30,13 +32,19 @@ public:
     [[nodiscard]] VELORI_AINLINE bool push_checked(const T& item, size_t max_depth) {
         if (size_ >= max_depth) [[unlikely]] return false;
         if (size_ == cap_) [[unlikely]] grow();
-        ptr_[size_++] = item;
+        new (ptr_ + size_++) T(item);
         return true;
     }
 
     VELORI_AINLINE void push_unchecked_within_cap(const T& item) {
         if (size_ == cap_) [[unlikely]] grow();
-        ptr_[size_++] = item;
+        new (ptr_ + size_++) T(item);
+    }
+
+    [[nodiscard]] VELORI_AINLINE T* push_uninit_checked(size_t max_depth) {
+        if (size_ >= max_depth) [[unlikely]] return nullptr;
+        if (size_ == cap_) [[unlikely]] grow();
+        return new (ptr_ + size_++) T;
     }
 
     VELORI_AINLINE T pop() noexcept { return ptr_[--size_]; }
@@ -54,14 +62,14 @@ private:
     void grow() {
         const size_t next_cap = cap_ * 2u;
         heap_.reserve(next_cap);
-        if (ptr_ == inline_) {
-            std::memcpy(heap_.data(), inline_, size_ * sizeof(T));
+        if (ptr_ == reinterpret_cast<T*>(raw_inline_)) {
+            std::memcpy(heap_.data(), raw_inline_, size_ * sizeof(T));
         }
         ptr_ = heap_.data();
         cap_ = heap_.capacity();
     }
 
-    T inline_[InlineCap];
+    alignas(T) unsigned char raw_inline_[InlineCap * sizeof(T)];
     PodBuffer<T> heap_;
     T* ptr_ = nullptr;
     size_t size_ = 0;

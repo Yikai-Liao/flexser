@@ -97,7 +97,7 @@ private:
 
         while (pos < n) {
             if (p[pos] != '<') {
-                const size_t rel = simd::find_char(p + pos, n - pos, '<');
+                const size_t rel = simd::find_byte(p + pos, n - pos, '<');
                 const size_t text_end = pos + rel;
                 if (text_end < n) {
                     last_safe = text_end;

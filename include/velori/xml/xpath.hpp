@@ -321,14 +321,14 @@ private:
         if (st.tag == "*" || st.tag.empty()) return true;
         const size_t tlen = st.tag.size();
         if (tn.matches_fast_key_len(tlen) && !tn.has_key_in_arena()) [[likely]] {
-            const char* kp = doc.input_base() + tn.key_or_len;
+            const char* kp = core::TapeView{doc}.input_base() + tn.key_or_len;
             if (tlen <= 8u) {
-                return velori::detail::pack_first8_fast(kp, tlen, doc.input_end()) == st.tag_w0;
+                return velori::detail::pack_first8_fast(kp, tlen, core::TapeView{doc}.input_end()) == st.tag_w0;
             }
             return velori::detail::load_u64_le(kp) == st.tag_w0 &&
                    std::memcmp(kp + 8u, st.tag.data() + 8u, tlen - 8u) == 0;
         }
-        return velori::detail::fast_eq(doc.node_key(idx), st.tag);
+        return velori::detail::fast_eq(core::TapeView{doc}.node_key(idx), st.tag);
     }
 
     [[nodiscard]] static bool matches_non_positional_preds(
@@ -372,7 +372,7 @@ private:
     template <typename HitFn>
     static void visit_single_descendant_step(
         const Document& doc, const XPathStep& st, HitFn&& on_hit) {
-        const TapeNode* const nodes = doc.raw_nodes();
+        const TapeNode* const nodes = core::TapeView{doc}.raw_nodes();
         const auto total = static_cast<uint32_t>(doc.node_count());
         size_t pos_target = 0;
         for (const auto& p : st.predicates) {
@@ -392,7 +392,7 @@ private:
 
     static void step_from_node(
         const Document& doc, uint32_t ctx_idx, const XPathStep& st, std::vector<uint32_t>& out) {
-        const TapeNode* const nodes = doc.raw_nodes();
+        const TapeNode* const nodes = core::TapeView{doc}.raw_nodes();
         size_t pos_target = 0;
         for (const auto& p : st.predicates) {
             if (p.kind == PredicateKind::Position) pos_target = p.pos_1based;

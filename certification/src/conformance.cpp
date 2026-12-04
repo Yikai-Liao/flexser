@@ -17,7 +17,7 @@ void typed_toml(velori::detail::ByteSink& sink, velori::Node node) {
             if (!first) sink.put_char(',');
             first = false;
             if (map) {
-                sink.put_json_quoted(child.name());
+                sink.put_double_quoted(child.name());
                 sink.put_char(':');
             }
             typed_toml(sink, child);
@@ -42,9 +42,9 @@ void typed_toml(velori::detail::ByteSink& sink, velori::Node node) {
         default: type = "unknown"; break;
     }
     sink.put_sv("{\"type\":");
-    sink.put_json_quoted(type);
+    sink.put_double_quoted(type);
     sink.put_sv(",\"value\":");
-    sink.put_json_quoted(value);
+    sink.put_double_quoted(value);
     sink.put_char('}');
 }
 

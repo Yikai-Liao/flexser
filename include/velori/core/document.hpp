@@ -94,6 +94,9 @@ public:
     }
     [[nodiscard]] std::string inner_text() const;
     [[nodiscard]] bool has_attrs() const noexcept;
+    [[nodiscard]] bool key_in_arena() const noexcept;
+    [[nodiscard]] bool val_in_arena() const noexcept;
+    [[nodiscard]] bool attrs_in_arena() const noexcept;
     [[nodiscard]] size_t byte_offset() const noexcept;
 
     template <typename T>
@@ -227,8 +230,7 @@ private:
     bool filter_unnamed_ = false;
 };
 
-namespace xml { class CompiledXPath; }
-namespace xml::detail { struct WriterAccess; }
+namespace core { struct TapeView; }
 
 // Holds the sealed tape and referenced bytes at a stable address.
 class DocumentStorage {
@@ -366,6 +368,12 @@ public:
         return storage_ && storage_->input_ ? std::string_view(storage_->input_, storage_->input_len_)
                                             : std::string_view{};
     }
+    void trim_scratch_if_huge() noexcept {
+        if (!storage_) return;
+        storage_->nodes_.shrink_if_huge(262144u);
+        storage_->arena_.shrink_if_huge(4u * 1024u * 1024u);
+        storage_->overflow_.shrink_if_huge(32768u);
+    }
 
     // Returns the semantic document root:
     //   - XML: the root `<Element>` child of sentinel node `0`
@@ -420,8 +428,18 @@ private:
     std::unique_ptr<DocumentStorage> storage_;
     friend class Node;
     friend class TapeBuilder;
-    friend class xml::CompiledXPath;
+    friend struct core::TapeView;
 };
+
+namespace core {
+struct TapeView {
+    const Document& doc;
+    [[nodiscard]] VELORI_AINLINE const TapeNode* raw_nodes() const noexcept { return doc.raw_nodes(); }
+    [[nodiscard]] VELORI_AINLINE const char* input_base() const noexcept { return doc.input_base(); }
+    [[nodiscard]] VELORI_AINLINE const char* input_end() const noexcept { return doc.input_end(); }
+    [[nodiscard]] VELORI_AINLINE std::string_view node_key(uint32_t idx) const noexcept { return doc.node_key(idx); }
+};
+} // namespace core
 
 inline Node::Node(const Document* doc, uint32_t idx) noexcept
     : doc_(doc ? doc->storage_.get() : nullptr), idx_(idx) {}
@@ -465,8 +483,18 @@ public:
 
     [[nodiscard]] StringArena& arena() noexcept { return doc_.arena_; }
     [[nodiscard]] PodBuffer<TapeNode>& nodes() noexcept { return doc_.nodes_; }
+    [[nodiscard]] PodBuffer<OverflowSpan>& overflows() noexcept { return doc_.overflow_; }
     // Borrows the key bytes from the input or arena.
     [[nodiscard]] std::string_view key(uint32_t node) const noexcept { return doc_.node_key(node); }
+
+    [[nodiscard]] VELORI_AINLINE TapeNode* reserve_raw_batch(size_t extra_nodes) {
+        doc_.nodes_.ensure_extra(extra_nodes);
+        return doc_.nodes_.data() + doc_.nodes_.size();
+    }
+
+    VELORI_AINLINE void commit_raw_batch(TapeNode* end_ptr) noexcept {
+        doc_.nodes_.set_size(static_cast<size_t>(end_ptr - doc_.nodes_.data()));
+    }
 
     // An empty container is complete on insertion. close_container extends its span.
     [[nodiscard]] VELORI_AINLINE uint32_t open_container(
@@ -569,6 +597,30 @@ inline std::string_view Node::name() const noexcept {
 
 inline bool Node::has_attrs() const noexcept {
     return is_element() && doc_->nodes_[idx_].has_attrs();
+}
+
+inline bool Node::key_in_arena() const noexcept {
+    return valid() && doc_->nodes_[idx_].has_key_in_arena();
+}
+
+inline bool Node::attrs_in_arena() const noexcept {
+    return is_element() && doc_->nodes_[idx_].has_arena_attrs();
+}
+
+inline bool Node::val_in_arena() const noexcept {
+    if (!valid()) return false;
+    const TapeNode& n = doc_->nodes_[idx_];
+    if (!n.is_container()) return n.has_val_in_arena();
+    if (n.kind() == NodeKind::Element) {
+        const uint32_t end = n.val_or_end;
+        uint32_t c = idx_ + 1u;
+        while (c < end) {
+            const TapeNode& cn = doc_->nodes_[c];
+            if (cn.kind() == NodeKind::Text || cn.kind() == NodeKind::CData) return cn.has_val_in_arena();
+            c = cn.is_container() ? cn.val_or_end : (c + 1u);
+        }
+    }
+    return false;
 }
 
 inline size_t Node::byte_offset() const noexcept {

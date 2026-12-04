@@ -139,3 +139,11 @@ namespace detail {
 
 } // namespace detail
 } // namespace velori
+
+#if defined(__GNUC__) || defined(__clang__)
+#define VELORI_NOINLINE_COLD __attribute__((noinline, cold))
+#elif defined(_MSC_VER)
+#define VELORI_NOINLINE_COLD __declspec(noinline)
+#else
+#define VELORI_NOINLINE_COLD
+#endif

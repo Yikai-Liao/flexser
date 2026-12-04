@@ -2,11 +2,12 @@
 #pragma once
 
 // ============================================================================
-// core/byte_sink.hpp — Zero-Copy `std::string`-Backed High-Speed `ByteSink`
+// core/byte_sink.hpp — Format-Agnostic `std::string`-Backed `ByteSink`
 // ----------------------------------------------------------------------------
-// Writes directly into a `std::string` buffer. Quoted JSON strings share the
-// escape scanner, which copies their plain prefixes from the same loads.
-// Formats numbers in place using Radix-100 or shortest-round-trip conversion.
+// Maintains 64 bytes of writable SIMD tail slack past `end_` so unmasked 16B/64B
+// vector stores execute safely without masked store penalties. Contains ZERO
+// format-specific methods; format encoders compose over `ensure`, `raw_cursor`,
+// and parameterized backslash/quote helpers.
 // ============================================================================
 
 #include "macros.hpp"
@@ -23,20 +24,21 @@ namespace velori::detail {
 
 class ByteSink {
 public:
+    static constexpr size_t kSimdSlack = 64u;
+
     explicit ByteSink(size_t initial_cap = 1024) {
         const size_t cap = initial_cap < 128u ? 128u : initial_cap;
-        owned_.resize(cap);
+        owned_.resize(cap + kSimdSlack);
         sync_ptrs(0u);
     }
 
     explicit ByteSink(std::string& target, size_t min_cap = 512)
         : target_(&target) {
-        // Keep target bytes intact until serialization finishes, including SSO.
         owned_.swap(recycled_buffer());
-        // Reuse the writable range and allow fixed-width writes near its end.
+        const size_t min_total = (min_cap < 128u ? 128u : min_cap) + kSimdSlack;
         const size_t headroom = owned_.capacity() - owned_.size();
-        const size_t writable = owned_.size() + (headroom < 64u ? headroom : 64u);
-        owned_.resize(writable < min_cap ? min_cap : writable);
+        const size_t writable = owned_.size() + (headroom < 128u ? headroom : 128u);
+        owned_.resize(writable < min_total ? min_total : writable);
         sync_ptrs(0u);
     }
 
@@ -72,6 +74,11 @@ public:
         cur_ += n;
     }
 
+    VELORI_AINLINE void put_raw_unchecked(const char* p, size_t n) noexcept {
+        std::memcpy(cur_, p, n);
+        cur_ += n;
+    }
+
     VELORI_AINLINE void put_sv(std::string_view sv) {
         put_raw(sv.data(), sv.size());
     }
@@ -93,10 +100,12 @@ public:
         cur_ = num::write_i64_radix100(cur_, v);
     }
 
-    template <bool KeepFloatKind = true, std::floating_point T>
-    VELORI_AINLINE void put_f64(T v, bool toml_nonfinite = false) {
-        ensure(64u);
-        cur_ = num::format_f64_into(cur_, cur_ + 64, v, toml_nonfinite, KeepFloatKind);
+    template <num::FloatStyle Style = num::FloatStyle::ForceDecimal,
+              num::NonFiniteStyle NfStyle = num::NonFiniteStyle::NullWord,
+              std::floating_point T>
+    VELORI_AINLINE void put_f64(T v) {
+        ensure(40u);
+        cur_ = num::format_f64_into<Style, NfStyle>(cur_, cur_ + 40, v);
     }
 
     VELORI_AINLINE void put_bool(bool v) {
@@ -105,13 +114,14 @@ public:
         else   { std::memcpy(cur_, "false", 5); cur_ += 5; }
     }
 
-    // Slow-path RFC 8259 JSON string body escaper starting from first special character
-    inline void put_json_escaped(std::string_view sv) {
+    // Generic C-style backslash-escaped body writer (`\"`, `\\`, `\b\f\n\r\t`, `\u00XX`).
+    inline void put_backslash_escaped(std::string_view sv) {
         const char* p = sv.data();
         const size_t len = sv.size();
         size_t pos = 0;
         while (pos < len) {
-            const size_t hit = simd::find_json_escape(p + pos, len - pos);
+            const size_t hit = simd::scan_escaped_prefix<false, 0x20u, uint8_t('"'), uint8_t('\\')>(
+                p + pos, len - pos, nullptr);
             if (hit > 0) {
                 put_raw(p + pos, hit);
                 pos += hit;
@@ -138,46 +148,25 @@ public:
         }
     }
 
-    VELORI_AINLINE void put_json_quoted(std::string_view sv) {
-        ensure(sv.size() + 10u);
+    VELORI_AINLINE void put_double_quoted(std::string_view sv) {
+        ensure(sv.size() + 4u);
         *cur_++ = '"';
-        const size_t hit = simd::detail::copy_json_prefix(sv.data(), sv.size(), cur_);
+        const size_t hit = simd::scan_escaped_prefix<true, 0x20u, uint8_t('"'), uint8_t('\\')>(
+            sv.data(), sv.size(), cur_);
         cur_ += hit;
-        if (hit == sv.size()) {
+        if (hit == sv.size()) [[likely]] {
             *cur_++ = '"';
         } else {
-            put_json_escaped(sv.substr(hit));
+            put_backslash_escaped(sv.substr(hit));
             put_char('"');
-        }
-    }
-
-    inline void put_xml_escaped(std::string_view sv, bool escape_quotes) {
-        const char* p = sv.data();
-        const size_t len = sv.size();
-        size_t pos = 0;
-        while (pos < len) {
-            const size_t hit = simd::find_xml_escape(p + pos, len - pos, escape_quotes);
-            if (hit > 0) {
-                put_raw(p + pos, hit);
-                pos += hit;
-                if (pos >= len) break;
-            }
-            ensure(6u);
-            const char c = p[pos++];
-            switch (c) {
-                case '&': std::memcpy(cur_, "&amp;", 5);  cur_ += 5; break;
-                case '<': std::memcpy(cur_, "&lt;", 4);   cur_ += 4; break;
-                case '>': std::memcpy(cur_, "&gt;", 4);   cur_ += 4; break;
-                case '"': std::memcpy(cur_, "&quot;", 6); cur_ += 6; break;
-                default:  *cur_++ = c; break;
-            }
         }
     }
 
     [[nodiscard]] size_t size() const noexcept { return static_cast<size_t>(cur_ - buf_); }
     [[nodiscard]] std::string_view view() const noexcept { return std::string_view(buf_, size()); }
+    [[nodiscard]] char* raw_cursor() noexcept { return cur_; }
+    void set_raw_cursor(char* p) noexcept { cur_ = p; }
 
-    // Zero-copy `O(1)` extraction of the underlying `std::string`!
     [[nodiscard]] std::string to_string() {
         owned_.resize(size());
         return std::move(owned_);
@@ -186,10 +175,6 @@ public:
     void finish_into_target() {
         owned_.resize(size());
         target_->swap(owned_);
-    }
-
-    void write_into_string(std::string& out) const {
-        out.assign(buf_, size());
     }
 
 private:
@@ -201,14 +186,14 @@ private:
     void sync_ptrs(size_t used) noexcept {
         buf_ = owned_.data();
         cur_ = buf_ + used;
-        end_ = buf_ + owned_.size();
+        end_ = buf_ + (owned_.size() - kSimdSlack);
     }
 
     void grow(size_t extra) {
         const size_t used = size();
-        const size_t cur_cap = owned_.size();
-        size_t next_cap = cur_cap * 2u;
-        if (next_cap < used + extra + 64u) next_cap = used + extra + 64u;
+        size_t next_cap = owned_.size() * 2u;
+        const size_t needed = used + extra + kSimdSlack + 64u;
+        if (next_cap < needed) next_cap = needed;
         owned_.resize(next_cap);
         sync_ptrs(used);
     }

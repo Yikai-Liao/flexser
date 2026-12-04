@@ -3,15 +3,13 @@
 
 // ============================================================================
 // xml/writer.hpp — High-Throughput SIMD XML Writer & Struct Serializer
-// ----------------------------------------------------------------------------
-// Built directly on `velori::detail::ByteSink` + `SmallStack` (fixing fixed
-// `stack_[128]` overflow and repeated 32 KiB scratch `malloc`s).
 // ============================================================================
 
 #include "../core/byte_sink.hpp"
 #include "../core/document.hpp"
 #include "../core/reflect.hpp"
 #include "../core/serde.hpp"
+#include "../core/simd_scan.hpp"
 #include "../core/small_stack.hpp"
 
 #include <cstddef>
@@ -28,6 +26,30 @@ struct WriteOptions {
 };
 
 namespace detail {
+
+inline void put_xml_escaped(velori::detail::ByteSink& sink, std::string_view s, bool escape_quotes) {
+    const char* p = s.data();
+    size_t rem = s.size();
+    while (rem > 0) {
+        const size_t safe = escape_quotes
+                                ? simd::find_byte4(p, rem, '&', '<', '>', '"')
+                                : simd::find_byte4(p, rem, '&', '<', '>', '&');
+        if (safe > 0) {
+            sink.put_raw(p, safe);
+            p += safe;
+            rem -= safe;
+            if (rem == 0) return;
+        }
+        switch (*p++) {
+            case '&': sink.put_raw("&amp;", 5);  break;
+            case '<': sink.put_raw("&lt;", 4);   break;
+            case '>': sink.put_raw("&gt;", 4);   break;
+            case '"': sink.put_raw("&quot;", 6); break;
+            default: break;
+        }
+        --rem;
+    }
+}
 
 struct WriterAccess {
     static void write_node(velori::detail::ByteSink& sink, Node n, const WriteOptions& opts, size_t depth) {
@@ -47,7 +69,7 @@ struct WriterAccess {
                         sink.put_char(' ');
                         sink.put_sv(a.name());
                         sink.put_2chars('=', '"');
-                        sink.put_xml_escaped(a.value(), true);
+                        put_xml_escaped(sink, a.value(), true);
                         sink.put_char('"');
                     }
                 }
@@ -74,7 +96,7 @@ struct WriterAccess {
                 break;
             }
             case NodeKind::Text:
-                sink.put_xml_escaped(n.text(), false);
+                put_xml_escaped(sink, n.text(), false);
                 break;
             case NodeKind::CData:
                 sink.put_raw("<![CDATA[", 9);
@@ -98,7 +120,6 @@ struct WriterAccess {
                 if (opts.pretty) sink.put_char('\n');
                 break;
             default: {
-                // Allows serializing non-XML `Document`s (e.g. JSON/TOML/YAML) as XML!
                 const std::string_view key = n.name().empty() ? std::string_view("item") : n.name();
                 sink.put_char('<');
                 sink.put_sv(key);
@@ -114,7 +135,7 @@ struct WriterAccess {
                     sink.put_char('>');
                 } else {
                     sink.put_char('>');
-                    sink.put_xml_escaped(n.text(), false);
+                    put_xml_escaped(sink, n.text(), false);
                     sink.put_2chars('<', '/');
                     sink.put_sv(key);
                     sink.put_char('>');
@@ -130,7 +151,7 @@ struct WriterAccess {
 
 inline void write_escaped_xml(std::string& out, std::string_view s) {
     velori::detail::ByteSink sink(s.size() + 32u);
-    sink.put_xml_escaped(s, true);
+    detail::put_xml_escaped(sink, s, true);
     out.append(sink.view());
 }
 
@@ -156,7 +177,7 @@ public:
         sink_.put_char('<');
         sink_.put_sv(tag);
         in_open_tag_ = true;
-        stack_.push_unchecked_within_cap(tag);
+        (void)stack_.push_checked(tag, 4096u);
     }
 
     template <typename T>
@@ -213,7 +234,7 @@ private:
         } else if constexpr (std::is_floating_point_v<Clean>) {
             sink_.put_f64(val);
         } else {
-            sink_.put_xml_escaped(std::string_view(val), escape_quotes);
+            detail::put_xml_escaped(sink_, std::string_view(val), escape_quotes);
         }
     }
 
@@ -257,7 +278,7 @@ void encode_xml_child_pass(Writer& w, std::string_view fname, const F& raw_field
     } else if constexpr (reflect::is_optional_v<Clean>) {
         if (field.has_value()) encode_xml_node(w, fname, *field);
     } else if constexpr (reflect::is_vector_v<Clean>) {
-        const std::string_view item_tag = reflect::singularize_xml_tag(fname);
+        const std::string_view item_tag = reflect::singularize_plural(fname);
         if (item_tag != fname) {
             w.open_tag(fname);
             for (const auto& item : field) encode_xml_node(w, item_tag, item);
@@ -280,7 +301,7 @@ void encode_xml_node(Writer& w, std::string_view tag, const T& raw_val) {
     using Clean = std::remove_cvref_t<decltype(val)>;
     if constexpr (reflect::is_vector_v<Clean>) {
         w.open_tag(tag);
-        const std::string_view item_tag = reflect::singularize_xml_tag(tag);
+        const std::string_view item_tag = reflect::singularize_plural(tag);
         const std::string_view sub_tag = (item_tag != tag) ? item_tag : std::string_view("item");
         for (const auto& item : val) encode_xml_node(w, sub_tag, item);
         w.close_tag();
