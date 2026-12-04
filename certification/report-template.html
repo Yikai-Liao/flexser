@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Velori 1.0 · 架构与基准评测</title>
+<style>
+:root{--paper:#f6f2e8;--ink:#171f32;--muted:#526075;--navy:#111d32;--warm:#eeac75;--line:#c5c4bf;--blue:#244e79;--gold:#9f4e29;--code:ui-monospace,Consolas,monospace}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--paper);color:var(--ink);font-family:"Source Han Sans SC","Noto Sans CJK SC",system-ui,sans-serif;line-height:1.6}
+a{color:inherit;text-decoration-thickness:1px;text-underline-offset:.22em}a:focus-visible,summary:focus-visible{outline:3px solid #a84b23;outline-offset:5px}
+.wrap{width:min(1170px,calc(100% - 88px));margin:auto}.masthead{background:var(--navy);color:#fff8e9}.top{height:76px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #ffffff38;gap:1rem}.wordmark{color:var(--warm);font:bold .9rem var(--code);letter-spacing:.18em}.top nav{display:flex;gap:1.8rem;font-size:.84rem}.top nav a{text-decoration:none}.top nav a:hover{text-decoration:underline}
+.hero{display:grid;grid-template-columns:1.25fr .75fr;gap:55px;align-items:end;min-height:448px;padding:65px 0 58px}.edition{font:600 .8rem var(--code);letter-spacing:.15em;color:var(--warm)}
+h1,h2,h3,p{margin:0}h1{font:500 clamp(84px,12.4vw,172px)/.85 Georgia,serif;letter-spacing:-.09em;margin:.22em 0 .22em}h1 span{font:400 .36em var(--code);letter-spacing:-.07em;color:var(--warm);vertical-align:top;margin-left:.18em}.hero h2{font:500 clamp(24px,3vw,43px)/1.25 "Source Han Serif SC","Noto Serif CJK SC",serif;letter-spacing:.02em}
+.hero p{margin-top:1.1rem;max-width:48ch;color:#d8dfec;font-size:.95rem}.signal{border-top:1px solid #ffffff4d;align-self:end}.signal>div{display:grid;grid-template-columns:9rem 1fr;align-items:center;gap:.7rem;padding:.72rem .1rem;border-bottom:1px solid #ffffff4d}.signal strong{font:500 1.8rem Georgia,serif;letter-spacing:-.04em;color:var(--warm)}.signal span{font-size:.83rem;color:#f3eee2}.masthead .date{border-top:1px solid #ffffff38;color:#c6d2e3;padding:.8rem 0;font:.73rem var(--code);letter-spacing:.08em}
+main{padding:3.6rem 0 4.4rem}.chapter{scroll-margin-top:1rem;margin-top:4.1rem}.chapter:first-child{margin-top:0}.section-head{display:grid;grid-template-columns:minmax(210px,1fr) 1.4fr;align-items:end;gap:4rem;border-top:3px solid var(--ink);padding:1rem 0 1.25rem}.section-head h2{font:600 clamp(27px,3.2vw,43px)/1.23 "Source Han Serif SC","Noto Serif CJK SC",serif}.section-head p,.caption{font-size:.88rem;color:var(--muted)}.caption{margin:.7rem 0 0}
+.chart-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:2.8rem}.chart{border-top:1px solid var(--line);padding:1.03rem 0 1.2rem;min-width:0}.chart figcaption{display:flex;justify-content:space-between;align-items:baseline;gap:.5rem;margin-bottom:.75rem}.chart h3{font-size:1rem;letter-spacing:.02em}.chart small{font:.72rem var(--code);color:var(--muted)}figure{margin:0}.bar-row{display:grid;grid-template-columns:122px minmax(20px,1fr) 3.7rem;align-items:center;gap:.7rem;margin:.35rem 0;font-size:.73rem}.bar-row strong{text-align:right;font:600 .8rem var(--code);font-variant-numeric:tabular-nums}.bar-track{height:11px;background:#e5dfd3;display:block}.bar{display:block;height:100%;width:var(--pct);background:var(--blue)}.peer .bar{background:#7c898f}.base .bar{background:#a35532}.chart-key{display:flex;gap:1.2rem;flex-wrap:wrap;margin:.8rem 0 .25rem;font:.76rem var(--code);color:var(--muted)}.chart-key b{display:inline-block;width:.75rem;height:.62rem;background:var(--blue);margin-right:.35rem}.chart-key .peer-key{background:#7c898f}.chart-key .base-key{background:#a35532}
+.timeline{background:#e8e7df;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding:1.15rem 1.3rem;gap:1.2rem}.timeline div:not(:first-child){border-left:1px solid #aeb4ba;padding-left:1.15rem}.timeline strong{display:block;font:.94rem var(--code);color:#254a72;margin-bottom:.42rem}.timeline p{font-size:.83rem;color:#3a495b}.copy{display:grid;grid-template-columns:1fr 1fr;gap:2.5rem;margin-top:1.3rem}.copy h3{font-size:1.02rem;margin-bottom:.38rem}.copy p{font-size:.9rem;color:#344359}.copy code,td code{font-size:.86em}
+table{border-collapse:collapse;width:100%;font-size:.88rem}th,td{text-align:left;border-bottom:1px solid var(--line);padding:.67rem .5rem;vertical-align:top}thead th{font-size:.73rem;color:var(--muted);font-weight:700;border-bottom:1px solid var(--ink)}td.num{white-space:nowrap;color:#23456a;font:600 .9rem var(--code);font-variant-numeric:tabular-nums}.twrap{overflow-x:auto}details{border-top:1px solid var(--line);padding:.73rem 0}details:last-child{border-bottom:1px solid var(--line)}summary{cursor:pointer;font-size:.92rem;font-weight:600}details p{margin:.5rem 0 0 .95rem;font-size:.86rem;color:var(--muted)}.split{display:grid;grid-template-columns:1fr 1fr;gap:2.8rem}.source-list{padding-left:1.15rem;font-size:.83rem;color:var(--muted)}.source-list li{margin:.32rem 0}.foot{background:var(--navy);color:#e6eaf0;padding:1.2rem 0;font:.78rem var(--code)}.foot .wrap{display:flex;justify-content:space-between;gap:1rem}
+@media(max-width:840px){.wrap{width:calc(100% - 48px)}.hero{grid-template-columns:1fr;min-height:0;gap:2rem;padding:3rem 0 2.5rem}.signal{display:grid;grid-template-columns:1fr 1fr}.signal>div{grid-template-columns:auto 1fr;gap:.42rem}.signal strong{font-size:1.28rem}.signal span{font-size:.72rem}.top nav{gap:.9rem}.section-head{gap:1.5rem}.chart-grid{gap:0 1.3rem}.bar-row{grid-template-columns:94px 1fr 2.8rem;gap:.35rem}.copy,.split{gap:1.6rem}}
+@media(max-width:560px){.wrap{width:calc(100% - 34px)}.top{height:59px}.top nav{gap:.56rem;font-size:.72rem}.wordmark{letter-spacing:.08em;font-size:.72rem}.chart-grid,.section-head,.copy,.split{grid-template-columns:1fr}.section-head{gap:.45rem}.chapter{margin-top:3rem}.timeline{grid-template-columns:1fr 1fr;gap:1rem;padding:.9rem}.timeline div:not(:first-child){padding-left:.6rem}.timeline p{font-size:.77rem}.hero h1{font-size:clamp(77px,19vw,102px)}.signal>div{grid-template-columns:1fr;gap:.27rem;padding:.63rem .1rem}.bar-row{grid-template-columns:113px 1fr 3.2rem}.foot .wrap{flex-wrap:wrap}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+@media print{.masthead,.foot{background:white;color:var(--ink)}.masthead p,.masthead h2,.masthead .signal span{color:var(--ink)}.signal strong,.wordmark,.edition{color:var(--gold)}.top nav{display:none}.chart,.chapter,.timeline{break-inside:avoid}.wrap{width:100%}.hero{min-height:0;padding:1.5rem 0}body{background:white}}
+</style>
+</head>
+<body>
+<header class="masthead">
+ <div class="wrap">
+  <div class="top"><div class="wordmark">VELORI / ENGINE</div><nav aria-label="报告章节"><a href="#bench">基准</a><a href="#arch">架构</a><a href="#tests">合规</a><a href="#matrix">矩阵</a></nav></div>
+  <div class="hero">
+   <div><div class="edition">TECHNICAL REPORT · 2026.12</div><h1>Velori<span>1.0</span></h1><h2>架构与基准评测</h2><p>六种数据格式共享一条 16 字节 tape。用相同输入比较解析吞吐，再用上游用例界定兼容范围。</p></div>
+   <div class="signal" aria-label="主要测试结果">
+    <div><strong>@JSON@</strong><span>JSON · DOM 与直读各自通过</span></div>
+    <div><strong>@TOML@</strong><span>TOML 1.0.0 · 含预期值对照</span></div>
+    <div><strong>@XML@</strong><span>XML 第五版 · 无外部实体</span></div>
+    <div><strong>@YAMLJSON@</strong><span>YAML · 单文档 JSON 对照</span></div>
+   </div>
+  </div>
+  <div class="date">2026-12-04 &nbsp; / &nbsp; AMD RYZEN 7 8845H &nbsp; / &nbsp; C++20</div>
+ </div>
+</header>
+<main class="wrap">
+ <section class="chapter" id="bench" aria-labelledby="bench-title">
+  <div class="section-head"><h2 id="bench-title">吞吐横向评测</h2><p>横条按各工作负载的最高中位数缩放。数字以 GB/s 表示，包含解析和对应对象构建的用时。</p></div>
+  <div class="chart-grid">@CHARTS@</div>
+  @PERFORMANCE@
+  <div class="chart-key"><span><b></b>Velori 1.0</span><span><b class="base-key"></b>v0.5 快照</span><span><b class="peer-key"></b>同格式参考库</span></div>
+  <p class="caption">单线程，固定 CPU @BENCHMARK_CPU@，GCC 16.2.1 Release。每组预热 5 次，记录 7 个样本的中位数。Velori 基准单独启用 <code>-march=native</code>。pugixml 从缓冲区解析并复制输入，simdjson 使用预先填充的输入，yyjson 每次创建并销毁 DOM，各自沿用公开入口。typed 行包含 C++ 对象绑定。不同严格度、分配方式和输出模型会影响可比性。</p>
+ </section>
+ <section class="chapter" id="arch" aria-labelledby="arch-title">
+  <div class="section-head"><h2 id="arch-title">从输入到对象</h2><p>相同的 tape 支持查询和类型绑定。JSON 直读沿结构索引直接写入目标类型。</p></div>
+  <div class="timeline">
+   <div><strong>64 B · scan</strong><p>Highway 提取 JSON 结构位与 XML 标签位，YAML 用位掩码定位换行，直接生成普通映射与浅层序列的 tape。</p></div>
+   <div><strong>parse</strong><p>JSON 的 DOM 和跳过校验复用容器遍历，类型直读复用语法游标。XML DOM 将声明及 DTD 交给 Expat。TOML 先解析表状态。</p></div>
+   <div><strong>16 B · tape</strong><p>堆固定控制块保存 tape、输入和解码 arena，既有 Node 可跨 Document 移动。</p></div>
+   <div><strong>read / write</strong><p>查询、XPath 与 Serde 共用节点。ByteSink 完成输出后交换目标缓冲。</p></div>
+  </div>
+  <div class="copy">
+   <div><h3>借用与转义</h3><p>调用方持有原始输入时，普通字符串和键可以零拷贝。解码后的字符串由保留的 Document 提供存储。会丢弃该存储的便捷入口返回 <code>UnbufferedEscapeInView</code>。</p></div>
+   <div><h3>可重复的数值契约</h3><p>浮点由 <code>std::to_chars</code> 输出。ISO 日期与时间分型保留于 TOML tape。回归检查了 15 万组 float 与 double 随机位型、符号零及浮点边界值。</p></div>
+  </div>
+  @REUSE@
+ </section>
+ <section class="chapter" id="tests" aria-labelledby="tests-title">
+  <div class="section-head"><h2 id="tests-title">标准测试与范围</h2><p>上游 fixture 逐条执行。JSON 统计必须接受及必须拒绝的用例，TOML 同时比较合法输入的类型和值。</p></div>
+  <div class="twrap"><table><thead><tr><th scope="col">验证项</th><th scope="col">通过</th><th scope="col">范围</th></tr></thead><tbody>@CONFORMANCE@</tbody></table></div>
+  <p class="caption">XML 依据 W3C 2013 目录选择 XML 1.0 第五版适用用例，排除命名空间规范条目。外部实体关闭时，一些依赖外部声明的错误无法读取和判断。YAML 完整套件结果包含多文档流、复合映射键和循环引用，Tape 文档聚焦单根、标量键和有界展开。</p>
+ </section>
+ <section class="chapter" id="matrix" aria-labelledby="matrix-title">
+  <div class="section-head"><h2 id="matrix-title">构建与对抗性验证</h2><p>消毒器分别执行。交叉目标检查了完整解析入口的编译与链接，有模拟器运行结果的目标在表中标记。</p></div>
+  <div class="twrap"><table><thead><tr><th scope="col">目标</th><th scope="col">结果</th><th scope="col">验证内容</th></tr></thead><tbody>@MATRIX@</tbody></table></div>
+  <div class="split">
+   <div>
+    <h3 style="margin:1rem 0 .45rem">差分与边界复审</h3>
+    <details><summary>输入边界与所有权</summary><p>Python 标准库作为独立判定器。新增回归跨越 128 个 XML 窗口偏移，覆盖已存在 Node 的移动、未保留文档的视图、循环别名，以及输出引用自身目标缓冲区的场景。</p></details>
+    <details><summary>配置语法与写入</summary><p>测试了多种容器及 ankerl 的两种键类型、配置键的转义、TOML 合并表状态及 YAML 合并键。INI 与 dotenv 使用有记录的参考方言及 Velori 扩展。</p></details>
+   </div>
+   <div>
+    <h3 style="margin:1rem 0 .45rem">测试与规范来源</h3>
+    <ul class="source-list">
+     <li><a href="https://www.rfc-editor.org/rfc/rfc8259">RFC 8259</a> · <a href="https://github.com/nst/JSONTestSuite">nst/JSONTestSuite</a></li>
+     <li><a href="https://www.w3.org/TR/xml/">W3C XML 1.0 第五版</a> · <a href="https://www.w3.org/XML/Test/">W3C XML Test Suite</a></li>
+     <li><a href="https://toml.io/en/v1.0.0">TOML 1.0.0</a> · <a href="https://github.com/toml-lang/toml-test">toml-test</a></li>
+     <li><a href="https://yaml.org/spec/1.2.2/">YAML 1.2.2</a> · <a href="https://github.com/yaml/yaml-test-suite">YAML Test Suite</a></li>
+    </ul>
+   </div>
+  </div>
+ </section>
+</main>
+<footer class="foot"><div class="wrap"><span>VELORI / 1.0</span><span>复跑命令与逐例结果随 ZIP 提供</span></div></footer>
+</body>
+</html>
