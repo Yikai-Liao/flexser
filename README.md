@@ -1,11 +1,11 @@
-# Velori
+# Flexser
 
-Velori is a compiled C++20 multi-dialect parsing, serialization, and columnar bridge engine (`libvelori.a`) covering text/config formats (**XML 1.0 + XPath**, **RFC 8259 JSON**, **TOML v1.0.0**, **YAML 1.2.2**, **INI**, **dotenv**, **BEP-0003 Bencode**), row-oriented binary (**MessagePack**), and zero-copy columnar data (**Apache Arrow C Data Interface**).
+Flexser is a compiled C++20 multi-dialect parsing, serialization, and columnar bridge engine (`libflexser.a`) covering text/config formats (**XML 1.0 + XPath**, **RFC 8259 JSON**, **TOML v1.0.0**, **YAML 1.2.2**, **INI**, **dotenv**, **BEP-0003 Bencode**), row-oriented binary (**MessagePack**), and zero-copy columnar data (**Apache Arrow C Data Interface**).
 
-Public headers live under `<velori/velori.hpp>` with **zero `<hwy/highway.h>` leakage** — all wide Google Highway SIMD scanners (`NEON_BF16` / `AVX3_SPR` / `RVV`) and heavy state machines are compiled once inside `velori::velori` (`STATIC`), keeping downstream C++20 translation units fast (`~412 ms` at `-O2`, a **5.77x** compile-time reduction over the prior header-only layout) with zero external C parser or `libarrow` dependencies.
+Public headers live under `<flexser/flexser.hpp>` with **zero `<hwy/highway.h>` leakage** — all wide Google Highway SIMD scanners (`NEON_BF16` / `AVX3_SPR` / `RVV`) and heavy state machines are compiled once inside `flexser::flexser` (`STATIC`), keeping downstream C++20 translation units fast (`~412 ms` at `-O2`, a **5.77x** compile-time reduction over the prior header-only layout) with zero external C parser or `libarrow` dependencies.
 
 ```cpp
-#include <velori/velori.hpp>
+#include <flexser/flexser.hpp>
 
 struct Endpoint {
     std::string_view host;
@@ -15,20 +15,20 @@ struct Endpoint {
 
 int main() {
     constexpr std::string_view input = R"({"host":"gateway","port":8443,"tls":true})";
-    auto endpoint = velori::from_json<Endpoint>(input);
+    auto endpoint = flexser::from_json<Endpoint>(input);
     if (!endpoint) return 1;
 
     // Cross-dialect serialization & zero-copy binary round-trip
-    const std::string mp = velori::to_msgpack(*endpoint);
-    auto from_mp = velori::from_msgpack<Endpoint>(mp);
+    const std::string mp = flexser::to_msgpack(*endpoint);
+    auto from_mp = flexser::from_msgpack<Endpoint>(mp);
     if (!from_mp || from_mp->port != 8443) return 1;
 
     // Zero-dependency Apache Arrow C Data Interface (`ArrowSchema` + `ArrowArray`)
     std::vector<Endpoint> cluster{*endpoint, *from_mp};
-    velori::arrow::ScopedArrowSchema schema;
-    velori::arrow::ScopedArrowArray array;
-    velori::to_arrow(cluster, schema.get(), array.get());
-    auto view = velori::arrow::import_view_from_c<Endpoint>(schema.ref(), array.ref());
+    flexser::arrow::ScopedArrowSchema schema;
+    flexser::arrow::ScopedArrowArray array;
+    flexser::to_arrow(cluster, schema.get(), array.get());
+    auto view = flexser::arrow::import_view_from_c<Endpoint>(schema.ref(), array.ref());
     return (view && view->column_span<1>()[0] == 8443) ? 0 : 1;
 }
 ```
@@ -37,11 +37,11 @@ int main() {
 
 `Document` owns a heap-pinned `DocumentStorage` (16-byte flat preorder `TapeNode` array + `StringArena`). Moving a `Document` preserves all existing `Node` and range handles; destroying or overwriting it invalidates them. Keep borrowed input alive and unchanged while any node or borrowed view (`std::string_view`, `std::span<const std::byte>`) references it, or pass an rvalue `std::string&&` for owned DOM parsing.
 
-Dialects built on `<velori/core/dialect.hpp>` share a single deterministic grammar parameterized over `ScopedValueSink`:
+Dialects built on `<flexser/core/dialect.hpp>` share a single deterministic grammar parameterized over `ScopedValueSink`:
 - **`ValidateSink`**: zero-allocation syntax & structural validation.
-- **`TapeValueSink`**: emits Velori's 16-byte `Document` tape.
+- **`TapeValueSink`**: emits Flexser's 16-byte `Document` tape.
 - **`DirectSink<T>`**: zero-intermediate-tree single-pass C++20 aggregate/container decoding (`from_json`, `from_toml`, `from_yaml`, `from_bencode`, `from_msgpack`), borrowing unescaped strings/bytes directly from the input and rejecting unbuffered escapes or rvalue inputs (`forbid_views = true`) with `ErrorCode::UnbufferedEscapeInView`.
-- **`TranscodeSink<Emitter>`**: L1-streaming dialect-to-dialect transcoding (`velori::dialect::transcode<SrcDialect, DstEmitter>`) without materializing a DOM.
+- **`TranscodeSink<Emitter>`**: L1-streaming dialect-to-dialect transcoding (`flexser::dialect::transcode<SrcDialect, DstEmitter>`) without materializing a DOM.
 
 ## Dialect & Columnar Coverage
 
@@ -57,10 +57,10 @@ Dialects built on `<velori/core/dialect.hpp>` share a single deterministic gramm
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-  -DVELORI_NATIVE_ARCH=ON -DVELORI_BUILD_TESTS=ON -DVELORI_BUILD_BENCHMARKS=ON
+  -DFLEXSER_NATIVE_ARCH=ON -DFLEXSER_BUILD_TESTS=ON -DFLEXSER_BUILD_BENCHMARKS=ON
 cmake --build build -j
 ctest --test-dir build --output-on-failure
-./build/velori_bench 150
+./build/flexser_bench 150
 ```
 
-Enable `-DVELORI_BENCH_PEERS=ON` to benchmark against installed [pugixml](https://pugixml.org/), [simdjson](https://simdjson.org/), [yyjson](https://github.com/ibireme/yyjson), and [toml++](https://marzer.github.io/tomlplusplus/). See [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries and internal design.
+Enable `-DFLEXSER_BENCH_PEERS=ON` to benchmark against installed [pugixml](https://pugixml.org/), [simdjson](https://simdjson.org/), [yyjson](https://github.com/ibireme/yyjson), and [toml++](https://marzer.github.io/tomlplusplus/). See [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries and internal design.

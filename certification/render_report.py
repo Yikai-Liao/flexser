@@ -35,11 +35,11 @@ for name, rows in workloads.items():
     peak = max(float(item["median_gbs"]) for item, _ in rows)
     for item, current in sorted(rows, key=lambda entry: not entry[1]):
         engine = html.escape(item["engine"])
-        category = "" if engine.startswith("Velori") else " peer"
+        category = "" if engine.startswith("Flexser") else " peer"
         if not current:
             category = " base"
-            engine = engine.removeprefix("Velori ")
-            engine = "v0.5 " + engine.replace("Velori ", "")
+            engine = engine.removeprefix("Flexser ")
+            engine = "v0.5 " + engine.replace("Flexser ", "")
         value = float(item["median_gbs"])
         detail = f"样本区间 {float(item['min_gbs']):.3f}–{float(item['max_gbs']):.3f} GB/s"
         bars.append(f'<div class="bar-row{category}" title="{detail}"><span>{engine}</span>'

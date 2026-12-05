@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run unmodified upstream fixtures against the Velori conformance executable."""
+"""Run unmodified upstream fixtures against the Flexser conformance executable."""
 import argparse
 import datetime
 import json

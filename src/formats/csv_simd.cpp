@@ -1,8 +1,8 @@
-// Copyright (c) 2026 Velori Contributors. SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
 #include "../core/simd_hwy_internal.hpp"
-#include <velori/formats/csv.hpp>
+#include <flexser/formats/csv.hpp>
 
-namespace velori::csv::detail {
+namespace flexser::csv::detail {
 
 size_t find_csv_special_simd(const char* buf, size_t len, char delimiter) noexcept {
     constexpr uint64_t kOne = 0x0101010101010101ULL;
@@ -34,4 +34,4 @@ size_t find_csv_special_simd(const char* buf, size_t len, char delimiter) noexce
     return 32u + simd::find_byte4(buf + 32u, len - 32u, delimiter, '\n', '\r', '"');
 }
 
-} // namespace velori::csv::detail
+} // namespace flexser::csv::detail

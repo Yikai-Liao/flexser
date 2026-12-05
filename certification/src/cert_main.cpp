@@ -1,4 +1,4 @@
-#include <velori/velori.hpp>
+#include <flexser/flexser.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -40,7 +40,7 @@ bool approx_eq(double a, double b, double eps = 1e-9) noexcept {
 // Scenario 1: Streaming & Arbitrary-Chunk XML Parsing
 // ============================================================================
 struct RecordedEvent {
-    velori::xml::EventKind kind{};
+    flexser::xml::EventKind kind{};
     std::string name;
     std::string body;
     std::vector<std::pair<std::string, std::string>> attrs;
@@ -48,16 +48,16 @@ struct RecordedEvent {
     bool operator==(const RecordedEvent& o) const = default;
 };
 
-void record_pull_event(const velori::xml::PullEvent& ev, std::vector<RecordedEvent>& out) {
+void record_pull_event(const flexser::xml::PullEvent& ev, std::vector<RecordedEvent>& out) {
     RecordedEvent rec{};
     rec.kind = ev.kind;
     rec.name.assign(ev.name);
-    if (ev.kind == velori::xml::EventKind::Text) {
+    if (ev.kind == flexser::xml::EventKind::Text) {
         rec.body.assign(ev.unescaped_text());
     } else {
         rec.body.assign(ev.text);
     }
-    for (velori::Attribute a : ev.attributes()) {
+    for (flexser::Attribute a : ev.attributes()) {
         rec.attrs.emplace_back(std::string(a.name()), std::string(a.value()));
     }
     out.push_back(std::move(rec));
@@ -68,7 +68,7 @@ void test_scenario_1_streaming() {
     std::string xml = "\xEF\xBB\xBF";
     xml += "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
     xml += "<!-- prologue comment with <fake> &amp; markers -->\n";
-    xml += "<stream version=\"1.0\" title=\"Velori &amp; Rocket &#x1F680;\">\n";
+    xml += "<stream version=\"1.0\" title=\"Flexser &amp; Rocket &#x1F680;\">\n";
     for (int i = 0; i < 75; ++i) {
         xml += "  <frame seq=\"" + std::to_string(i) +
                "\" label=\"pkt-" + std::to_string(i) + " &amp; &#x1F680;\">";
@@ -86,11 +86,11 @@ void test_scenario_1_streaming() {
     // Reference event log via contiguous PullParser
     std::vector<RecordedEvent> baseline;
     {
-        velori::xml::PullParser pull(std::string_view{xml});
+        flexser::xml::PullParser pull(std::string_view{xml});
         while (true) {
-            velori::xml::PullEvent ev = pull.next();
-            if (ev.kind == velori::xml::EventKind::Eof) break;
-            CERT_CHECK(ev.kind != velori::xml::EventKind::Error);
+            flexser::xml::PullEvent ev = pull.next();
+            if (ev.kind == flexser::xml::EventKind::Eof) break;
+            CERT_CHECK(ev.kind != flexser::xml::EventKind::Error);
             record_pull_event(ev, baseline);
         }
         CERT_CHECK(!pull.has_error());
@@ -104,22 +104,22 @@ void test_scenario_1_streaming() {
     bool saw_rocket_attr = false;
     bool saw_rocket_text = false;
     for (const auto& e : baseline) {
-        if (e.kind == velori::xml::EventKind::Comment &&
+        if (e.kind == flexser::xml::EventKind::Comment &&
             e.body.find("prologue comment") != std::string::npos) {
             saw_comment = true;
         }
-        if (e.kind == velori::xml::EventKind::CData &&
+        if (e.kind == flexser::xml::EventKind::CData &&
             e.body == "<unparsed attr='1'> &amp; &#x1F680; [[keep]]") {
             saw_cdata = true;
         }
-        if (e.kind == velori::xml::EventKind::StartElement && e.name == "stream") {
+        if (e.kind == flexser::xml::EventKind::StartElement && e.name == "stream") {
             for (const auto& [k, v] : e.attrs) {
-                if (k == "title" && v == "Velori & Rocket " + rocket_utf8) {
+                if (k == "title" && v == "Flexser & Rocket " + rocket_utf8) {
                     saw_rocket_attr = true;
                 }
             }
         }
-        if (e.kind == velori::xml::EventKind::Text &&
+        if (e.kind == flexser::xml::EventKind::Text &&
             e.body == "Payload #0 <ok> & " + rocket_utf8 + " A") {
             saw_rocket_text = true;
         }
@@ -131,17 +131,17 @@ void test_scenario_1_streaming() {
 
     // Helper for fixed-size chunk feeding via StreamReader
     auto run_fixed_chunks = [&](size_t chunk_sz) {
-        velori::xml::StreamReader reader;
+        flexser::xml::StreamReader reader;
         std::vector<RecordedEvent> got;
         size_t pos = 0;
         while (pos < xml.size()) {
             const size_t n = (pos + chunk_sz <= xml.size()) ? chunk_sz : (xml.size() - pos);
             auto st = reader.feed(std::string_view(xml.data() + pos, n),
-                                  [&](const velori::xml::PullEvent& ev) { record_pull_event(ev, got); });
+                                  [&](const flexser::xml::PullEvent& ev) { record_pull_event(ev, got); });
             CERT_CHECK(st.has_value());
             pos += n;
         }
-        auto fin = reader.finish([&](const velori::xml::PullEvent& ev) { record_pull_event(ev, got); });
+        auto fin = reader.finish([&](const flexser::xml::PullEvent& ev) { record_pull_event(ev, got); });
         CERT_CHECK(fin.has_value());
         CERT_CHECK(got == baseline);
     };
@@ -153,7 +153,7 @@ void test_scenario_1_streaming() {
     // Irregular network packet schedule mixing 1B, 13B, 4096B, and prime boundaries
     {
         static constexpr size_t kPattern[] = {1, 1, 2, 5, 13, 1, 64, 13, 257, 4096, 13, 1, 512};
-        velori::xml::StreamReader reader;
+        flexser::xml::StreamReader reader;
         std::vector<RecordedEvent> got;
         size_t pos = 0;
         size_t step = 0;
@@ -161,55 +161,55 @@ void test_scenario_1_streaming() {
             const size_t want = kPattern[step % (sizeof(kPattern) / sizeof(kPattern[0]))];
             const size_t n = (pos + want <= xml.size()) ? want : (xml.size() - pos);
             auto st = reader.feed(std::string_view(xml.data() + pos, n),
-                                  [&](const velori::xml::PullEvent& ev) { record_pull_event(ev, got); });
+                                  [&](const flexser::xml::PullEvent& ev) { record_pull_event(ev, got); });
             CERT_CHECK(st.has_value());
             pos += n;
             ++step;
         }
-        auto fin = reader.finish([&](const velori::xml::PullEvent& ev) { record_pull_event(ev, got); });
+        auto fin = reader.finish([&](const flexser::xml::PullEvent& ev) { record_pull_event(ev, got); });
         CERT_CHECK(fin.has_value());
         CERT_CHECK(got == baseline);
     }
 
     // Error detection in PullParser (lexical unclosed tag / comment / CDATA)
     {
-        velori::xml::PullParser bad_tag("<root><item attr=\"unclosed");
+        flexser::xml::PullParser bad_tag("<root><item attr=\"unclosed");
         bool saw_err = false;
         while (true) {
             auto ev = bad_tag.next();
-            if (ev.kind == velori::xml::EventKind::Error) { saw_err = true; break; }
-            if (ev.kind == velori::xml::EventKind::Eof) break;
+            if (ev.kind == flexser::xml::EventKind::Error) { saw_err = true; break; }
+            if (ev.kind == flexser::xml::EventKind::Eof) break;
         }
         CERT_CHECK(saw_err && bad_tag.has_error());
-        CERT_CHECK(bad_tag.error().code == velori::ErrorCode::UnclosedTag);
+        CERT_CHECK(bad_tag.error().code == flexser::ErrorCode::UnclosedTag);
     }
 
     // Error detection in StreamReader across 1-byte chunks: unclosed element & mismatched tag
     {
         const std::string_view unclosed_xml = "<root><open k='1'>hello";
-        velori::xml::StreamReader sr;
+        flexser::xml::StreamReader sr;
         for (char ch : unclosed_xml) {
-            auto st = sr.feed(std::string_view(&ch, 1), [](const velori::xml::PullEvent&) {});
+            auto st = sr.feed(std::string_view(&ch, 1), [](const flexser::xml::PullEvent&) {});
             CERT_CHECK(st.has_value());
         }
-        auto fin = sr.finish([](const velori::xml::PullEvent&) {});
+        auto fin = sr.finish([](const flexser::xml::PullEvent&) {});
         CERT_CHECK(!fin.has_value());
-        CERT_CHECK(fin.error().code == velori::ErrorCode::UnclosedTag);
+        CERT_CHECK(fin.error().code == flexser::ErrorCode::UnclosedTag);
     }
     {
         const std::string_view mismatch_xml = "\xEF\xBB\xBF<root><alpha>data</beta></root>";
-        velori::xml::StreamReader sr;
-        velori::Error captured{velori::ErrorCode::Ok, 0, {}};
+        flexser::xml::StreamReader sr;
+        flexser::Error captured{flexser::ErrorCode::Ok, 0, {}};
         for (size_t i = 0; i < mismatch_xml.size(); i += 13) {
             const size_t n = (i + 13 <= mismatch_xml.size()) ? 13 : (mismatch_xml.size() - i);
-            auto st = sr.feed(mismatch_xml.substr(i, n), [](const velori::xml::PullEvent&) {});
+            auto st = sr.feed(mismatch_xml.substr(i, n), [](const flexser::xml::PullEvent&) {});
             if (!st) { captured = st.error(); break; }
         }
-        if (captured.code == velori::ErrorCode::Ok) {
-            auto fin = sr.finish([](const velori::xml::PullEvent&) {});
+        if (captured.code == flexser::ErrorCode::Ok) {
+            auto fin = sr.finish([](const flexser::xml::PullEvent&) {});
             if (!fin) captured = fin.error();
         }
-        CERT_CHECK(captured.code == velori::ErrorCode::MismatchedClosingTag);
+        CERT_CHECK(captured.code == flexser::ErrorCode::MismatchedClosingTag);
     }
 }
 
@@ -218,12 +218,12 @@ void test_scenario_1_streaming() {
 // ============================================================================
 void test_scenario_2_dom_and_xpath() {
     constexpr std::string_view kCatalogXml = R"xml(
-<catalog xmlns:ops="urn:velori:ops" rev="9">
+<catalog xmlns:ops="urn:flexser:ops" rev="9">
   <a><present><b_val>100</b_val></present></a>
   <department code="core">
-    <ops:service id="svc-1" tier="critical" tags="simd,avx512" active="true" ratio="0.875">Velori SIMD Engine</ops:service>
+    <ops:service id="svc-1" tier="critical" tags="simd,avx512" active="true" ratio="0.875">Flexser SIMD Engine</ops:service>
     <service id="svc-2" tier="standard" tags="scalar,fallback" active="false" ratio="0.125">Legacy Adapter</service>
-    <service id="svc-3" tier="critical" tags="simd,rvv" active="true" ratio="0.950">Velori RVV Kernel &amp; Rocket &#x1F680;</service>
+    <service id="svc-3" tier="critical" tags="simd,rvv" active="true" ratio="0.950">Flexser RVV Kernel &amp; Rocket &#x1F680;</service>
   </department>
   <department code="edge">
     <service id="svc-4" tier="critical" tags="stream,chunked" active="true">Stream Gateway</service>
@@ -231,9 +231,9 @@ void test_scenario_2_dom_and_xpath() {
 </catalog>
 )xml";
 
-    auto parsed = velori::xml::parse(kCatalogXml);
+    auto parsed = flexser::xml::parse(kCatalogXml);
     CERT_CHECK(parsed.has_value());
-    velori::Document& doc = *parsed;
+    flexser::Document& doc = *parsed;
 
     // Null-object deep chained navigation & out-of-bounds array indexing without null checks
     CERT_CHECK(doc["a"]["missing"]["b"].as<int>(42) == 42);
@@ -246,27 +246,27 @@ void test_scenario_2_dom_and_xpath() {
     CERT_CHECK(doc["a"]["missing"].attr<int>("none", 77) == 77);
 
     // JSON array out-of-bounds null-object chaining
-    auto jdoc = velori::json::parse(R"({"a":{"items":[10,20,30]}})");
+    auto jdoc = flexser::json::parse(R"({"a":{"items":[10,20,30]}})");
     CERT_CHECK(jdoc.has_value());
     CERT_CHECK((*jdoc)["a"]["items"][1].as<int>(-1) == 20);
     CERT_CHECK((*jdoc)["a"]["items"][50]["nested"].as<int>(42) == 42);
     CERT_CHECK((*jdoc)["a"]["missing"]["b"].as<int>(42) == 42);
 
     // Attribute iteration, namespace prefix/local_name, and scalar conversions
-    velori::Node root = doc.root();
+    flexser::Node root = doc.root();
     CERT_CHECK(root.name() == "catalog");
     CERT_CHECK(root.attr<int>("rev", 0) == 9);
     size_t root_attr_count = 0;
-    for (velori::Attribute a : root.attributes()) {
+    for (flexser::Attribute a : root.attributes()) {
         ++root_attr_count;
         if (a.prefix() == "xmlns") {
             CERT_CHECK(a.local_name() == "ops");
-            CERT_CHECK(a.value() == "urn:velori:ops");
+            CERT_CHECK(a.value() == "urn:flexser:ops");
         }
     }
     CERT_CHECK(root_attr_count == 2);
 
-    velori::Node first_svc = doc["department"]["ops:service"];
+    flexser::Node first_svc = doc["department"]["ops:service"];
     CERT_CHECK(static_cast<bool>(first_svc));
     CERT_CHECK(first_svc.prefix() == "ops");
     CERT_CHECK(first_svc.local_name() == "service");
@@ -277,36 +277,36 @@ void test_scenario_2_dom_and_xpath() {
     CERT_CHECK(first_svc.parent().name() == "department");
 
     // CompiledXPath queries (paths, attribute predicates, contains, starts-with, count)
-    auto run_xpath_assertions = [&](const velori::Document& target_doc) {
-        auto q_path = velori::xml::CompiledXPath::compile("/catalog/department/service");
+    auto run_xpath_assertions = [&](const flexser::Document& target_doc) {
+        auto q_path = flexser::xml::CompiledXPath::compile("/catalog/department/service");
         CERT_CHECK(q_path.has_value());
         auto hits_path = q_path->eval(target_doc);
         CERT_CHECK(hits_path.size() == 3); // 3 unprefixed <service>, 1 <ops:service>
 
-        auto q_pred = velori::xml::CompiledXPath::compile("//service[@tier='critical']");
+        auto q_pred = flexser::xml::CompiledXPath::compile("//service[@tier='critical']");
         CERT_CHECK(q_pred.has_value());
         auto hits_pred = q_pred->eval(target_doc);
         CERT_CHECK(hits_pred.size() == 2);
         CERT_CHECK(hits_pred[0].node.attr("id").value() == "svc-3");
         CERT_CHECK(hits_pred[1].node.attr("id").value() == "svc-4");
 
-        auto q_contains_txt = velori::xml::CompiledXPath::compile("//service[contains(., 'Rocket')]");
+        auto q_contains_txt = flexser::xml::CompiledXPath::compile("//service[contains(., 'Rocket')]");
         CERT_CHECK(q_contains_txt.has_value());
         auto hits_ct = q_contains_txt->eval(target_doc);
         CERT_CHECK(hits_ct.size() == 1);
         CERT_CHECK(hits_ct[0].node.attr("id").value() == "svc-3");
 
-        auto q_contains_attr = velori::xml::CompiledXPath::compile("//*[@tier='critical'][contains(@tags, 'simd')]");
+        auto q_contains_attr = flexser::xml::CompiledXPath::compile("//*[@tier='critical'][contains(@tags, 'simd')]");
         CERT_CHECK(q_contains_attr.has_value());
         auto hits_ca = q_contains_attr->eval(target_doc);
         CERT_CHECK(hits_ca.size() == 2); // svc-1 and svc-3
 
-        auto q_count = velori::xml::CompiledXPath::compile("count(//service[@active='true'])");
+        auto q_count = flexser::xml::CompiledXPath::compile("count(//service[@active='true'])");
         CERT_CHECK(q_count.has_value());
         CERT_CHECK(q_count->is_count_query());
         CERT_CHECK(q_count->eval_count(target_doc) == 2);
 
-        auto direct_cnt = velori::xml::xpath_count(target_doc, "//department[@code='core']/*");
+        auto direct_cnt = flexser::xml::xpath_count(target_doc, "//department[@code='core']/*");
         CERT_CHECK(direct_cnt.has_value() && *direct_cnt == 3);
     };
 
@@ -320,32 +320,32 @@ void test_scenario_2_dom_and_xpath() {
 // Scenario 3: Zero-Macro C++20 Struct Serde & Zero-Copy Lifecycle
 // ============================================================================
 struct EndpointView {
-    velori::Attr<std::string_view> protocol{};
-    velori::Text<std::string_view> uri{};
+    flexser::Attr<std::string_view> protocol{};
+    flexser::Text<std::string_view> uri{};
 };
 
 struct RouteZeroCopy {
-    velori::Attr<std::string_view> name{};
-    velori::Rename<"max-retries", int> max_retries = 3;
+    flexser::Attr<std::string_view> name{};
+    flexser::Rename<"max-retries", int> max_retries = 3;
     int timeout_ms = 1500;
     std::optional<std::string_view> fallback_pool{};
     EndpointView target{};
 };
 
 struct GatewayZeroCopy {
-    velori::Attr<std::string_view> version{};
+    flexser::Attr<std::string_view> version{};
     std::vector<RouteZeroCopy> routes{};
 };
 
 struct EndpointOwned {
-    velori::Attr<std::string> protocol{};
-    velori::Text<std::string> uri{};
+    flexser::Attr<std::string> protocol{};
+    flexser::Text<std::string> uri{};
     bool operator==(const EndpointOwned&) const = default;
 };
 
 struct MeshServiceConfig {
-    velori::Attr<std::string> service_id{};
-    velori::Rename<"max-retries", int> max_retries = 4;
+    flexser::Attr<std::string> service_id{};
+    flexser::Rename<"max-retries", int> max_retries = 4;
     int timeout_ms = 2500;
     bool enable_mtls = true;
     std::optional<std::string> region{};
@@ -356,8 +356,8 @@ struct MeshServiceConfig {
 };
 
 struct FlatEnvConfig {
-    std::string app_name = "velori";
-    velori::Rename<"http_port", int> http_port = 8080;
+    std::string app_name = "flexser";
+    flexser::Rename<"http_port", int> http_port = 8080;
     double trace_ratio = 0.25;
     bool debug_mode = false;
     bool operator==(const FlatEnvConfig&) const = default;
@@ -384,9 +384,9 @@ void test_scenario_3_serde_and_roundtrip() {
         "</route>"
         "</gateway>";
 
-    auto zc_doc = velori::xml::parse(std::string_view{raw_zc_xml});
+    auto zc_doc = flexser::xml::parse(std::string_view{raw_zc_xml});
     CERT_CHECK(zc_doc.has_value());
-    auto zc_res = velori::from_doc<GatewayZeroCopy>(*zc_doc);
+    auto zc_res = flexser::from_doc<GatewayZeroCopy>(*zc_doc);
     CERT_CHECK(zc_res.has_value());
 
     const char* buf_begin = raw_zc_xml.data();
@@ -426,7 +426,7 @@ void test_scenario_3_serde_and_roundtrip() {
             "<tag>pci</tag><tag>tier0</tag>"
             "<quotas><read_qps>5000</read_qps><write_qps>1200</write_qps></quotas>"
             "</service>";
-        auto r = velori::from_xml<MeshServiceConfig>(tmp_xml);
+        auto r = flexser::from_xml<MeshServiceConfig>(tmp_xml);
         CERT_CHECK(r.has_value());
         std::memset(tmp_xml.data(), 'X', tmp_xml.size());
         from_transient_xml = std::move(*r);
@@ -447,21 +447,21 @@ void test_scenario_3_serde_and_roundtrip() {
     full_cfg.timeout_ms = 900;
 
     // XML round-trip (preserves Attr, Text, Rename, optional, vector, map)
-    const std::string xml_wire = velori::to_xml(full_cfg, "MeshServiceConfig");
-    auto rt_xml = velori::from_xml<MeshServiceConfig>(xml_wire);
+    const std::string xml_wire = flexser::to_xml(full_cfg, "MeshServiceConfig");
+    auto rt_xml = flexser::from_xml<MeshServiceConfig>(xml_wire);
     CERT_CHECK(rt_xml.has_value());
     CERT_CHECK(*rt_xml == full_cfg);
 
     // Cross-format nested struct round-trip (Attr, Rename, optional, vector, map, nested struct)
-    // Note: velori::Text<T> is an XML character-data annotation; non-XML formats bind normal fields/Attr<T>.
+    // Note: flexser::Text<T> is an XML character-data annotation; non-XML formats bind normal fields/Attr<T>.
     struct UpstreamPool {
-        velori::Attr<std::string> protocol{};
+        flexser::Attr<std::string> protocol{};
         std::string address{};
         bool operator==(const UpstreamPool&) const = default;
     };
     struct CrossFormatCluster {
-        velori::Attr<std::string> service_id{};
-        velori::Rename<"max-retries", int> max_retries = 4;
+        flexser::Attr<std::string> service_id{};
+        flexser::Rename<"max-retries", int> max_retries = 4;
         int timeout_ms = 2500;
         bool enable_mtls = true;
         std::optional<std::string> region{};
@@ -480,20 +480,20 @@ void test_scenario_3_serde_and_roundtrip() {
     xfmt.tags = {"pci", "tier0"};
     xfmt.quotas = {{"read_qps", 5000}, {"write_qps", 1200}};
 
-    const std::string x_xml = velori::to_xml(xfmt, "Cluster");
-    auto rx_xml = velori::from_xml<CrossFormatCluster>(x_xml);
+    const std::string x_xml = flexser::to_xml(xfmt, "Cluster");
+    auto rx_xml = flexser::from_xml<CrossFormatCluster>(x_xml);
     CERT_CHECK(rx_xml.has_value() && *rx_xml == xfmt);
 
-    const std::string json_wire = velori::to_json(xfmt);
-    auto rt_json = velori::from_json<CrossFormatCluster>(json_wire);
+    const std::string json_wire = flexser::to_json(xfmt);
+    auto rt_json = flexser::from_json<CrossFormatCluster>(json_wire);
     CERT_CHECK(rt_json.has_value() && *rt_json == xfmt);
 
-    const std::string toml_wire = velori::to_toml(xfmt);
-    auto rt_toml = velori::from_toml<CrossFormatCluster>(toml_wire);
+    const std::string toml_wire = flexser::to_toml(xfmt);
+    auto rt_toml = flexser::from_toml<CrossFormatCluster>(toml_wire);
     CERT_CHECK(rt_toml.has_value() && *rt_toml == xfmt);
 
-    const std::string yaml_wire = velori::to_yaml(xfmt);
-    auto rt_yaml = velori::from_yaml<CrossFormatCluster>(yaml_wire);
+    const std::string yaml_wire = flexser::to_yaml(xfmt);
+    auto rt_yaml = flexser::from_yaml<CrossFormatCluster>(yaml_wire);
     CERT_CHECK(rt_yaml.has_value() && *rt_yaml == xfmt);
 
     // INI round-trip (sectioned scalar config)
@@ -504,14 +504,14 @@ void test_scenario_3_serde_and_roundtrip() {
     ini_orig.gateway.http_port = 9443;
     ini_orig.gateway.trace_ratio = 0.5;
     ini_orig.gateway.debug_mode = true;
-    const std::string ini_wire = velori::to_ini(ini_orig);
-    auto rt_ini = velori::from_ini<SectionedIniConfig>(ini_wire);
+    const std::string ini_wire = flexser::to_ini(ini_orig);
+    auto rt_ini = flexser::from_ini<SectionedIniConfig>(ini_wire);
     CERT_CHECK(rt_ini.has_value());
     CERT_CHECK(*rt_ini == ini_orig);
 
     // .env round-trip (flat environment config)
-    const std::string env_wire = velori::to_env(ini_orig.gateway);
-    auto rt_env = velori::from_env<FlatEnvConfig>(env_wire);
+    const std::string env_wire = flexser::to_env(ini_orig.gateway);
+    auto rt_env = flexser::from_env<FlatEnvConfig>(env_wire);
     CERT_CHECK(rt_env.has_value());
     CERT_CHECK(*rt_env == ini_orig.gateway);
 }
@@ -521,7 +521,7 @@ void test_scenario_3_serde_and_roundtrip() {
 // ============================================================================
 struct UnifiedAppConfig {
     std::string cluster{};
-    velori::Rename<"listen-port", int> listen_port = 80;
+    flexser::Rename<"listen-port", int> listen_port = 80;
     double sample_rate = 1.0;
     bool tls_enabled = false;
     std::optional<std::string> zone{};
@@ -537,13 +537,13 @@ struct UnifiedAppConfig {
     }
 };
 
-UnifiedAppConfig extract_via_unified_dom(const velori::Document& doc) {
+UnifiedAppConfig extract_via_unified_dom(const flexser::Document& doc) {
     UnifiedAppConfig out{};
     out.cluster = std::string(doc["cluster"].as_str(""));
     out.listen_port = doc["listen-port"].as<int>(-1);
     out.sample_rate = doc["sample_rate"].as<double>(-1.0);
     out.tls_enabled = doc["tls_enabled"].as<bool>(false);
-    if (velori::Node z = doc["zone"]; z && !z.is_null()) {
+    if (flexser::Node z = doc["zone"]; z && !z.is_null()) {
         out.zone = std::string(z.as_str());
     }
     out.max_conns = doc["max_conns"].as<int>(4096);
@@ -610,12 +610,12 @@ zone='dfw-1a'
     expected.max_conns = 4096;
 
     // 1. Struct Serde equivalence across all 6 formats
-    auto s_xml  = velori::from_xml<UnifiedAppConfig>(kXml);
-    auto s_json = velori::from_json<UnifiedAppConfig>(kJson);
-    auto s_toml = velori::from_toml<UnifiedAppConfig>(kToml);
-    auto s_yaml = velori::from_yaml<UnifiedAppConfig>(kYaml);
-    auto s_ini  = velori::from_ini<UnifiedAppConfig>(kIni);
-    auto s_env  = velori::from_env<UnifiedAppConfig>(kEnv);
+    auto s_xml  = flexser::from_xml<UnifiedAppConfig>(kXml);
+    auto s_json = flexser::from_json<UnifiedAppConfig>(kJson);
+    auto s_toml = flexser::from_toml<UnifiedAppConfig>(kToml);
+    auto s_yaml = flexser::from_yaml<UnifiedAppConfig>(kYaml);
+    auto s_ini  = flexser::from_ini<UnifiedAppConfig>(kIni);
+    auto s_env  = flexser::from_env<UnifiedAppConfig>(kEnv);
 
     CERT_CHECK(s_xml.has_value()  && *s_xml  == expected);
     CERT_CHECK(s_json.has_value() && *s_json == expected);
@@ -625,19 +625,19 @@ zone='dfw-1a'
     CERT_CHECK(s_env.has_value()  && *s_env  == expected);
 
     // 2. Unified Document / Node API equivalence across all 6 formats
-    const std::pair<velori::Format, std::string_view> inputs[6] = {
-        {velori::Format::Xml,  kXml},
-        {velori::Format::Json, kJson},
-        {velori::Format::Toml, kToml},
-        {velori::Format::Yaml, kYaml},
-        {velori::Format::Ini,  kIni},
-        {velori::Format::Env,  kEnv},
+    const std::pair<flexser::Format, std::string_view> inputs[6] = {
+        {flexser::Format::Xml,  kXml},
+        {flexser::Format::Json, kJson},
+        {flexser::Format::Toml, kToml},
+        {flexser::Format::Yaml, kYaml},
+        {flexser::Format::Ini,  kIni},
+        {flexser::Format::Env,  kEnv},
     };
     for (const auto& [fmt, text] : inputs) {
-        auto doc = velori::parse(text, fmt);
+        auto doc = flexser::parse(text, fmt);
         CERT_CHECK(doc.has_value());
         CERT_CHECK(extract_via_unified_dom(*doc) == expected);
-        auto from_d = velori::from_doc<UnifiedAppConfig>(*doc);
+        auto from_d = flexser::from_doc<UnifiedAppConfig>(*doc);
         CERT_CHECK(from_d.has_value() && *from_d == expected);
     }
 
@@ -648,30 +648,30 @@ sample_rate = 0.125
 tls_enabled = true
 zone = "dfw-1a"
 )";
-    CERT_CHECK(velori::from_str<UnifiedAppConfig>(kXml).value_or(UnifiedAppConfig{}) == expected);
-    CERT_CHECK(velori::from_str<UnifiedAppConfig>(kJson).value_or(UnifiedAppConfig{}) == expected);
-    CERT_CHECK(velori::from_str<UnifiedAppConfig>(kTomlNoHeaderComment).value_or(UnifiedAppConfig{}) == expected);
-    CERT_CHECK(velori::from_str<UnifiedAppConfig>(kYaml).value_or(UnifiedAppConfig{}) == expected);
+    CERT_CHECK(flexser::from_str<UnifiedAppConfig>(kXml).value_or(UnifiedAppConfig{}) == expected);
+    CERT_CHECK(flexser::from_str<UnifiedAppConfig>(kJson).value_or(UnifiedAppConfig{}) == expected);
+    CERT_CHECK(flexser::from_str<UnifiedAppConfig>(kTomlNoHeaderComment).value_or(UnifiedAppConfig{}) == expected);
+    CERT_CHECK(flexser::from_str<UnifiedAppConfig>(kYaml).value_or(UnifiedAppConfig{}) == expected);
 }
 
 // ============================================================================
 // Scenario 5: Compile-Time Dangling Rejection & SSO Rvalue Move Safety
 // ============================================================================
-static_assert(!std::is_constructible_v<velori::xml::PullParser, std::string>,
+static_assert(!std::is_constructible_v<flexser::xml::PullParser, std::string>,
               "PullParser(std::string&&) temporary must be rejected at compile time");
-static_assert(!std::is_constructible_v<velori::xml::PullParser, std::string&&>,
+static_assert(!std::is_constructible_v<flexser::xml::PullParser, std::string&&>,
               "PullParser(std::string&&) rvalue reference must be rejected at compile time");
-static_assert(std::is_constructible_v<velori::xml::PullParser, std::string_view>,
+static_assert(std::is_constructible_v<flexser::xml::PullParser, std::string_view>,
               "PullParser(std::string_view) must be allowed");
-static_assert(std::is_constructible_v<velori::xml::PullParser, const std::string&>,
+static_assert(std::is_constructible_v<flexser::xml::PullParser, const std::string&>,
               "PullParser(const std::string&) lvalue must be allowed");
 
-[[gnu::noinline]] velori::Result<velori::Document> make_moved_sso_xml_doc() {
+[[gnu::noinline]] flexser::Result<flexser::Document> make_moved_sso_xml_doc() {
     // 13-byte payload fits strictly inside SSO inline storage (<= 15B on libstdc++/libc++)
-    auto res = velori::xml::parse(std::string("<tiny k='1'/>"));
+    auto res = flexser::xml::parse(std::string("<tiny k='1'/>"));
     if (!res) return res.error();
-    velori::Document hop1 = std::move(*res);
-    velori::Document hop2{};
+    flexser::Document hop1 = std::move(*res);
+    flexser::Document hop2{};
     hop2 = std::move(hop1);
     return hop2;
 }
@@ -689,14 +689,14 @@ void test_scenario_5_lifetime_and_sso_move() {
     CERT_CHECK(moved_res.has_value());
 
     // Force additional moves via std::vector reallocation under ASan
-    std::vector<velori::Document> bag;
+    std::vector<flexser::Document> bag;
     bag.reserve(1);
     bag.push_back(std::move(*moved_res));
-    bag.push_back(*velori::json::parse(std::string("{\"k\":1}")));
-    bag.push_back(*velori::toml::parse(std::string("k = 1")));
-    bag.push_back(*velori::yaml::parse(std::string("k: 1")));
-    bag.push_back(*velori::ini::parse(std::string("k = 1")));
-    bag.push_back(*velori::env::parse(std::string("k=1")));
+    bag.push_back(*flexser::json::parse(std::string("{\"k\":1}")));
+    bag.push_back(*flexser::toml::parse(std::string("k = 1")));
+    bag.push_back(*flexser::yaml::parse(std::string("k: 1")));
+    bag.push_back(*flexser::ini::parse(std::string("k = 1")));
+    bag.push_back(*flexser::env::parse(std::string("k=1")));
     clobber_stack_frame();
 
     CERT_CHECK(bag[0].root().name() == "tiny");
@@ -707,31 +707,31 @@ void test_scenario_5_lifetime_and_sso_move() {
 }
 
 // ============================================================================
-// Scenario 6: Third-Party Format Extension via Public `velori::DocumentBuilder`
+// Scenario 6: Third-Party Format Extension via Public `flexser::DocumentBuilder`
 // ============================================================================
 // Compact 25-line zero-copy parser for `"sec: k=v | k2=v2\n"` custom config records:
-velori::Result<velori::Document> parse_kvpipe(std::string_view src) {
-    velori::Document doc;
-    velori::DocumentBuilder b(doc, velori::Format::Ini, src.data(), src.size(), 16);
-    const uint32_t root = b.emit_container(velori::NodeKind::Object, 0, 0, 0);
+flexser::Result<flexser::Document> parse_kvpipe(std::string_view src) {
+    flexser::Document doc;
+    flexser::DocumentBuilder b(doc, flexser::Format::Ini, src.data(), src.size(), 16);
+    const uint32_t root = b.emit_container(flexser::NodeKind::Object, 0, 0, 0);
     auto off = [&](std::string_view s) { return static_cast<uint32_t>(s.data() - src.data()); };
     for (size_t p = 0; p < src.size();) {
         const size_t eol = std::min(src.find('\n', p), src.size());
-        std::string_view ln = velori::num::trim_ascii(src.substr(p, eol - p));
+        std::string_view ln = flexser::num::trim_ascii(src.substr(p, eol - p));
         p = eol + 1;
         if (ln.empty() || ln[0] == '#') continue;
         const size_t col = ln.find(':');
-        if (col == std::string_view::npos) return velori::Error{velori::ErrorCode::InvalidSyntax, off(ln)};
-        const auto sec = velori::num::trim_ascii(ln.substr(0, col));
-        const uint32_t s_id = b.emit_container(velori::NodeKind::Object, root, off(sec), uint32_t(sec.size()));
+        if (col == std::string_view::npos) return flexser::Error{flexser::ErrorCode::InvalidSyntax, off(ln)};
+        const auto sec = flexser::num::trim_ascii(ln.substr(0, col));
+        const uint32_t s_id = b.emit_container(flexser::NodeKind::Object, root, off(sec), uint32_t(sec.size()));
         for (size_t q = col + 1; q <= ln.size();) {
             const size_t bar = std::min(ln.find('|', q), ln.size());
-            const auto kv = velori::num::trim_ascii(ln.substr(q, bar - q));
+            const auto kv = flexser::num::trim_ascii(ln.substr(q, bar - q));
             q = bar + 1;
             const size_t eq = kv.find('=');
-            if (eq == std::string_view::npos) return velori::Error{velori::ErrorCode::InvalidSyntax, off(kv)};
-            const auto k = velori::num::trim_ascii(kv.substr(0, eq)), v = velori::num::trim_ascii(kv.substr(eq + 1));
-            b.emit_keyed_leaf(velori::NodeKind::String, s_id, off(k), uint32_t(k.size()), false, off(v), uint32_t(v.size()));
+            if (eq == std::string_view::npos) return flexser::Error{flexser::ErrorCode::InvalidSyntax, off(kv)};
+            const auto k = flexser::num::trim_ascii(kv.substr(0, eq)), v = flexser::num::trim_ascii(kv.substr(eq + 1));
+            b.emit_keyed_leaf(flexser::NodeKind::String, s_id, off(k), uint32_t(k.size()), false, off(v), uint32_t(v.size()));
         }
         b.close_container(s_id);
     }
@@ -743,7 +743,7 @@ velori::Result<velori::Document> parse_kvpipe(std::string_view src) {
 struct CustomEngineSection {
     std::string_view codec{};
     int lanes = 1;
-    velori::Rename<"fast-math", bool> fast_math = false;
+    flexser::Rename<"fast-math", bool> fast_math = false;
 };
 
 struct CustomPipelineConfig {
@@ -767,7 +767,7 @@ void test_scenario_6_custom_format_builder() {
     CERT_CHECK((*doc)["io"]["codec"].as_str() == "uring");
 
     // Inherited Zero-Macro C++20 Zero-Copy Serde (`from_doc<T>`)
-    auto cfg = velori::from_doc<CustomPipelineConfig>(*doc);
+    auto cfg = flexser::from_doc<CustomPipelineConfig>(*doc);
     CERT_CHECK(cfg.has_value());
     CERT_CHECK(cfg->simd.codec == "avx512");
     CERT_CHECK(cfg->simd.codec.data() >= kCustomInput.data() &&
@@ -795,10 +795,10 @@ void test_scenario_7_errors_and_line_col() {
         "  <section>\n"
         "    </wrong>\n"
         "</root>\n";
-    auto rx = velori::xml::parse(kBadXml);
+    auto rx = flexser::xml::parse(kBadXml);
     CERT_CHECK(!rx.has_value());
-    CERT_CHECK(rx.error().code == velori::ErrorCode::MismatchedClosingTag);
-    const velori::SourceLocation loc_xml = rx.error().locate(kBadXml);
+    CERT_CHECK(rx.error().code == flexser::ErrorCode::MismatchedClosingTag);
+    const flexser::SourceLocation loc_xml = rx.error().locate(kBadXml);
     CERT_CHECK(loc_xml.line == 4);
     CERT_CHECK(loc_xml.column == 5);
     const std::string formatted = rx.error().format(kBadXml);
@@ -810,10 +810,10 @@ void test_scenario_7_errors_and_line_col() {
         "  \"ok\": 123,\n"
         "  \"broken\": @bad\n"
         "}\n";
-    auto rj = velori::json::parse(kBadJson);
+    auto rj = flexser::json::parse(kBadJson);
     CERT_CHECK(!rj.has_value());
-    CERT_CHECK(rj.error().code == velori::ErrorCode::InvalidSyntax);
-    const velori::SourceLocation loc_json = rj.error().locate(kBadJson);
+    CERT_CHECK(rj.error().code == flexser::ErrorCode::InvalidSyntax);
+    const flexser::SourceLocation loc_json = rj.error().locate(kBadJson);
     CERT_CHECK(loc_json.line == 3);
     CERT_CHECK(loc_json.column == 13);
 
@@ -826,62 +826,62 @@ void test_scenario_7_errors_and_line_col() {
     bad_utf8_xml.push_back(static_cast<char>(0xAF));
     bad_utf8_xml += "</bad>\n</doc>";
 
-    auto ru_xml = velori::xml::parse(bad_utf8_xml, velori::xml::ParseOptions{.validate_utf8 = true});
+    auto ru_xml = flexser::xml::parse(bad_utf8_xml, flexser::xml::ParseOptions{.validate_utf8 = true});
     CERT_CHECK(!ru_xml.has_value());
-    CERT_CHECK(ru_xml.error().code == velori::ErrorCode::InvalidUtf8);
-    const velori::SourceLocation loc_u8 = ru_xml.error().locate(bad_utf8_xml);
+    CERT_CHECK(ru_xml.error().code == flexser::ErrorCode::InvalidUtf8);
+    const flexser::SourceLocation loc_u8 = ru_xml.error().locate(bad_utf8_xml);
     CERT_CHECK(loc_u8.line == 3);
     CERT_CHECK(loc_u8.column == 10);
 
     // Truncated 4-byte Emoji in JSON with validate_utf8 = true
     std::string bad_utf8_json = "{\"msg\":\"hi \xF0\x9F\x9A\"}";
-    auto ru_json = velori::json::parse(bad_utf8_json, velori::json::ParseOptions{.validate_utf8 = true});
+    auto ru_json = flexser::json::parse(bad_utf8_json, flexser::json::ParseOptions{.validate_utf8 = true});
     CERT_CHECK(!ru_json.has_value());
-    CERT_CHECK(ru_json.error().code == velori::ErrorCode::InvalidUtf8);
+    CERT_CHECK(ru_json.error().code == flexser::ErrorCode::InvalidUtf8);
     CERT_CHECK(ru_json.error().locate(bad_utf8_json).line == 1);
     CERT_CHECK(ru_json.error().locate(bad_utf8_json).column == 12);
 
-    // UTF-16 surrogate 0xED 0xA0 0x80 rejected by velori::utf8::validate
+    // UTF-16 surrogate 0xED 0xA0 0x80 rejected by flexser::utf8::validate
     const std::string surrogate_seq = "ok\n\xED\xA0\x80";
     size_t bad_off = 0;
-    CERT_CHECK(!velori::utf8::validate(surrogate_seq, &bad_off));
+    CERT_CHECK(!flexser::utf8::validate(surrogate_seq, &bad_off));
     CERT_CHECK(bad_off == 3);
 
     // 4. Serde TypeMismatch handling + value_or fallback under -fno-exceptions
-    auto tm_xml = velori::from_xml<StrictPortConfig>("<cfg><port>not_a_number</port><weight>1.5</weight></cfg>");
+    auto tm_xml = flexser::from_xml<StrictPortConfig>("<cfg><port>not_a_number</port><weight>1.5</weight></cfg>");
     CERT_CHECK(!tm_xml.has_value());
-    CERT_CHECK(tm_xml.error().code == velori::ErrorCode::TypeMismatch);
+    CERT_CHECK(tm_xml.error().code == flexser::ErrorCode::TypeMismatch);
     const StrictPortConfig safe_cfg = tm_xml.value_or(StrictPortConfig{9000, 2.0});
     CERT_CHECK(safe_cfg.port == 9000 && approx_eq(safe_cfg.weight, 2.0));
 
-    auto tm_json = velori::from_json<StrictPortConfig>(R"({"port":8080,"weight":"nan_str"})");
+    auto tm_json = flexser::from_json<StrictPortConfig>(R"({"port":8080,"weight":"nan_str"})");
     CERT_CHECK(!tm_json.has_value());
-    CERT_CHECK(tm_json.error().code == velori::ErrorCode::TypeMismatch);
+    CERT_CHECK(tm_json.error().code == flexser::ErrorCode::TypeMismatch);
 
     // Invalid XPath error code
-    auto bad_xp = velori::xml::CompiledXPath::compile("//item[@unclosed");
+    auto bad_xp = flexser::xml::CompiledXPath::compile("//item[@unclosed");
     CERT_CHECK(!bad_xp.has_value());
-    CERT_CHECK(bad_xp.error().code == velori::ErrorCode::InvalidXPath);
+    CERT_CHECK(bad_xp.error().code == flexser::ErrorCode::InvalidXPath);
 }
 
 } // namespace
 
 int main() {
-    std::printf("[Velori Cert] Active Google Highway SIMD target: %s\n", velori::simd_target());
+    std::printf("[Flexser Cert] Active Google Highway SIMD target: %s\n", flexser::simd_target());
     test_scenario_1_streaming();
-    std::printf("[Velori Cert] Scenario 1 (Streaming & Arbitrary-Chunk XML) ....... PASS\n");
+    std::printf("[Flexser Cert] Scenario 1 (Streaming & Arbitrary-Chunk XML) ....... PASS\n");
     test_scenario_2_dom_and_xpath();
-    std::printf("[Velori Cert] Scenario 2 (Null-Object DOM & CompiledXPath) ....... PASS\n");
+    std::printf("[Flexser Cert] Scenario 2 (Null-Object DOM & CompiledXPath) ....... PASS\n");
     test_scenario_3_serde_and_roundtrip();
-    std::printf("[Velori Cert] Scenario 3 (Zero-Macro C++20 Serde & Round-Trip) ... PASS\n");
+    std::printf("[Flexser Cert] Scenario 3 (Zero-Macro C++20 Serde & Round-Trip) ... PASS\n");
     test_scenario_4_six_formats_unified();
-    std::printf("[Velori Cert] Scenario 4 (6-Format Unified API Experience) ....... PASS\n");
+    std::printf("[Flexser Cert] Scenario 4 (6-Format Unified API Experience) ....... PASS\n");
     test_scenario_5_lifetime_and_sso_move();
-    std::printf("[Velori Cert] Scenario 5 (Compile-Time & SSO Move Safety) ........ PASS\n");
+    std::printf("[Flexser Cert] Scenario 5 (Compile-Time & SSO Move Safety) ........ PASS\n");
     test_scenario_6_custom_format_builder();
-    std::printf("[Velori Cert] Scenario 6 (25-Line Custom Format Builder) ......... PASS\n");
+    std::printf("[Flexser Cert] Scenario 6 (25-Line Custom Format Builder) ......... PASS\n");
     test_scenario_7_errors_and_line_col();
-    std::printf("[Velori Cert] Scenario 7 (-fno-exceptions Result & Line/Col) ..... PASS\n");
-    std::printf("[Velori Cert] ALL 7 SCENARIOS PASSED (%d assertions verified).\n", g_checks_passed);
+    std::printf("[Flexser Cert] Scenario 7 (-fno-exceptions Result & Line/Col) ..... PASS\n");
+    std::printf("[Flexser Cert] ALL 7 SCENARIOS PASSED (%d assertions verified).\n", g_checks_passed);
     return 0;
 }

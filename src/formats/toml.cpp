@@ -1,8 +1,8 @@
-// Copyright (c) 2026 Velori Contributors. SPDX-License-Identifier: MIT
-#include <velori/formats/toml.hpp>
+// Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
+#include <flexser/formats/toml.hpp>
 #include "toml_parser_impl.hpp"
 
-namespace velori::toml {
+namespace flexser::toml {
 namespace detail {
 
 Result<void> parse_into_scratch(
@@ -11,7 +11,7 @@ Result<void> parse_into_scratch(
     if (!TapeBuilder::check_input_size(raw_input.size(), size_err)) return size_err;
 
     std::string_view sv = raw_input;
-    const size_t bom = velori::detail::strip_utf8_bom(sv);
+    const size_t bom = flexser::detail::strip_utf8_bom(sv);
     {
         TapeBuilder fast_tape(doc, Format::Toml, sv.data(), sv.size(), (sv.size() / 4u) + 16u);
         bool fast_non_ascii = false;
@@ -69,9 +69,9 @@ Result<void> parse_into(Document& doc, std::string_view raw_input, bool validate
 }
 
 std::string write_string(const Document& doc) {
-    velori::detail::ByteSink sink(doc.raw_input().size() + 64u);
-    velori::detail::cfg::write_dom_toml(sink, doc.root(), "");
+    flexser::detail::ByteSink sink(doc.raw_input().size() + 64u);
+    flexser::detail::cfg::write_dom_toml(sink, doc.root(), "");
     return sink.to_string();
 }
 
-} // namespace velori::toml
+} // namespace flexser::toml

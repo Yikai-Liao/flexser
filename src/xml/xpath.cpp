@@ -1,11 +1,11 @@
-// Copyright (c) 2026 Velori Contributors. SPDX-License-Identifier: MIT
-#include <velori/xml/xpath.hpp>
-#include <velori/core/simd_scan.hpp>
+// Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
+#include <flexser/xml/xpath.hpp>
+#include <flexser/core/simd_scan.hpp>
 
 #include <algorithm>
 #include <cstring>
 
-namespace velori::xml {
+namespace flexser::xml {
 
 template <typename HitFn>
 void CompiledXPath::visit_single_descendant_step(
@@ -94,7 +94,7 @@ Result<CompiledXPath> CompiledXPath::compile(std::string_view expr) {
                 if (raw_t == "text()" || raw_t == "node()") raw_t = "*";
                 step.tag.assign(raw_t);
                 if (step.tag != "*") {
-                    step.tag_w0 = velori::detail::pack_first8(step.tag.data(), step.tag.size());
+                    step.tag_w0 = flexser::detail::pack_first8(step.tag.data(), step.tag.size());
                 }
             }
 
@@ -275,12 +275,12 @@ bool CompiledXPath::matches_tag(const Document& doc, uint32_t idx, const TapeNod
         if (tn.matches_fast_key_len(tlen) && !tn.has_key_in_arena()) [[likely]] {
             const char* kp = core::TapeView{doc}.input_base() + tn.key_or_len;
             if (tlen <= 8u) {
-                return velori::detail::pack_first8_fast(kp, tlen, core::TapeView{doc}.input_end()) == st.tag_w0;
+                return flexser::detail::pack_first8_fast(kp, tlen, core::TapeView{doc}.input_end()) == st.tag_w0;
             }
-            return velori::detail::load_u64_le(kp) == st.tag_w0 &&
+            return flexser::detail::load_u64_le(kp) == st.tag_w0 &&
                    std::memcmp(kp + 8u, st.tag.data() + 8u, tlen - 8u) == 0;
         }
-        return velori::detail::fast_eq(core::TapeView{doc}.node_key(idx), st.tag);
+        return flexser::detail::fast_eq(core::TapeView{doc}.node_key(idx), st.tag);
     }
 
 bool CompiledXPath::matches_non_positional_preds(const Document& doc, uint32_t idx, const XPathStep& st) noexcept {
@@ -295,7 +295,7 @@ bool CompiledXPath::matches_non_positional_preds(const Document& doc, uint32_t i
                     break;
                 case PredicateKind::AttrEquals: {
                     const Attribute a = nd.attr(p.key);
-                    if (!a || !velori::detail::fast_eq(a.value(), p.val)) return false;
+                    if (!a || !flexser::detail::fast_eq(a.value(), p.val)) return false;
                     break;
                 }
                 case PredicateKind::AttrContains: {
@@ -304,14 +304,14 @@ bool CompiledXPath::matches_non_positional_preds(const Document& doc, uint32_t i
                     break;
                 }
                 case PredicateKind::TextEquals:
-                    if (!velori::detail::fast_eq(nd.text(), p.val)) return false;
+                    if (!flexser::detail::fast_eq(nd.text(), p.val)) return false;
                     break;
                 case PredicateKind::TextContains:
                     if (nd.text().find(p.val) == std::string_view::npos) return false;
                     break;
                 case PredicateKind::ChildTextEquals: {
                     const Node ch = nd.child(p.key);
-                    if (!ch || !velori::detail::fast_eq(ch.text(), p.val)) return false;
+                    if (!ch || !flexser::detail::fast_eq(ch.text(), p.val)) return false;
                     break;
                 }
             }
@@ -401,4 +401,4 @@ Result<size_t> xpath_count(const Document& doc, std::string_view expr) {
     return cx->count(doc);
 }
 
-} // namespace velori::xml
+} // namespace flexser::xml

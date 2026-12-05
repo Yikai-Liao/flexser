@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Velori Contributors. SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
 #pragma once
 
 // ============================================================================
@@ -10,12 +10,12 @@
 // directly to `TapeBuilder` (DOM) or `StagingValueCursor` (`from_toml<T>`).
 // ============================================================================
 
-#include <velori/core/document.hpp>
-#include <velori/core/escape.hpp>
-#include <velori/core/numbers.hpp>
-#include <velori/core/simd_scan.hpp>
-#include <velori/core/small_stack.hpp>
-#include <velori/core/staging.hpp>
+#include <flexser/core/document.hpp>
+#include <flexser/core/escape.hpp>
+#include <flexser/core/numbers.hpp>
+#include <flexser/core/simd_scan.hpp>
+#include <flexser/core/small_stack.hpp>
+#include <flexser/core/staging.hpp>
 
 #include <array>
 #include <bit>
@@ -24,7 +24,7 @@
 #include <string>
 #include <string_view>
 
-namespace velori::toml::detail {
+namespace flexser::toml::detail {
 
 enum class TableState : uint8_t {
     Value = 0,
@@ -68,18 +68,18 @@ private:
         return Error{ErrorCode::InvalidSyntax, bom + static_cast<size_t>(cur_ - base_),
                      "invalid TOML 1.0 syntax or table definition"};
     }
-    [[nodiscard]] VELORI_AINLINE size_t off_of(const char* p) const noexcept {
+    [[nodiscard]] FLEXSER_AINLINE size_t off_of(const char* p) const noexcept {
         return static_cast<size_t>(p - base_);
     }
-    VELORI_AINLINE bool take(char c) noexcept {
+    FLEXSER_AINLINE bool take(char c) noexcept {
         if (cur_ >= end_ || *cur_ != c) return false;
         ++cur_;
         return true;
     }
-    VELORI_AINLINE void spaces() noexcept {
+    FLEXSER_AINLINE void spaces() noexcept {
         while (cur_ < end_ && (*cur_ == ' ' || *cur_ == '\t')) ++cur_;
     }
-    VELORI_AINLINE bool newline() noexcept {
+    FLEXSER_AINLINE bool newline() noexcept {
         if (cur_ < end_) {
             if (*cur_ == '\n') { ++cur_; return true; }
             if (*cur_ == '\r' && cur_ + 1 < end_ && cur_[1] == '\n') { cur_ += 2; return true; }
@@ -95,7 +95,7 @@ private:
     bool comment() noexcept {
         if (!take('#')) return true;
         while (end_ - cur_ >= 8) {
-            const uint64_t w = velori::detail::load_u64_le(cur_);
+            const uint64_t w = flexser::detail::load_u64_le(cur_);
             constexpr uint64_t kOnes = 0x0101010101010101ULL;
             constexpr uint64_t kHi   = 0x8080808080808080ULL;
             if ((w & kHi) != 0) saw_non_ascii_ = true;
@@ -112,13 +112,13 @@ private:
         }
         return true;
     }
-    VELORI_AINLINE bool end_statement() noexcept {
+    FLEXSER_AINLINE bool end_statement() noexcept {
         if (cur_ < end_ && *cur_ == '\n') { ++cur_; return true; }
         if (newline()) return true;
         spaces();
         return comment() && (cur_ == end_ || newline());
     }
-    VELORI_AINLINE bool skip_lines() noexcept {
+    FLEXSER_AINLINE bool skip_lines() noexcept {
         while (cur_ < end_) {
             const char c = *cur_;
             if (c == ' ' || c == '\t' || c == '\n') { ++cur_; continue; }
@@ -157,7 +157,7 @@ private:
         return true;
     }
 
-    VELORI_AINLINE bool string(Token& token, bool allow_multiline) {
+    FLEXSER_AINLINE bool string(Token& token, bool allow_multiline) {
         const char quote = *cur_++;
         const bool multiline = allow_multiline && (end_ - cur_ >= 2) && cur_[0] == quote && cur_[1] == quote;
         if (multiline) [[unlikely]] {
@@ -172,7 +172,7 @@ private:
             const uint64_t quote_bytes = ones * static_cast<uint8_t>(quote);
             auto has_zero = [](uint64_t word) noexcept { return (word - ones) & ~word & high; };
             for (; end_ - cur_ >= 8; cur_ += 8) {
-                const uint64_t word = velori::detail::load_u64_le(cur_);
+                const uint64_t word = flexser::detail::load_u64_le(cur_);
                 if ((word & high) != 0) saw_non_ascii_ = true;
                 const uint64_t control = (word - ones * 0x20u) & ~word & high;
                 uint64_t stop = control | has_zero(word ^ quote_bytes) | has_zero(word ^ (ones * 0x7fu));
@@ -254,7 +254,7 @@ public:
     }();
 
 private:
-    VELORI_AINLINE bool read_key(Token& key) {
+    FLEXSER_AINLINE bool read_key(Token& key) {
         if (cur_ == end_) return false;
         const char first = *cur_;
         if (first == '"' || first == '\'') [[unlikely]] {
@@ -270,7 +270,7 @@ private:
     }
 
     template <TableState Requested>
-    [[nodiscard]] VELORI_AINLINE uint32_t open_named_table(uint32_t parent, Token key) {
+    [[nodiscard]] FLEXSER_AINLINE uint32_t open_named_table(uint32_t parent, Token key) {
         static_assert(Requested != TableState::Value && Requested != TableState::Inline);
         constexpr NodeKind kind = (Requested == TableState::ArrayOfTables) ? NodeKind::Array : NodeKind::Object;
         auto probe = tree_.probe_key(parent, key);
@@ -306,11 +306,11 @@ private:
         uint8_t length = 0;
     };
 
-    VELORI_AINLINE uint32_t consume_header_prefix() noexcept {
+    FLEXSER_AINLINE uint32_t consume_header_prefix() noexcept {
         const uint32_t parent = prefix_.parent;
         if (!parent) return 0u;
         if (end_ - cur_ < 8 ||
-            (velori::detail::load_u64_le(cur_) & prefix_.mask) != prefix_.word) {
+            (flexser::detail::load_u64_le(cur_) & prefix_.mask) != prefix_.word) {
             prefix_.parent = 0u;
             return 0u;
         }
@@ -335,7 +335,7 @@ private:
                 cur_ - start <= 8) {
                 const auto length = static_cast<size_t>(cur_ - start);
                 const uint64_t mask = (length == 8u) ? ~uint64_t{0} : ((uint64_t{1} << (length * 8u)) - 1u);
-                prefix_ = HeaderPrefix{velori::detail::pack_first8(start, length), mask, child, static_cast<uint8_t>(length)};
+                prefix_ = HeaderPrefix{flexser::detail::pack_first8(start, length), mask, child, static_cast<uint8_t>(length)};
             }
             parent = child;
             if (!read_key(key)) return false;
@@ -352,7 +352,7 @@ private:
         return true;
     }
 
-    VELORI_AINLINE bool assignment(uint32_t parent, size_t depth) {
+    FLEXSER_AINLINE bool assignment(uint32_t parent, size_t depth) {
         Token key;
         if (depth >= 256u || !read_key(key)) return false;
         while (cur_ < end_ && *cur_ == '.') [[unlikely]] {
@@ -449,7 +449,7 @@ public:
     }
 
 private:
-    VELORI_AINLINE bool scalar(Token& token, NodeKind& kind) noexcept {
+    FLEXSER_AINLINE bool scalar(Token& token, NodeKind& kind) noexcept {
         const char* const start = cur_;
         if (start == end_) return false;
         const char first = *start;
@@ -479,7 +479,7 @@ private:
         return kind != NodeKind::Null;
     }
 
-    VELORI_AINLINE uint32_t attach_node(uint32_t parent, Token key, NodeKind kind, TableState st,
+    FLEXSER_AINLINE uint32_t attach_node(uint32_t parent, Token key, NodeKind kind, TableState st,
                                         size_t hint_slot, uint64_t hint_hash) {
         if (tree_.nodes()[parent].kind == NodeKind::Object && hint_slot != core::CoreStagingTree::kUnprobed) {
             const uint32_t id = tree_.link_raw(parent, key, kind, static_cast<uint8_t>(st));
@@ -614,11 +614,11 @@ private:
         uint64_t inline_kw[4];
     };
 
-    [[nodiscard]] VELORI_AINLINE uint32_t cur_node_idx() const noexcept {
+    [[nodiscard]] FLEXSER_AINLINE uint32_t cur_node_idx() const noexcept {
         return static_cast<uint32_t>(out_ - tape_base_);
     }
 
-    [[nodiscard]] VELORI_AINLINE uint32_t emit_raw_container(
+    [[nodiscard]] FLEXSER_AINLINE uint32_t emit_raw_container(
         NodeKind kind, uint32_t parent_idx, uint32_t koff, uint32_t klen) {
         const uint32_t idx = cur_node_idx();
         uint32_t kp = klen;
@@ -630,7 +630,7 @@ private:
         return idx;
     }
 
-    VELORI_AINLINE void emit_raw_leaf(
+    FLEXSER_AINLINE void emit_raw_leaf(
         NodeKind kind, uint32_t parent_idx,
         uint32_t koff, uint32_t klen, uint32_t voff, uint32_t vlen, bool btrue) {
         const uint32_t idx = cur_node_idx();
@@ -643,13 +643,13 @@ private:
         *out_++ = TapeNode::make_fast_leaf(kind, parent_idx, koff, kp, voff, vp, btrue, false, false);
     }
 
-    VELORI_AINLINE void skip_spaces() noexcept {
+    FLEXSER_AINLINE void skip_spaces() noexcept {
         while (cur_ < end_ && (*cur_ == ' ' || *cur_ == '\t')) ++cur_;
     }
 
-    [[nodiscard]] VELORI_AINLINE bool skip_comment_rest() noexcept {
+    [[nodiscard]] FLEXSER_AINLINE bool skip_comment_rest() noexcept {
         while (end_ - cur_ >= 8) {
-            const uint64_t w = velori::detail::load_u64_le(cur_);
+            const uint64_t w = flexser::detail::load_u64_le(cur_);
             constexpr uint64_t kOnes = 0x0101010101010101ULL;
             constexpr uint64_t kHi   = 0x8080808080808080ULL;
             if ((w & kHi) != 0) saw_non_ascii_ = true;
@@ -667,7 +667,7 @@ private:
         return true;
     }
 
-    [[nodiscard]] VELORI_AINLINE bool skip_ws_and_comments() noexcept {
+    [[nodiscard]] FLEXSER_AINLINE bool skip_ws_and_comments() noexcept {
         while (cur_ < end_) {
             const char c = *cur_;
             if (c == ' ' || c == '\t' || c == '\n') { ++cur_; continue; }
@@ -685,7 +685,7 @@ private:
         return true;
     }
 
-    [[nodiscard]] VELORI_AINLINE bool end_of_line() noexcept {
+    [[nodiscard]] FLEXSER_AINLINE bool end_of_line() noexcept {
         if (cur_ < end_ && *cur_ == '\n') [[likely]] { ++cur_; return true; }
         skip_spaces();
         if (cur_ < end_ && *cur_ == '#') {
@@ -698,7 +698,7 @@ private:
         return false;
     }
 
-    [[nodiscard]] VELORI_AINLINE bool read_clean_quoted(uint32_t& out_off, uint32_t& out_len) noexcept {
+    [[nodiscard]] FLEXSER_AINLINE bool read_clean_quoted(uint32_t& out_off, uint32_t& out_len) noexcept {
         const char q = *cur_++;
         if (end_ - cur_ >= 2 && cur_[0] == q && cur_[1] == q) return false; // multiline -> staging
         const char* const first = cur_;
@@ -708,7 +708,7 @@ private:
         const uint64_t qbytes = kOnes * static_cast<uint8_t>(q);
         auto has_zero = [](uint64_t w) noexcept { return (w - kOnes) & ~w & kHi; };
         for (; end_ - cur_ >= 8; cur_ += 8) {
-            const uint64_t w = velori::detail::load_u64_le(cur_);
+            const uint64_t w = flexser::detail::load_u64_le(cur_);
             if ((w & kHi) != 0) saw_non_ascii_ = true;
             uint64_t stop = ((w - kOnes * 0x20u) & ~w & kHi) | has_zero(w ^ qbytes) | has_zero(w ^ (kOnes * 0x7fu));
             if (basic) stop |= has_zero(w ^ (kOnes * '\\'));
@@ -733,7 +733,7 @@ private:
         return false;
     }
 
-    [[nodiscard]] VELORI_AINLINE bool read_simple_key(uint32_t& out_off, uint32_t& out_len) noexcept {
+    [[nodiscard]] FLEXSER_AINLINE bool read_simple_key(uint32_t& out_off, uint32_t& out_len) noexcept {
         if (cur_ == end_) return false;
         const char c = *cur_;
         if (c == '"' || c == '\'') [[unlikely]] {
@@ -749,13 +749,13 @@ private:
         return true;
     }
 
-    [[nodiscard]] VELORI_AINLINE bool register_unique_key(OpenFrame& f, uint32_t koff, uint32_t klen) {
+    [[nodiscard]] FLEXSER_AINLINE bool register_unique_key(OpenFrame& f, uint32_t koff, uint32_t klen) {
         const char* const kptr = base_ + koff;
         if (f.inline_cnt == 5u) {
             return dedup_.insert_unique(f.scope_id, kptr, klen, end_);
         }
         if (f.inline_cnt < 4u && klen <= 7u) [[likely]] {
-            const uint64_t kw = (velori::detail::pack_first8_fast(kptr, klen, end_) << 8)
+            const uint64_t kw = (flexser::detail::pack_first8_fast(kptr, klen, end_) << 8)
                               | static_cast<uint64_t>(klen);
             for (uint8_t i = 0; i < f.inline_cnt; ++i) {
                 if (f.inline_kw[i] == kw) [[unlikely]] return false;
@@ -766,7 +766,7 @@ private:
         return register_unique_key_hashed(f, kptr, klen);
     }
 
-    [[nodiscard]] VELORI_AINLINE bool register_unique_key_hashed(OpenFrame& f, const char* kptr, uint32_t klen) {
+    [[nodiscard]] FLEXSER_AINLINE bool register_unique_key_hashed(OpenFrame& f, const char* kptr, uint32_t klen) {
         if (!dedup_init_) {
             dedup_init_ = true;
             dedup_.reset(std::max<size_t>(256u, std::bit_ceil((static_cast<size_t>(end_ - base_) / 24u) + 64u)));
@@ -785,19 +785,19 @@ private:
         return dedup_.insert_unique(f.scope_id, kptr, klen, end_);
     }
 
-    VELORI_AINLINE void close_down_to_depth(size_t target_stack_size) noexcept {
+    FLEXSER_AINLINE void close_down_to_depth(size_t target_stack_size) noexcept {
         while (stack_.size() > target_stack_size) {
             const OpenFrame closed = stack_.pop();
             tape_base_[closed.tape_idx].val_or_end = cur_node_idx();
         }
     }
 
-    [[nodiscard]] VELORI_AINLINE bool same_frame_key(const OpenFrame& f, uint32_t koff, uint32_t klen, uint64_t w0) const noexcept {
+    [[nodiscard]] FLEXSER_AINLINE bool same_frame_key(const OpenFrame& f, uint32_t koff, uint32_t klen, uint64_t w0) const noexcept {
         if (f.name_len != klen || f.name_w0 != w0) return false;
         return klen <= 8u || std::memcmp(base_ + f.name_off + 8u, base_ + koff + 8u, klen - 8u) == 0;
     }
 
-    [[nodiscard]] VELORI_AINLINE bool open_table_header() {
+    [[nodiscard]] FLEXSER_AINLINE bool open_table_header() {
         size_t depth = 1u; // stack_[0] is doc root
 
         // Fast 1-load prefix skip when `stack_[1]` (`"nodes"`) is open and `[nodes.` repeats!
@@ -807,7 +807,7 @@ private:
                 static_cast<size_t>(end_ - cur_) >= 8u &&
                 cur_[s1.name_len] == '.') [[likely]] {
                 const uint64_t mask = (uint64_t{1} << (s1.name_len * 8u)) - 1ULL;
-                if ((velori::detail::load_u64_le(cur_) & mask) == s1.name_w0) [[likely]] {
+                if ((flexser::detail::load_u64_le(cur_) & mask) == s1.name_w0) [[likely]] {
                     cur_ += s1.name_len + 1u;
                     depth = 2u;
                 }
@@ -823,7 +823,7 @@ private:
             const bool has_dot = (cur_ < end_ && *cur_ == '.');
             if (has_dot) ++cur_;
 
-            const uint64_t w0 = velori::detail::pack_first8_fast(base_ + koff, klen, end_);
+            const uint64_t w0 = flexser::detail::pack_first8_fast(base_ + koff, klen, end_);
             if (depth < stack_.size() && same_frame_key(stack_[depth], koff, klen, w0)) {
                 if (!has_dot) {
                     if (!stack_[depth].is_implicit) return false; // duplicate `[table]`
@@ -857,7 +857,7 @@ private:
         }
     }
 
-    [[nodiscard]] VELORI_AINLINE bool parse_kv_line() {
+    [[nodiscard]] FLEXSER_AINLINE bool parse_kv_line() {
         uint32_t koff = 0, klen = 0;
         if (cur_ < end_ && *cur_ != '"' && *cur_ != '\'') [[likely]] {
             const char* const s = cur_;
@@ -931,9 +931,9 @@ private:
     bool& saw_non_ascii_;
     TapeNode* tape_base_ = nullptr;
     TapeNode* out_ = nullptr;
-    velori::detail::SmallStack<OpenFrame, 32> stack_;
+    flexser::detail::SmallStack<OpenFrame, 32> stack_;
     uint32_t next_scope_id_ = 0;
     bool dedup_init_ = false;
 };
 
-} // namespace velori::toml::detail
+} // namespace flexser::toml::detail

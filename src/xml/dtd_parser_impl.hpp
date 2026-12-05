@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Velori Contributors. SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
 #pragma once
 
 // ============================================================================
@@ -6,10 +6,10 @@
 //                      Encoding Normalizer (Replaces External Expat)
 // ============================================================================
 
-#include <velori/core/document.hpp>
-#include <velori/core/escape.hpp>
-#include <velori/core/result.hpp>
-#include <velori/core/utf8_dfa.hpp>
+#include <flexser/core/document.hpp>
+#include <flexser/core/escape.hpp>
+#include <flexser/core/result.hpp>
+#include <flexser/core/utf8_dfa.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-namespace velori::xml::detail {
+namespace flexser::xml::detail {
 
 [[nodiscard]] constexpr bool is_valid_xml_char_ref(uint32_t cp) noexcept {
     return cp == 0x9u || cp == 0xAu || cp == 0xDu ||
@@ -31,7 +31,7 @@ namespace velori::xml::detail {
            (cp >= 0x10000u && cp <= 0x10FFFFu);
 }
 
-[[nodiscard]] VELORI_AINLINE bool decode_xml_numeric_ref(
+[[nodiscard]] FLEXSER_AINLINE bool decode_xml_numeric_ref(
     const char* src, size_t len, size_t& i, char*& out, bool strict) noexcept {
     return escape::decode_numeric_char_ref<is_valid_xml_char_ref>(src, len, i, out, strict);
 }
@@ -139,7 +139,7 @@ namespace velori::xml::detail {
     }
 
     std::string_view sv = raw_input;
-    const bool has_utf8_bom = velori::detail::strip_utf8_bom(sv) > 0;
+    const bool has_utf8_bom = flexser::detail::strip_utf8_bom(sv) > 0;
     const std::string_view enc = sniff_xml_decl_encoding(sv);
     if (!enc.empty()) {
         if (!valid_enc_name(enc)) return Error{ErrorCode::InvalidSyntax, 0, "invalid XML encoding name"};
@@ -947,4 +947,4 @@ private:
     Error err_{ErrorCode::Ok, 0, {}};
 };
 
-} // namespace velori::xml::detail
+} // namespace flexser::xml::detail

@@ -1,14 +1,14 @@
-// Copyright (c) 2026 Velori Contributors. SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
 #pragma once
 
 // ============================================================================
 // src/core/simd_hwy_internal.hpp — Private Google Highway Vector Kernels
 // ----------------------------------------------------------------------------
-// Included ONLY by `src/**/*.cpp` compilation units inside `libvelori`.
+// Included ONLY by `src/**/*.cpp` compilation units inside `libflexser`.
 // ============================================================================
 
-#include <velori/core/macros.hpp>
-#include <velori/core/simd_scan.hpp>
+#include <flexser/core/macros.hpp>
+#include <flexser/core/simd_scan.hpp>
 
 #include <array>
 #include <bit>
@@ -26,7 +26,7 @@
 #pragma clang diagnostic pop
 #endif
 
-namespace velori::simd {
+namespace flexser::simd {
 namespace hwy_detail {
 
 HWY_BEFORE_NAMESPACE();
@@ -36,7 +36,7 @@ HWY_BEFORE_NAMESPACE();
 }
 
 template <class D, class M>
-[[nodiscard]] HWY_ATTR VELORI_AINLINE uint64_t mask_bits_u64(D d, M m) noexcept {
+[[nodiscard]] HWY_ATTR FLEXSER_AINLINE uint64_t mask_bits_u64(D d, M m) noexcept {
     namespace hn = hwy::HWY_NAMESPACE;
 #if HWY_TARGET == HWY_SCALAR
     return hn::GetLane(hn::VecFromMask(d, m)) ? 1ULL : 0ULL;
@@ -50,13 +50,13 @@ template <class D, class M>
     } else {
         alignas(8) uint8_t bits[8]{};
         hn::StoreMaskBits(d, m, bits);
-        return velori::detail::load_u64_le(bits);
+        return flexser::detail::load_u64_le(bits);
     }
 #endif
 }
 
 template <class D, class M>
-[[nodiscard]] HWY_ATTR VELORI_AINLINE uint64_t mask_bits_4x16(
+[[nodiscard]] HWY_ATTR FLEXSER_AINLINE uint64_t mask_bits_4x16(
     D d, M m0, M m1, M m2, M m3) noexcept {
     namespace hn = hwy::HWY_NAMESPACE;
 #if HWY_TARGET != HWY_SCALAR
@@ -83,7 +83,7 @@ template <class D, class M>
          | (mask_bits_u64(d, m3) << 48);
 }
 
-[[nodiscard]] HWY_ATTR VELORI_AINLINE uint64_t prefix_xor64(uint64_t bitmask) noexcept {
+[[nodiscard]] HWY_ATTR FLEXSER_AINLINE uint64_t prefix_xor64(uint64_t bitmask) noexcept {
 #if defined(HWY_NATIVE_AES) && HWY_TARGET != HWY_SCALAR
     namespace hn = hwy::HWY_NAMESPACE;
     if constexpr (hn::MaxLanes(hn::CappedTag<uint8_t, 64>()) >= 32) {
@@ -94,7 +94,7 @@ template <class D, class M>
     return prefix_xor64_swar(bitmask);
 }
 
-[[nodiscard]] HWY_ATTR VELORI_AINLINE uint64_t prefix_xor_64(
+[[nodiscard]] HWY_ATTR FLEXSER_AINLINE uint64_t prefix_xor_64(
     uint64_t bits, uint64_t& carry) noexcept {
     const uint64_t x = prefix_xor64(bits) ^ carry;
     carry = uint64_t{0} - (x >> 63);
@@ -133,7 +133,7 @@ template <auto Accept>
 }
 
 template <bool Copy, uint8_t CtrlLimit, uint8_t Stop0, uint8_t Stop1>
-[[nodiscard]] HWY_ATTR VELORI_AINLINE size_t scan_escaped_prefix(
+[[nodiscard]] HWY_ATTR FLEXSER_AINLINE size_t scan_escaped_prefix(
     const char* buf, size_t len, char* out) noexcept {
     if (len < 16u) [[likely]] {
         return scan_short_tail<Copy, CtrlLimit, Stop0, Stop1>(buf, len, out);
@@ -184,7 +184,7 @@ template <bool Copy, uint8_t CtrlLimit, uint8_t Stop0, uint8_t Stop1>
 
 
 template <typename D, typename V>
-[[nodiscard]] HWY_ATTR VELORI_AINLINE const char* find_byte_in_block(D d, const char* buf, V needle) noexcept {
+[[nodiscard]] HWY_ATTR FLEXSER_AINLINE const char* find_byte_in_block(D d, const char* buf, V needle) noexcept {
     namespace hn = hwy::HWY_NAMESPACE;
     const auto bytes = hn::LoadU(d, reinterpret_cast<const uint8_t*>(buf));
     const auto hits = hn::Eq(bytes, needle);
@@ -202,4 +202,4 @@ using hwy_detail::prefix_xor64;
 using hwy_detail::prefix_xor_64;
 using hwy_detail::scan_escaped_prefix;
 
-} // namespace velori::simd
+} // namespace flexser::simd

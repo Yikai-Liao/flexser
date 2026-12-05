@@ -1,11 +1,11 @@
-# Velori Architecture
+# Flexser Architecture
 
-## 1. Compiled Core Library (`libvelori.a`) & Zero-Highway Public Headers
+## 1. Compiled Core Library (`libflexser.a`) & Zero-Highway Public Headers
 
-Velori separates heavy SIMD lexing and non-template state machines from lightweight C++20 reflection templates:
+Flexser separates heavy SIMD lexing and non-template state machines from lightweight C++20 reflection templates:
 
 - **Private Compiled Core (`src/`)**: `src/core/core_runtime.cpp`, `src/formats/{json,toml,yaml,config}.cpp`, and `src/xml/{xml,xpath}.cpp` encapsulate `<hwy/highway.h>` (`src/core/simd_hwy_internal.hpp`), the 651-entry 192-bit Eisel–Lemire power-of-5 table, UTF-8 shift-DFA + SIMD validator, `CoreStagingTree`, `FastKeyDedupTable`, XML 1.0 + DTD parser, compiled XPath engine, TOML 1.0 engine, and YAML 1.2.2 Core Schema engines.
-- **Thin Public Headers (`include/velori/`)**: `0` inclusions of `<hwy/highway.h>`. Short delimiters and keys resolve inline via register-resident 32-byte SWAR (`simd::find_byte_fast`, `simd::is_ident_fast`), calling compiled 64-byte Highway kernels only on wide buffers. Downstream `#include <velori/velori.hpp>` TUs compile in `~412 ms` (`5.77x` faster than the prior header-only layout) without needing Highway's include path.
+- **Thin Public Headers (`include/flexser/`)**: `0` inclusions of `<hwy/highway.h>`. Short delimiters and keys resolve inline via register-resident 32-byte SWAR (`simd::find_byte_fast`, `simd::is_ident_fast`), calling compiled 64-byte Highway kernels only on wide buffers. Downstream `#include <flexser/flexser.hpp>` TUs compile in `~412 ms` (`5.77x` faster than the prior header-only layout) without needing Highway's include path.
 
 ## 2. Deterministic Dialect & `ScopedValueSink` Engine (`core/dialect.hpp`)
 

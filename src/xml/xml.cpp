@@ -1,16 +1,16 @@
-// Copyright (c) 2026 Velori Contributors. SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
 #include "../core/simd_hwy_internal.hpp"
-#include <velori/xml/parser.hpp>
-#include <velori/xml/writer.hpp>
-#include <velori/core/escape.hpp>
-#include <velori/core/utf8_dfa.hpp>
+#include <flexser/xml/parser.hpp>
+#include <flexser/xml/writer.hpp>
+#include <flexser/core/escape.hpp>
+#include <flexser/core/utf8_dfa.hpp>
 #include "dtd_parser_impl.hpp"
 
 #include <array>
 #include <bit>
 #include <cstring>
 
-namespace velori::xml {
+namespace flexser::xml {
 namespace detail {
 [[nodiscard]] constexpr bool is_xml_special(char c, bool attribute) noexcept {
     return c == '&' || c == '\r' || (attribute && (c == '\n' || c == '\t'));
@@ -76,7 +76,7 @@ inline constexpr std::array<uint8_t, 256> kXmlNameStopLut = []() consteval {
     return t;
 }();
 
-[[nodiscard]] VELORI_AINLINE constexpr bool is_xml_name_stop(uint8_t c) noexcept {
+[[nodiscard]] FLEXSER_AINLINE constexpr bool is_xml_name_stop(uint8_t c) noexcept {
     return kXmlNameStopLut[c] != 0u;
 }
 
@@ -226,7 +226,7 @@ HWY_BEFORE_NAMESPACE();
 // Breakthrough Algebraic 64B Bitmask Start/Empty-Tag Lexer (`try_lex_fast_start_tag`)
 // ============================================================================
 
-[[nodiscard]] HWY_ATTR VELORI_AINLINE bool try_lex_fast_start_tag(
+[[nodiscard]] HWY_ATTR FLEXSER_AINLINE bool try_lex_fast_start_tag(
     const char* buf, size_t len, size_t lt, LexedMarkup& tok) noexcept {
 #if HWY_TARGET == HWY_SCALAR
     (void)buf; (void)len; (void)lt; (void)tok;
@@ -482,7 +482,7 @@ HWY_BEFORE_NAMESPACE();
 #endif
 }
 
-[[nodiscard]] HWY_ATTR VELORI_AINLINE TextScanFlags scan_xml_text_fused(
+[[nodiscard]] HWY_ATTR FLEXSER_AINLINE TextScanFlags scan_xml_text_fused(
     const char* buf, size_t start, size_t len, bool strict_xml) noexcept {
     TextScanFlags res{start, false, false, false, false};
     size_t p = start;
@@ -598,7 +598,7 @@ HWY_AFTER_NAMESPACE();
     return {};
 }
 
-[[nodiscard]] VELORI_AINLINE bool validate_non_ascii_span(
+[[nodiscard]] FLEXSER_AINLINE bool validate_non_ascii_span(
     std::string_view span, size_t span_off, const ParseOptions& opts, Error& out_err) noexcept {
     if (!opts.validate_utf8 && !opts.strict_xml) return true;
     size_t bad = 0;
@@ -624,7 +624,7 @@ HWY_AFTER_NAMESPACE();
     const char* cur = raw_p;
     const char* const end = raw_p + raw_len;
     std::string_view name, value;
-    while (velori::detail::next_raw_quoted_attr(cur, end, name, value)) {
+    while (flexser::detail::next_raw_quoted_attr(cur, end, name, value)) {
         const size_t attr_off = arena.size();
         char* attr = arena.alloc_raw(8u + name.size() + value.size() + 4u);
         char* value_out = attr + 8u + name.size();
@@ -646,7 +646,7 @@ HWY_AFTER_NAMESPACE();
     return true;
 }
 
-[[nodiscard]] VELORI_AINLINE const char* read_xml_name(
+[[nodiscard]] FLEXSER_AINLINE const char* read_xml_name(
     const char* first, const char* end, bool& io_non_ascii) noexcept {
     const auto start = static_cast<uint8_t>(*first);
     if (!is_valid_xml_name_start(start)) return first;
@@ -673,7 +673,7 @@ HWY_AFTER_NAMESPACE();
     }
 
     struct Name { const char* data; size_t length; uint64_t fp; };
-    velori::detail::SmallStack<Name, 24> names;
+    flexser::detail::SmallStack<Name, 24> names;
     uint64_t seen = 0;
     bool has_attrs = false, normalize = false;
 
@@ -685,8 +685,8 @@ HWY_AFTER_NAMESPACE();
             cur = read_xml_name(key, end, non_ascii);
             if (cur == key) break;
             const size_t ksz = static_cast<size_t>(cur - key);
-            uint64_t fp = velori::detail::pack_first8_fast(key, ksz, end);
-            if (ksz > 8u) fp ^= velori::detail::load_u64_le(cur - 8);
+            uint64_t fp = flexser::detail::pack_first8_fast(key, ksz, end);
+            if (ksz > 8u) fp ^= flexser::detail::load_u64_le(cur - 8);
             const uint64_t bit = uint64_t{1} << ((static_cast<uint8_t>(cur[-1]) + ksz) & 63u);
             const size_t cands = (seen & bit) != 0 ? names.size() : 0;
             for (size_t i = 0; i < cands; ++i) {
@@ -841,7 +841,7 @@ HWY_AFTER_NAMESPACE();
     return true;
 }
 
-[[nodiscard]] VELORI_AINLINE bool lex_xml_construct(
+[[nodiscard]] FLEXSER_AINLINE bool lex_xml_construct(
     const char* buf, size_t len, size_t lt, const ParseOptions& opts,
     LexedMarkup& out, Error& err, bool begins_document = true) {
     if (lt + 1u >= len) [[unlikely]] {
@@ -919,7 +919,7 @@ HWY_AFTER_NAMESPACE();
         doc.attach_owned_input(std::move(transcoded));
         active_view = doc.raw_input();
     }
-    const size_t bom_off = velori::detail::strip_utf8_bom(active_view);
+    const size_t bom_off = flexser::detail::strip_utf8_bom(active_view);
     TapeBuilder tb(doc, Format::Xml, active_view.data(), active_view.size(), (active_view.size() / 24u) + 32u);
     NativeDtdProcessor proc(tb, opts, raw_input.size());
     return proc.parse_document(active_view, bom_off, &valid_xml_name, &check_xml_characters);
@@ -948,7 +948,7 @@ struct OpenElemFrame {
     }
 
     std::string_view sv = raw_input;
-    const size_t bom_off = velori::detail::strip_utf8_bom(sv);
+    const size_t bom_off = flexser::detail::strip_utf8_bom(sv);
 
     if (opts.strict_xml && sv.starts_with("<?xml") && sv.size() > 5u && (xml_space(sv[5]) || sv[5] == '?')) {
         const std::string_view enc = sniff_xml_decl_encoding(sv);
@@ -968,7 +968,7 @@ struct OpenElemFrame {
     TapeNode* __restrict out = tb.reserve_raw_batch((len / 2u) + 8u);
     TapeNode* const tape_base = tb.nodes().data();
 
-    velori::detail::SmallStack<OpenElemFrame, 128> stack;
+    flexser::detail::SmallStack<OpenElemFrame, 128> stack;
     uint32_t parent = 0;
     size_t pos = 0;
     bool saw_root = false;
@@ -1079,7 +1079,7 @@ struct OpenElemFrame {
                 k_pack, idx + 1u, false, tok.has_attrs, a_pack, arena_attrs);
 
             if (tok.kind == EventKind::StartElement) {
-                const uint64_t w0 = velori::detail::pack_first8_fast(buf + tok.name_off, tok.name_len, buf_end);
+                const uint64_t w0 = flexser::detail::pack_first8_fast(buf + tok.name_off, tok.name_len, buf_end);
                 (void)stack.push_checked(OpenElemFrame{idx, static_cast<uint32_t>(tok.name_off), klen, w0},
                                          opts.max_depth + 1u);
                 parent = idx;
@@ -1088,7 +1088,7 @@ struct OpenElemFrame {
             if (stack.empty()) [[unlikely]]
                 return Error{ErrorCode::MismatchedTag, bom_off + lt, "closing tag without matching open element"};
             const OpenElemFrame top = stack.pop();
-            const uint64_t cw0 = velori::detail::pack_first8_fast(buf + tok.name_off, tok.name_len, buf_end);
+            const uint64_t cw0 = flexser::detail::pack_first8_fast(buf + tok.name_off, tok.name_len, buf_end);
             if (tok.name_len != top.name_len || cw0 != top.name_w0 ||
                 (tok.name_len > 8u && std::memcmp(buf + tok.name_off + 8u, buf + top.name_off + 8u, tok.name_len - 8u) != 0)) [[unlikely]] {
                 return Error{ErrorCode::MismatchedTag, bom_off + lt, "closing tag name does not match open element"};
@@ -1181,7 +1181,7 @@ size_t find_complete_xml_prefix(std::string_view sv) noexcept {
     return last_safe;
 }
 
-void put_xml_escaped(velori::detail::ByteSink& sink, std::string_view s, bool escape_quotes) {
+void put_xml_escaped(flexser::detail::ByteSink& sink, std::string_view s, bool escape_quotes) {
     const char* p = s.data();
     size_t rem = s.size();
     while (rem > 0) {
@@ -1206,7 +1206,7 @@ void put_xml_escaped(velori::detail::ByteSink& sink, std::string_view s, bool es
 }
 
 namespace {
-void write_node_impl(velori::detail::ByteSink& sink, Node n, const WriteOptions& opts, size_t depth) {
+void write_node_impl(flexser::detail::ByteSink& sink, Node n, const WriteOptions& opts, size_t depth) {
         if (!n) return;
         const NodeKind k = n.kind();
         if (opts.pretty && depth > 0 && (k == NodeKind::Element || k == NodeKind::Comment || k == NodeKind::PI)) {
@@ -1330,7 +1330,7 @@ PullParser::PullParser(std::string_view input, ParseOptions opts) noexcept
 
 PullParser::PullParser(std::string_view input, ParseOptions opts, InputPart part) noexcept
     : opts_(opts), begins_document_(part != InputPart::LaterFragment) {
-    if (part == InputPart::Document) bom_off_ = velori::detail::strip_utf8_bom(input);
+    if (part == InputPart::Document) bom_off_ = flexser::detail::strip_utf8_bom(input);
     buf_ = input.data();
     len_ = input.size();
     if (auto result = detail::check_xml_characters(input, opts_); !result) {
@@ -1388,7 +1388,7 @@ PullEvent PullParser::materialize_markup_event(size_t lt, const detail::LexedMar
         const std::string_view nm(buf_ + tok.name_off, tok.name_len);
         if (tok.kind == EventKind::EndElement) {
             if (opts_.check_tag_balance) {
-                if (stack_.empty() || !velori::detail::fast_eq(stack_.pop(), nm))
+                if (stack_.empty() || !flexser::detail::fast_eq(stack_.pop(), nm))
                     return fail_ev(ErrorCode::MismatchedClosingTag, lt, "mismatched closing tag");
             }
             return PullEvent{EventKind::EndElement, nm, {}, AttributeRange{}, &scratch_, false, false, false, {}};
@@ -1422,13 +1422,13 @@ PullEvent PullParser::fail_ev(ErrorCode c, size_t off, std::string_view msg) noe
     }
 
 void write_escaped_xml(std::string& out, std::string_view s) {
-    velori::detail::ByteSink sink(s.size() + 32u);
+    flexser::detail::ByteSink sink(s.size() + 32u);
     detail::put_xml_escaped(sink, s, true);
     out.append(sink.view());
 }
 
 std::string write_string(const Document& doc, WriteOptions opts) {
-    velori::detail::ByteSink sink(doc.raw_input().size() + 128u);
+    flexser::detail::ByteSink sink(doc.raw_input().size() + 128u);
     if (opts.xml_declaration) sink.put_sv("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     for (Node c = doc.virtual_root().first_child(); c; c = c.next_sibling()) {
         detail::write_node_impl(sink, c, opts, 0);
@@ -1440,4 +1440,4 @@ void write_into(const Document& doc, std::string& out, WriteOptions opts) {
     out = write_string(doc, opts);
 }
 
-} // namespace velori::xml
+} // namespace flexser::xml

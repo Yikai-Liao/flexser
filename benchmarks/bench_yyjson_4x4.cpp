@@ -1,5 +1,5 @@
-// Copyright (c) 2026 Velori Contributors. SPDX-License-Identifier: MIT
-#include <velori/velori.hpp>
+// Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
+#include <flexser/flexser.hpp>
 #include <yyjson.h>
 
 #if defined(__APPLE__)
@@ -85,7 +85,7 @@ static std::string make_records_json() {
     Payload p;
     for (uint32_t i = 0; i < 4000; ++i)
         p.jobs.push_back({i, "gateway-canary", 0.125 + i, (i & 1u) == 0u});
-    return velori::to_json(p);
+    return flexser::to_json(p);
 }
 
 static std::string make_pretty_catalog_json() {
@@ -143,14 +143,14 @@ static std::string make_feed_json() {
     for (uint32_t i = 0; i < 900; ++i) {
         StatusItem st;
         st.id = 1800000000000ULL + i;
-        st.text = "发布高速解析器基准 #Velori 🚀 Line 1\nLine 2 with \"quoted\" & \\backslash\\ and 日本語テキスト — item " + std::to_string(i);
-        st.source = "<span class=\"app\">Velori Mac Client</span>";
+        st.text = "发布高速解析器基准 #Flexser 🚀 Line 1\nLine 2 with \"quoted\" & \\backslash\\ and 日本語テキスト — item " + std::to_string(i);
+        st.source = "<span class=\"app\">Flexser Mac Client</span>";
         st.user = UserInfo{500000ULL + i, "engineer_" + std::to_string(i), "Systems & SIMD 架构师 | Building C++20 engines ⚡️", (i & 3u) == 0u, 1200u + i * 7u};
         st.retweet_count = (i * 13u) % 500u;
         st.favorited = (i & 1u) == 0u;
         feed.statuses.push_back(std::move(st));
     }
-    return velori::to_json(feed);
+    return flexser::to_json(feed);
 }
 
 volatile size_t sink_guard = 0;
@@ -204,10 +204,10 @@ std::array<double, 4> bench_quad_interleaved_gbs(size_t bytes, int slice_iters, 
 template <typename TypedT>
 int run_suite(const char* title, const std::string& json_str, int slice_iters) {
     const size_t nbytes = json_str.size();
-    velori::Document vdoc;
-    velori::json::Parser vparser;
+    flexser::Document vdoc;
+    flexser::json::Parser vparser;
     TypedT vtyped{};
-    require_ok(bool(velori::from_json_into(json_str, vtyped)), "prep vtyped");
+    require_ok(bool(flexser::from_json_into(json_str, vtyped)), "prep vtyped");
     std::string vout;
 
     std::vector<char> pool_buf(nbytes * 4u + 65536u);
@@ -218,7 +218,7 @@ int run_suite(const char* title, const std::string& json_str, int slice_iters) {
         nbytes, slice_iters,
         [&] {
             auto r = vparser.parse_into(vdoc, json_str);
-            require_ok(bool(r), "velori dom parse");
+            require_ok(bool(r), "flexser dom parse");
             return vdoc.node_count();
         },
         [&] {
@@ -236,8 +236,8 @@ int run_suite(const char* title, const std::string& json_str, int slice_iters) {
             return c;
         },
         [&] {
-            auto r = velori::from_json_into(json_str, vtyped);
-            require_ok(bool(r), "velori typed read");
+            auto r = flexser::from_json_into(json_str, vtyped);
+            require_ok(bool(r), "flexser typed read");
             return size_t{1};
         });
 
@@ -253,7 +253,7 @@ int run_suite(const char* title, const std::string& json_str, int slice_iters) {
     const auto wr = bench_quad_interleaved_gbs(
         nbytes, slice_iters,
         [&] {
-            velori::json::write_string_into(vdoc, vout);
+            flexser::json::write_string_into(vdoc, vout);
             return vout.size();
         },
         [&] {
@@ -271,7 +271,7 @@ int run_suite(const char* title, const std::string& json_str, int slice_iters) {
             return len;
         },
         [&] {
-            velori::to_json_into(vtyped, vout);
+            flexser::to_json_into(vtyped, vout);
             return vout.size();
         });
 
@@ -291,13 +291,13 @@ int run_suite(const char* title, const std::string& json_str, int slice_iters) {
     wins += (v_typ_w > yy_w_best) ? 1 : 0;
 
     std::printf("=== %s (%zu B) ===\n", title, nbytes);
-    std::printf("  DOM Read   : Velori=%6.3f GB/s | yyjson(malloc)=%6.3f GB/s | yyjson(pool)=%6.3f GB/s  [%s %.2fx]\n",
+    std::printf("  DOM Read   : Flexser=%6.3f GB/s | yyjson(malloc)=%6.3f GB/s | yyjson(pool)=%6.3f GB/s  [%s %.2fx]\n",
                 v_dom_r, yy_dom_r_malloc, yy_dom_r_pool, (v_dom_r > yy_r_best) ? "WIN" : "GAP", v_dom_r / yy_r_best);
-    std::printf("  Typed Read : Velori=%6.3f GB/s | vs max(yyjson)=%6.3f GB/s                        [%s %.2fx]\n",
+    std::printf("  Typed Read : Flexser=%6.3f GB/s | vs max(yyjson)=%6.3f GB/s                        [%s %.2fx]\n",
                 v_typ_r, yy_r_best, (v_typ_r > yy_r_best) ? "WIN" : "GAP", v_typ_r / yy_r_best);
-    std::printf("  DOM Write  : Velori=%6.3f GB/s | yyjson(malloc)=%6.3f GB/s | yyjson(pool)=%6.3f GB/s  [%s %.2fx]\n",
+    std::printf("  DOM Write  : Flexser=%6.3f GB/s | yyjson(malloc)=%6.3f GB/s | yyjson(pool)=%6.3f GB/s  [%s %.2fx]\n",
                 v_dom_w, yy_dom_w_malloc, yy_dom_w_pool, (v_dom_w > yy_w_best) ? "WIN" : "GAP", v_dom_w / yy_w_best);
-    std::printf("  Typed Write: Velori=%6.3f GB/s | vs max(yyjson)=%6.3f GB/s                        [%s %.2fx]\n\n",
+    std::printf("  Typed Write: Flexser=%6.3f GB/s | vs max(yyjson)=%6.3f GB/s                        [%s %.2fx]\n\n",
                 v_typ_w, yy_w_best, (v_typ_w > yy_w_best) ? "WIN" : "GAP", v_typ_w / yy_w_best);
     return wins;
 }
@@ -308,13 +308,13 @@ int main() {
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
-    std::printf("Velori SIMD target: %s\n\n", velori::simd_target());
+    std::printf("Flexser SIMD target: %s\n\n", flexser::simd_target());
     const auto j1 = make_records_json();
     const auto j2 = make_pretty_catalog_json();
     const auto j3 = make_geometry_json();
     const auto j4 = make_feed_json();
 
-    // 45 ms arithmetic P-core DVFS ramp-up so both Velori and yyjson run at steady P-core clock
+    // 45 ms arithmetic P-core DVFS ramp-up so both Flexser and yyjson run at steady P-core clock
     {
         const auto t_ramp = std::chrono::steady_clock::now();
         uint64_t acc = 0x123456789ABCDEF0ULL;

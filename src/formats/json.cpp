@@ -1,10 +1,10 @@
-// Copyright (c) 2026 Velori Contributors. SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
 #include "../core/simd_hwy_internal.hpp"
 
-#include <velori/core/escape.hpp>
-#include <velori/core/small_stack.hpp>
-#include <velori/core/utf8_dfa.hpp>
-#include <velori/formats/json.hpp>
+#include <flexser/core/escape.hpp>
+#include <flexser/core/small_stack.hpp>
+#include <flexser/core/utf8_dfa.hpp>
+#include <flexser/formats/json.hpp>
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -14,7 +14,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace velori::json {
+namespace flexser::json {
 namespace detail {
 
 namespace {
@@ -31,7 +31,7 @@ struct RawSpan {
 };
 
 template <bool BuildTape>
-VELORI_AINLINE void emit_leaf_node(
+FLEXSER_AINLINE void emit_leaf_node(
     TapeNode*& __restrict out, const TapeNode* __restrict tape_base,
     PodBuffer<OverflowSpan>* __restrict overflows,
     NodeKind kind, uint32_t parent, const RawSpan& k,
@@ -49,7 +49,7 @@ VELORI_AINLINE void emit_leaf_node(
     }
 }
 
-[[nodiscard]] VELORI_AINLINE bool scan_number_fast(
+[[nodiscard]] FLEXSER_AINLINE bool scan_number_fast(
     const char*& __restrict p, const char* const base_in,
     const char* const safe_end, const char* const end_in, size_t bom,
     uint32_t& out_off, uint32_t& out_len, NodeKind& out_kind, Error& err) noexcept {
@@ -128,7 +128,7 @@ VELORI_AINLINE void emit_leaf_node(
 }
 
 template <bool BuildTape>
-[[nodiscard]] VELORI_AINLINE bool scan_literal_fast(
+[[nodiscard]] FLEXSER_AINLINE bool scan_literal_fast(
     const char*& __restrict p, const char* const base_in,
     const char* const safe_end, const char* const end_in, size_t bom,
     TapeNode*& __restrict out, const TapeNode* __restrict tape_base,
@@ -137,7 +137,7 @@ template <bool BuildTape>
     const char c = *p;
     const size_t off = static_cast<size_t>(p - base_in);
     if (c == 't') {
-        const bool ok = (p < safe_end) ? (velori::detail::load_u32_le(p) == velori::detail::load_u32_le("true"))
+        const bool ok = (p < safe_end) ? (flexser::detail::load_u32_le(p) == flexser::detail::load_u32_le("true"))
                                        : (static_cast<size_t>(end_in - p) >= 4u && std::memcmp(p, "true", 4u) == 0);
         if (!ok || (p + 4u < end_in && !dsl::detail::kJsonStopLut[static_cast<uint8_t>(p[4])])) [[unlikely]] {
             err = Error{ErrorCode::InvalidSyntax, bom + off, "invalid JSON true literal"};
@@ -149,7 +149,7 @@ template <bool BuildTape>
     }
     if (c == 'f') {
         const bool ok = (p < safe_end)
-                            ? (velori::detail::load_u32_le(p) == velori::detail::load_u32_le("fals") && p[4] == 'e')
+                            ? (flexser::detail::load_u32_le(p) == flexser::detail::load_u32_le("fals") && p[4] == 'e')
                             : (static_cast<size_t>(end_in - p) >= 5u && std::memcmp(p, "false", 5u) == 0);
         if (!ok || (p + 5u < end_in && !dsl::detail::kJsonStopLut[static_cast<uint8_t>(p[5])])) [[unlikely]] {
             err = Error{ErrorCode::InvalidSyntax, bom + off, "invalid JSON false literal"};
@@ -159,7 +159,7 @@ template <bool BuildTape>
         emit_leaf_node<BuildTape>(out, tape_base, overflows, NodeKind::Bool, parent_idx, key, 0u, 0u, false, false);
         return true;
     }
-    const bool ok = (p < safe_end) ? (velori::detail::load_u32_le(p) == velori::detail::load_u32_le("null"))
+    const bool ok = (p < safe_end) ? (flexser::detail::load_u32_le(p) == flexser::detail::load_u32_le("null"))
                                    : (static_cast<size_t>(end_in - p) >= 4u && std::memcmp(p, "null", 4u) == 0);
     if (!ok || (p + 4u < end_in && !dsl::detail::kJsonStopLut[static_cast<uint8_t>(p[4])])) [[unlikely]] {
         err = Error{ErrorCode::InvalidSyntax, bom + off, "invalid JSON null literal"};
@@ -219,7 +219,7 @@ template <bool BuildTape>
         return true;
     };
 
-    velori::detail::SmallStack<UntypedFrame, 64> stack;
+    flexser::detail::SmallStack<UntypedFrame, 64> stack;
     UntypedFrame frame{0u, '\0'};
 
     for (;;) {
@@ -376,29 +376,29 @@ struct FastDomFrame {
     bool has_complex_nested = false;
 };
 
-[[nodiscard]] VELORI_AINLINE bool match_wire24_safe(
+[[nodiscard]] FLEXSER_AINLINE bool match_wire24_safe(
     const char* p, const ShapeFieldPred& fp) noexcept {
     if (fp.wire_len <= 8u) [[likely]] {
-        return ((velori::detail::load_u64_le(p) ^ fp.w0) & fp.mask0) == 0ULL;
+        return ((flexser::detail::load_u64_le(p) ^ fp.w0) & fp.mask0) == 0ULL;
     }
     if (fp.wire_len <= 16u) [[likely]] {
-        return velori::detail::load_u64_le(p) == fp.w0 &&
-               velori::detail::load_u64_le(p + fp.tail_off) == fp.w_tail;
+        return flexser::detail::load_u64_le(p) == fp.w0 &&
+               flexser::detail::load_u64_le(p + fp.tail_off) == fp.w_tail;
     }
     if (fp.wire_len <= 24u) [[likely]] {
-        return velori::detail::load_u64_le(p) == fp.w0 &&
-               velori::detail::load_u64_le(p + 8u) == fp.w1 &&
-               velori::detail::load_u64_le(p + fp.tail_off) == fp.w_tail;
+        return flexser::detail::load_u64_le(p) == fp.w0 &&
+               flexser::detail::load_u64_le(p + 8u) == fp.w1 &&
+               flexser::detail::load_u64_le(p + fp.tail_off) == fp.w_tail;
     }
-    return velori::detail::load_u64_le(p) == fp.w0 &&
-           velori::detail::load_u64_le(p + 8u) == fp.w1 &&
-           velori::detail::load_u64_le(p + 16u) == fp.w2 &&
-           velori::detail::load_u64_le(p + fp.tail_off) == fp.w_tail;
+    return flexser::detail::load_u64_le(p) == fp.w0 &&
+           flexser::detail::load_u64_le(p + 8u) == fp.w1 &&
+           flexser::detail::load_u64_le(p + 16u) == fp.w2 &&
+           flexser::detail::load_u64_le(p + fp.tail_off) == fp.w_tail;
 }
 
-VELORI_AINLINE void record_wire24_safe(
+FLEXSER_AINLINE void record_wire24_safe(
     const char* prefix_p, uint8_t wlen, uint8_t krel, uint8_t klen, ShapeFieldPred& fp) noexcept {
-    fp.w0 = velori::detail::load_u64_le(prefix_p);
+    fp.w0 = flexser::detail::load_u64_le(prefix_p);
     if (wlen <= 8u) {
         fp.mask0 = (wlen == 8u) ? ~0ULL : ((1ULL << (wlen * 8u)) - 1ULL);
         fp.tail_off = 0u;
@@ -407,10 +407,10 @@ VELORI_AINLINE void record_wire24_safe(
     } else {
         fp.mask0 = ~0ULL;
         fp.tail_off = static_cast<uint8_t>(wlen - 8u);
-        fp.w_tail = velori::detail::load_u64_le(prefix_p + fp.tail_off);
+        fp.w_tail = flexser::detail::load_u64_le(prefix_p + fp.tail_off);
         fp.mask_tail = ~0ULL;
-        if (wlen > 16u) fp.w1 = velori::detail::load_u64_le(prefix_p + 8u);
-        if (wlen > 24u) fp.w2 = velori::detail::load_u64_le(prefix_p + 16u);
+        if (wlen > 16u) fp.w1 = flexser::detail::load_u64_le(prefix_p + 8u);
+        if (wlen > 24u) fp.w2 = flexser::detail::load_u64_le(prefix_p + 16u);
     }
     fp.wire_len = wlen;
     fp.key_rel = krel;
@@ -418,20 +418,20 @@ VELORI_AINLINE void record_wire24_safe(
     fp.val_len_hint = 0u;
 }
 
-[[nodiscard]] VELORI_AINLINE bool scan_int_safe_inline(
+[[nodiscard]] FLEXSER_AINLINE bool scan_int_safe_inline(
     const char*& __restrict p, uint32_t& out_len) noexcept {
     constexpr uint64_t kZero = 0x3030303030303030ULL;
     constexpr uint64_t kNine = 0x3939393939393939ULL;
     constexpr uint64_t kHi   = 0x8080808080808080ULL;
     const uint32_t neg = (*p == '-') ? 1u : 0u;
-    const uint64_t wi = velori::detail::load_u64_le(p + neg);
+    const uint64_t wi = flexser::detail::load_u64_le(p + neg);
     const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
     uint32_t ri = 0u;
     if (noni != 0ULL) [[likely]] {
         ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
     } else {
         if (p[neg] == '0') [[unlikely]] return false;
-        const uint64_t wi2 = velori::detail::load_u64_le(p + neg + 8u);
+        const uint64_t wi2 = flexser::detail::load_u64_le(p + neg + 8u);
         const uint64_t noni2 = (wi2 | (wi2 - kZero) | (kNine - wi2)) & kHi;
         if (noni2 == 0ULL) [[unlikely]] return false;
         ri = 8u + static_cast<uint32_t>(std::countr_zero(noni2) >> 3);
@@ -444,13 +444,13 @@ VELORI_AINLINE void record_wire24_safe(
     return true;
 }
 
-[[nodiscard]] VELORI_AINLINE bool scan_float_safe_inline(
+[[nodiscard]] FLEXSER_AINLINE bool scan_float_safe_inline(
     const char*& __restrict p, uint32_t& out_len, NodeKind& out_kind) noexcept {
     constexpr uint64_t kZero = 0x3030303030303030ULL;
     constexpr uint64_t kNine = 0x3939393939393939ULL;
     constexpr uint64_t kHi   = 0x8080808080808080ULL;
     const uint32_t neg = (*p == '-') ? 1u : 0u;
-    const uint64_t wi = velori::detail::load_u64_le(p + neg);
+    const uint64_t wi = flexser::detail::load_u64_le(p + neg);
     const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
     if (noni == 0ULL) [[unlikely]] return false;
     const uint32_t ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
@@ -458,7 +458,7 @@ VELORI_AINLINE void record_wire24_safe(
     const uint32_t ilen = neg + ri;
     const char nc = p[ilen];
     if (nc == '.') [[likely]] {
-        const uint64_t wf = velori::detail::load_u64_le(p + ilen + 1u);
+        const uint64_t wf = flexser::detail::load_u64_le(p + ilen + 1u);
         const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & kHi;
         if (nonf == 0ULL) [[unlikely]] return false;
         const uint32_t rf = static_cast<uint32_t>(std::countr_zero(nonf) >> 3);
@@ -481,20 +481,20 @@ VELORI_AINLINE void record_wire24_safe(
     return false;
 }
 
-[[nodiscard]] VELORI_AINLINE bool scan_num_safe_inline(
+[[nodiscard]] FLEXSER_AINLINE bool scan_num_safe_inline(
     const char*& __restrict p, uint32_t& out_len, NodeKind& out_kind) noexcept {
     constexpr uint64_t kZero = 0x3030303030303030ULL;
     constexpr uint64_t kNine = 0x3939393939393939ULL;
     constexpr uint64_t kHi   = 0x8080808080808080ULL;
     const uint32_t neg = (*p == '-') ? 1u : 0u;
-    const uint64_t wi = velori::detail::load_u64_le(p + neg);
+    const uint64_t wi = flexser::detail::load_u64_le(p + neg);
     const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
     uint32_t ri = 0u;
     if (noni != 0ULL) [[likely]] {
         ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
     } else {
         if (p[neg] == '0') [[unlikely]] return false;
-        const uint64_t wi2 = velori::detail::load_u64_le(p + neg + 8u);
+        const uint64_t wi2 = flexser::detail::load_u64_le(p + neg + 8u);
         const uint64_t noni2 = (wi2 | (wi2 - kZero) | (kNine - wi2)) & kHi;
         if (noni2 == 0ULL) [[unlikely]] return false;
         ri = 8u + static_cast<uint32_t>(std::countr_zero(noni2) >> 3);
@@ -509,7 +509,7 @@ VELORI_AINLINE void record_wire24_safe(
         return true;
     }
     if (nc == '.') [[likely]] {
-        const uint64_t wf = velori::detail::load_u64_le(p + ilen + 1u);
+        const uint64_t wf = flexser::detail::load_u64_le(p + ilen + 1u);
         const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & kHi;
         if (nonf == 0ULL) [[unlikely]] return false;
         const uint32_t rf = static_cast<uint32_t>(std::countr_zero(nonf) >> 3);
@@ -573,8 +573,8 @@ template <bool BuildTape>
                     return false;
                 }
                 while (p <= safe16 && wpos <= 2016u) {
-                    const uint64_t w0 = velori::detail::load_u64_le(p);
-                    const uint64_t w1 = velori::detail::load_u64_le(p + 8u);
+                    const uint64_t w0 = flexser::detail::load_u64_le(p);
+                    const uint64_t w1 = flexser::detail::load_u64_le(p + 8u);
                     std::memcpy(dst + wpos, &w0, 8u);
                     std::memcpy(dst + wpos + 8u, &w1, 8u);
                     const uint64_t m0 = simd::quote_bs_ctrl_mask_u64<'"'>(w0);
@@ -594,7 +594,7 @@ template <bool BuildTape>
                     p += 16u; wpos += 16u;
                 }
                 while (p <= safe8 && wpos <= 2032u) {
-                    const uint64_t w = velori::detail::load_u64_le(p);
+                    const uint64_t w = flexser::detail::load_u64_le(p);
                     std::memcpy(dst + wpos, &w, 8u);
                     const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
                     if (m == 0ULL) [[likely]] { if (validate_utf8) hi_post |= w; p += 8u; wpos += 8u; continue; }
@@ -647,7 +647,7 @@ template <bool BuildTape>
 }
 
 template <bool BuildTape>
-[[nodiscard]] VELORI_AINLINE bool try_exec_leaf_object(
+[[nodiscard]] FLEXSER_AINLINE bool try_exec_leaf_object(
     const char*& __restrict p, const char* const base_in, const char* const safe_end,
     bool validate_utf8, const DepthShape& sh, uint32_t parent_idx, uint32_t obj_koff, uint8_t obj_klen,
     TapeNode*& __restrict out, TapeNode* const tape_base) noexcept {
@@ -683,7 +683,7 @@ template <bool BuildTape>
             uint64_t hi_acc = 0ULL;
             bool found_q = false;
             for (size_t off = 0; off < 64u; off += 8u) {
-                const uint64_t w = velori::detail::load_u64_le(s0 + off);
+                const uint64_t w = flexser::detail::load_u64_le(s0 + off);
                 const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
                 if (m == 0ULL) [[likely]] { if (validate_utf8) hi_acc |= w; continue; }
                 const size_t in_w = static_cast<size_t>(std::countr_zero(m) >> 3);
@@ -710,7 +710,7 @@ template <bool BuildTape>
         } else {
             if (vc != 't' && vc != 'f') [[unlikely]] { out = saved_out; return false; }
             const bool is_t = (vc == 't');
-            const uint64_t w = velori::detail::load_u64_le(q);
+            const uint64_t w = flexser::detail::load_u64_le(q);
             const uint64_t exp_w = is_t ? 0x0000000065757274ULL : 0x00000065736C6166ULL;
             const uint64_t msk_w = is_t ? 0x00000000FFFFFFFFULL : 0x000000FFFFFFFFFFULL;
             const size_t adv = is_t ? 4u : 5u;
@@ -720,7 +720,7 @@ template <bool BuildTape>
         }
     }
     if (q >= safe_end) [[unlikely]] { out = saved_out; return false; }
-    const uint64_t cdiff = velori::detail::load_u64_le(q) ^ sh.close_w;
+    const uint64_t cdiff = flexser::detail::load_u64_le(q) ^ sh.close_w;
     const bool closed = (sh.close_len == 8u) ? (cdiff == 0ULL) : ((cdiff << ((8u - sh.close_len) * 8u)) == 0ULL);
     if (!closed) [[unlikely]] { out = saved_out; return false; }
     if constexpr (BuildTape) tape_base[obj_idx].val_or_end = static_cast<uint32_t>(out - tape_base);
@@ -729,7 +729,7 @@ template <bool BuildTape>
 }
 
 template <bool BuildTape>
-[[nodiscard]] VELORI_AINLINE bool try_exec_flat_object(
+[[nodiscard]] FLEXSER_AINLINE bool try_exec_flat_object(
     const char*& __restrict p, const char* const base_in, const char* const safe_end, const char* const end_in,
     size_t bom, bool validate_utf8, const DepthShape* const all_shapes, const DepthShape& sh, uint32_t parent_idx, const RawSpan& obj_key,
     StringArena* __restrict arena, TapeNode*& __restrict out, TapeNode* const tape_base) {
@@ -789,8 +789,8 @@ template <bool BuildTape>
                     const char* sp = s0;
                     for (;;) {
                         while (sp <= safe_end && wpos <= 480u) {
-                            const uint64_t w0 = velori::detail::load_u64_le(sp);
-                            const uint64_t w1 = velori::detail::load_u64_le(sp + 8u);
+                            const uint64_t w0 = flexser::detail::load_u64_le(sp);
+                            const uint64_t w1 = flexser::detail::load_u64_le(sp + 8u);
                             std::memcpy(dst + wpos, &w0, 8u);
                             std::memcpy(dst + wpos + 8u, &w1, 8u);
                             const uint64_t m0 = simd::quote_bs_ctrl_mask_u64<'"'>(w0);
@@ -845,8 +845,8 @@ template <bool BuildTape>
                 }
             }
             if (fp.val_len_hint >= 8u && fp.val_len_hint <= 16u && s0[fp.val_len_hint] == '"') [[likely]] {
-                const uint64_t w0 = velori::detail::load_u64_le(s0);
-                const uint64_t wt = velori::detail::load_u64_le(s0 + fp.val_len_hint - 8u);
+                const uint64_t w0 = flexser::detail::load_u64_le(s0);
+                const uint64_t wt = flexser::detail::load_u64_le(s0 + fp.val_len_hint - 8u);
                 const uint64_t mh = validate_utf8
                     ? (simd::quote_bs_ctrl_hi_mask_u64<'"'>(w0) | simd::quote_bs_ctrl_hi_mask_u64<'"'>(wt))
                     : (simd::quote_bs_ctrl_mask_u64<'"'>(w0) | simd::quote_bs_ctrl_mask_u64<'"'>(wt));
@@ -861,7 +861,7 @@ template <bool BuildTape>
             }
             uint64_t hi_acc = 0ULL;
             for (size_t off = 0; off < 64u; off += 8u) {
-                const uint64_t w = velori::detail::load_u64_le(s0 + off);
+                const uint64_t w = flexser::detail::load_u64_le(s0 + off);
                 const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
                 if (m == 0ULL) [[likely]] { if (validate_utf8) hi_acc |= w; continue; }
                 const size_t in_w = static_cast<size_t>(std::countr_zero(m) >> 3);
@@ -936,7 +936,7 @@ template <bool BuildTape>
         }
         if (vc != 't' && vc != 'f') [[unlikely]] return false;
         const bool is_t = (vc == 't');
-        const uint64_t w = velori::detail::load_u64_le(q);
+        const uint64_t w = flexser::detail::load_u64_le(q);
         const uint64_t exp_w = is_t ? 0x0000000065757274ULL : 0x00000065736C6166ULL;
         const uint64_t msk_w = is_t ? 0x00000000FFFFFFFFULL : 0x000000FFFFFFFFFFULL;
         const size_t adv = is_t ? 4u : 5u;
@@ -972,7 +972,7 @@ template <bool BuildTape>
         if constexpr (BuildTape) { if (arena) arena->commit_used(0u, saved_arena_sz); }
         return false;
     }
-    const uint64_t cdiff = velori::detail::load_u64_le(q) ^ sh.close_w;
+    const uint64_t cdiff = flexser::detail::load_u64_le(q) ^ sh.close_w;
     const bool closed = (sh.close_len == 8u) ? (cdiff == 0ULL) : ((cdiff << ((8u - sh.close_len) * 8u)) == 0ULL);
     if (!closed) [[unlikely]] {
         out = saved_out;
@@ -1014,8 +1014,8 @@ template <bool BuildTape>
             if (!dsl::detail::is_json_ws(*p)) return;
             ++p;
             if (static_cast<uint8_t>(*p) > 0x20u) return;
-            while (p < safe_end && velori::detail::load_u64_le(p) == 0x2020202020202020ULL) p += 8u;
-            if (p < safe_end && velori::detail::load_u32_le(p) == 0x20202020u) p += 4u;
+            while (p < safe_end && flexser::detail::load_u64_le(p) == 0x2020202020202020ULL) p += 8u;
+            if (p < safe_end && flexser::detail::load_u32_le(p) == 0x20202020u) p += 4u;
             while (p < end_in && dsl::detail::is_json_ws(*p)) ++p;
             return;
         }
@@ -1029,7 +1029,7 @@ template <bool BuildTape>
         uint64_t hi_acc = 0ULL;
         if (s_start < safe_end) [[likely]] {
             for (size_t off = 0; off < InlineBytes; off += 8u) {
-                const uint64_t w = velori::detail::load_u64_le(s_start + off);
+                const uint64_t w = flexser::detail::load_u64_le(s_start + off);
                 const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
                 if (m == 0ULL) [[likely]] { if (validate_utf8) hi_acc |= w; continue; }
                 const size_t in_w = static_cast<size_t>(std::countr_zero(m) >> 3);
@@ -1091,7 +1091,7 @@ template <bool BuildTape>
     };
 
     DepthShape shapes[16]{};
-    velori::detail::SmallStack<FastDomFrame, 64> stack;
+    flexser::detail::SmallStack<FastDomFrame, 64> stack;
     FastDomFrame frame{};
     const char* member_wire_start = p;
 
@@ -1143,7 +1143,7 @@ template <bool BuildTape>
             }
             const char* const key_chars_start = ++p;
             if (p < safe_end) [[likely]] {
-                const uint64_t w0 = velori::detail::load_u64_le(p);
+                const uint64_t w0 = flexser::detail::load_u64_le(p);
                 const uint64_t m0 = simd::quote_bs_ctrl_mask_u64<'"'>(w0);
                 if (m0 != 0ULL) [[likely]] {
                     const size_t hit = static_cast<size_t>(std::countr_zero(m0) >> 3);
@@ -1222,7 +1222,7 @@ template <bool BuildTape>
                             ++p;
                             if (*p == '\n') {
                                 ++p;
-                                while (p < safe_end && velori::detail::load_u64_le(p) == 0x2020202020202020ULL) p += 8u;
+                                while (p < safe_end && flexser::detail::load_u64_le(p) == 0x2020202020202020ULL) p += 8u;
                                 while (*p == ' ') ++p;
                             } else if (*p == ' ') {
                                 ++p;
@@ -1419,7 +1419,7 @@ template <bool BuildTape>
             } else if (c == 't' || c == 'f') {
                 const bool is_t = (c == 't');
                 if (p < safe_end) [[likely]] {
-                    const uint64_t w = velori::detail::load_u64_le(p);
+                    const uint64_t w = flexser::detail::load_u64_le(p);
                     const uint64_t exp_w = is_t ? 0x0000000065757274ULL : 0x00000065736C6166ULL;
                     const uint64_t msk_w = is_t ? 0x00000000FFFFFFFFULL : 0x000000FFFFFFFFFFULL;
                     const size_t adv = is_t ? 4u : 5u;
@@ -1456,7 +1456,7 @@ template <bool BuildTape>
                 continue;
             }
             if (sh.close_len > 0u) [[likely]] {
-                const uint64_t diff = velori::detail::load_u64_le(p) ^ sh.close_w;
+                const uint64_t diff = flexser::detail::load_u64_le(p) ^ sh.close_w;
                 const bool closed = (sh.close_len == 8u) ? (diff == 0ULL) : ((diff << ((8u - sh.close_len) * 8u)) == 0ULL);
                 if (closed) [[likely]] {
                     p += sh.close_len;
@@ -1483,7 +1483,7 @@ template <bool BuildTape>
             if (p < end_in && *p == frame.closer) [[likely]] {
                 if (frame.recording && frame.field_idx > 0u && member_wire_start < safe_end) {
                     DepthShape& sh = shapes[frame.shape_slot];
-                    sh.close_w = velori::detail::load_u64_le(member_wire_start);
+                    sh.close_w = flexser::detail::load_u64_le(member_wire_start);
                     sh.close_len = 1u;
                     sh.sealed = true;
                     sh.all_scalars = !frame.has_nested;
@@ -1510,7 +1510,7 @@ template <bool BuildTape>
                     const size_t clen = static_cast<size_t>((p + 1u) - member_wire_start);
                     if (clen <= 8u) {
                         DepthShape& sh = shapes[frame.shape_slot];
-                        sh.close_w = velori::detail::load_u64_le(member_wire_start);
+                        sh.close_w = flexser::detail::load_u64_le(member_wire_start);
                         sh.close_len = static_cast<uint8_t>(clen);
                         sh.sealed = true;
                         sh.all_scalars = !frame.has_nested;
@@ -1550,7 +1550,7 @@ template <bool BuildTape>
     }
 }
 
-void write_dom_node_general_json(velori::detail::ByteSink& sink, Node n) {
+void write_dom_node_general_json(flexser::detail::ByteSink& sink, Node n) {
     if (!n || n.is_null()) { sink.put_raw("null", 4); return; }
     switch (n.kind()) {
         case NodeKind::Bool: sink.put_bool(n.as<bool>()); break;
@@ -1615,7 +1615,7 @@ void write_dom_node_general_json(velori::detail::ByteSink& sink, Node n) {
     }
 }
 
-VELORI_AINLINE void copy_slice_fast(
+FLEXSER_AINLINE void copy_slice_fast(
     char*& __restrict dst, const char* __restrict src, size_t n, const char* in_safe_end) noexcept {
     if (n <= 16u && src <= in_safe_end) [[likely]] {
         std::memcpy(dst, src, 16u);
@@ -1635,7 +1635,7 @@ VELORI_AINLINE void copy_slice_fast(
 } // namespace
 
 bool skip_json_subtree(dsl::TextCursor& cur, Error& err) noexcept {
-    velori::detail::SmallStack<char, 64> stack;
+    flexser::detail::SmallStack<char, 64> stack;
     char closer = '\0';
     for (;;) {
         if (closer == '}') {
@@ -1718,7 +1718,7 @@ Result<void> validate_compiled(std::string_view raw_input, ParseOptions opts) no
     Error err{};
     if (!TapeBuilder::check_input_size(raw_input.size(), err)) return err;
     std::string_view input = raw_input;
-    const size_t bom = velori::detail::strip_utf8_bom(input);
+    const size_t bom = flexser::detail::strip_utf8_bom(input);
     if (input.size() >= 128u) [[likely]] {
         const auto st = run_json_simd_dom<false>(input, bom, opts.max_depth, opts.validate_utf8, nullptr, err);
         if (st == SimdDomStatus::Ok) return {};
@@ -1732,7 +1732,7 @@ Result<void> parse_dom_compiled(Document& doc, std::string_view raw_input, Parse
     Error err{};
     if (!TapeBuilder::check_input_size(raw_input.size(), err)) return err;
     std::string_view input = raw_input;
-    const size_t bom = velori::detail::strip_utf8_bom(input);
+    const size_t bom = flexser::detail::strip_utf8_bom(input);
     if (input.size() >= 128u) [[likely]] {
         TapeBuilder tb(doc, Format::Json, input.data(), input.size(), (input.size() / 2u) + 16u);
         const auto st = run_json_simd_dom<true>(input, bom, opts.max_depth, opts.validate_utf8, &tb, err);
@@ -1744,7 +1744,7 @@ Result<void> parse_dom_compiled(Document& doc, std::string_view raw_input, Parse
     return {};
 }
 
-void write_dom_linear_into(velori::detail::ByteSink& sink, const Document& doc) {
+void write_dom_linear_into(flexser::detail::ByteSink& sink, const Document& doc) {
     const core::TapeView tv{doc};
     const size_t total = tv.count();
     if (total <= 1u) {
@@ -1770,7 +1770,7 @@ void write_dom_linear_into(velori::detail::ByteSink& sink, const Document& doc) 
         uint32_t end_idx;
         char closer;
     };
-    velori::detail::SmallStack<DomWriteFrame, 64> stack;
+    flexser::detail::SmallStack<DomWriteFrame, 64> stack;
     DomWriteFrame frame{static_cast<uint32_t>(total), '\0'};
     bool first_in_container = true;
 
@@ -1892,21 +1892,21 @@ void write_dom_linear_into(velori::detail::ByteSink& sink, const Document& doc) 
 } // namespace detail
 
 void write_escaped_json_string(std::string& out, std::string_view s) {
-    velori::detail::ByteSink sink(s.size() + 16u);
+    flexser::detail::ByteSink sink(s.size() + 16u);
     sink.put_double_quoted(s);
     out.append(sink.view());
 }
 
 void write_string_into(const Document& doc, std::string& out) {
-    velori::detail::ByteSink sink(out, doc.raw_input().size() + 128u);
+    flexser::detail::ByteSink sink(out, doc.raw_input().size() + 128u);
     detail::write_dom_linear_into(sink, doc);
     sink.finish_into_target();
 }
 
 std::string write_string(const Document& doc) {
-    velori::detail::ByteSink sink(doc.raw_input().size() + 128u);
+    flexser::detail::ByteSink sink(doc.raw_input().size() + 128u);
     detail::write_dom_linear_into(sink, doc);
     return sink.to_string();
 }
 
-} // namespace velori::json
+} // namespace flexser::json

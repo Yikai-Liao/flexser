@@ -1,12 +1,12 @@
-// Copyright (c) 2026 Velori Contributors. SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
 #include "simd_hwy_internal.hpp"
 
-#include <velori/core/byte_sink.hpp>
-#include <velori/core/dsl.hpp>
-#include <velori/core/escape.hpp>
-#include <velori/core/numbers.hpp>
-#include <velori/core/staging.hpp>
-#include <velori/core/utf8_dfa.hpp>
+#include <flexser/core/byte_sink.hpp>
+#include <flexser/core/dsl.hpp>
+#include <flexser/core/escape.hpp>
+#include <flexser/core/numbers.hpp>
+#include <flexser/core/staging.hpp>
+#include <flexser/core/utf8_dfa.hpp>
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -19,9 +19,9 @@
 #include <limits>
 
 // ============================================================================
-// 1. Highway SIMD Primitives (`velori::simd`)
+// 1. Highway SIMD Primitives (`flexser::simd`)
 // ============================================================================
-namespace velori::simd {
+namespace flexser::simd {
 
 const char* target_name() noexcept {
     return hwy_detail::target_name_impl();
@@ -188,12 +188,12 @@ HWY_ATTR ConfigTextScan scan_config_text(std::string_view sv, bool allow_bracket
 
 HWY_AFTER_NAMESPACE();
 
-} // namespace velori::simd
+} // namespace flexser::simd
 
 // ============================================================================
-// 2. UTF-8 Highway + Shift-Table DFA (`velori::utf8`)
+// 2. UTF-8 Highway + Shift-Table DFA (`flexser::utf8`)
 // ============================================================================
-namespace velori::utf8 {
+namespace flexser::utf8 {
 namespace {
 
 constexpr uint32_t kAccept = 0u;
@@ -244,11 +244,11 @@ constexpr auto kUtf8Dfa = []() constexpr {
     return static_cast<uint32_t>((kUtf8Dfa[b] >> s) & 0x3Fu);
 }
 
-[[nodiscard]] VELORI_AINLINE size_t ascii_block_prefix(const uint8_t* buf, size_t len) noexcept {
+[[nodiscard]] FLEXSER_AINLINE size_t ascii_block_prefix(const uint8_t* buf, size_t len) noexcept {
     constexpr uint64_t high_bits = 0x8080808080808080ULL;
     size_t i = 0;
     for (; len - i >= 8; i += 8) {
-        const auto word = velori::detail::load_u64_le(buf + i);
+        const auto word = flexser::detail::load_u64_le(buf + i);
         if ((word & high_bits) != 0) break;
     }
     return i;
@@ -294,7 +294,7 @@ HWY_BEFORE_NAMESPACE();
     const size_t simd_start = i;
     uint8x16_t err0 = vdupq_n_u8(0u);
     uint8x16_t err1 = vdupq_n_u8(0u);
-    uint64_t prev_tail = (i >= 8u) ? velori::detail::load_u64_le(buf + i - 8u) : 0ULL;
+    uint64_t prev_tail = (i >= 8u) ? flexser::detail::load_u64_le(buf + i - 8u) : 0ULL;
 
     if (i < 3u) {
         const uint8x16_t zero = vdupq_n_u8(0u);
@@ -308,7 +308,7 @@ HWY_BEFORE_NAMESPACE();
             vqtbl1q_u8(t2_hi, vshrq_n_u8(c0, 4)));
         const uint8x16_t m23 = vandq_u8(vorrq_u8(vcgtq_u8(p2, v_df), vcgtq_u8(p3, v_ef)), v_80);
         err0 = veorq_u8(sc, m23);
-        prev_tail = velori::detail::load_u64_le(buf + i + 8u);
+        prev_tail = flexser::detail::load_u64_le(buf + i + 8u);
         i += 16u;
     }
 
@@ -366,7 +366,7 @@ size_t valid_up_to_scalar(const uint8_t* buf, size_t len) noexcept {
     size_t i = 0;
     while (i < len) {
         if (s == kAccept && len - i >= 8u &&
-            (velori::detail::load_u64_le(buf + i) & 0x8080808080808080ULL) == 0ULL) {
+            (flexser::detail::load_u64_le(buf + i) & 0x8080808080808080ULL) == 0ULL) {
             i += 8u;
             last_accept = i;
             continue;
@@ -448,12 +448,12 @@ size_t valid_up_to(std::string_view sv) noexcept {
     return valid_up_to_simd(p, n);
 }
 
-} // namespace velori::utf8
+} // namespace flexser::utf8
 
 // ============================================================================
-// 3. Escape Decoding (`velori::escape`)
+// 3. Escape Decoding (`flexser::escape`)
 // ============================================================================
-namespace velori::escape {
+namespace flexser::escape {
 namespace detail {
 
 bool decode_u16_escape(const char* src, size_t len, size_t& i, char*& out) noexcept {
@@ -530,12 +530,12 @@ bool validate_backslash_escapes(const char* src, size_t len) noexcept {
     return true;
 }
 
-} // namespace velori::escape
+} // namespace flexser::escape
 
 // ============================================================================
-// 4. Out-of-Line Numerics & 651-Entry Pow5 Table (`velori::num`)
+// 4. Out-of-Line Numerics & 651-Entry Pow5 Table (`flexser::num`)
 // ============================================================================
-namespace velori::num {
+namespace flexser::num {
 namespace detail {
 namespace {
 
@@ -774,12 +774,12 @@ std::optional<bool> parse_bool(std::string_view sv) noexcept {
     return std::nullopt;
 }
 
-} // namespace velori::num
+} // namespace flexser::num
 
 // ============================================================================
-// 5. `ByteSink` Cold Paths (`velori::detail`)
+// 5. `ByteSink` Cold Paths (`flexser::detail`)
 // ============================================================================
-namespace velori::detail {
+namespace flexser::detail {
 
 std::string& ByteSink::recycled_buffer() {
     thread_local std::string buffer;
@@ -827,12 +827,12 @@ void ByteSink::put_backslash_escaped(std::string_view sv) {
     }
 }
 
-} // namespace velori::detail
+} // namespace flexser::detail
 
 // ============================================================================
-// 6. `CoreStagingTree` & `FastKeyDedupTable` (`velori::core`)
+// 6. `CoreStagingTree` & `FastKeyDedupTable` (`flexser::core`)
 // ============================================================================
-namespace velori::core {
+namespace flexser::core {
 
 void FastKeyDedupTable::reset(size_t min_pow2) {
     const size_t cap = std::bit_ceil(min_pow2 < 64u ? 64u : min_pow2);
@@ -999,12 +999,12 @@ void CoreStagingTree::emit_node_raw(
     }
 }
 
-} // namespace velori::core
+} // namespace flexser::core
 
 // ============================================================================
-// 7. Lexy-Inspired `velori::dsl` Highway Escape-Hatch Kernels
+// 7. Lexy-Inspired `flexser::dsl` Highway Escape-Hatch Kernels
 // ============================================================================
-namespace velori::dsl::detail {
+namespace flexser::dsl::detail {
 
 HWY_BEFORE_NAMESPACE();
 
@@ -1292,7 +1292,7 @@ HWY_ATTR ErrorCode scan_or_unescape_json_wide(
         if (!hn::AllTrue(d64, hn::Lt(v_any_hi, hn::Set(d64, 0x80u)))) saw_hi = true;
 #endif
         while (end - p >= 8) {
-            const uint64_t w = velori::detail::load_u64_le(p);
+            const uint64_t w = flexser::detail::load_u64_le(p);
             const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
             if (m == 0ULL) [[likely]] {
                 if ((w & 0x8080808080808080ULL) != 0ULL) saw_hi = true;
@@ -1569,8 +1569,8 @@ ErrorCode unescape_json_to_string_wide(
                 return ErrorCode::InvalidEscape;
             }
             while (p <= safe16 && wpos + 16u <= cap) {
-                const uint64_t w0 = velori::detail::load_u64_le(p);
-                const uint64_t w1 = velori::detail::load_u64_le(p + 8u);
+                const uint64_t w0 = flexser::detail::load_u64_le(p);
+                const uint64_t w1 = flexser::detail::load_u64_le(p + 8u);
                 std::memcpy(dst + wpos, &w0, 8u);
                 std::memcpy(dst + wpos + 8u, &w1, 8u);
                 const uint64_t m0 = simd::quote_bs_ctrl_mask_u64<'"'>(w0);
@@ -1590,7 +1590,7 @@ ErrorCode unescape_json_to_string_wide(
                 p += 16u; wpos += 16u;
             }
             while (p <= safe8) {
-                const uint64_t w = velori::detail::load_u64_le(p);
+                const uint64_t w = flexser::detail::load_u64_le(p);
                 const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
                 if (m == 0ULL) {
                     if (validate_utf8) hi_post |= w;
@@ -1690,8 +1690,8 @@ ErrorCode unescape_json_to_string_wide(
         const char* const seg_start = p;
         uint64_t seg_hi = 0ULL;
         while (p <= safe16 && wpos <= 2016u) {
-            const uint64_t w0 = velori::detail::load_u64_le(p);
-            const uint64_t w1 = velori::detail::load_u64_le(p + 8u);
+            const uint64_t w0 = flexser::detail::load_u64_le(p);
+            const uint64_t w1 = flexser::detail::load_u64_le(p + 8u);
             std::memcpy(sbuf + wpos, &w0, 8u);
             std::memcpy(sbuf + wpos + 8u, &w1, 8u);
             const uint64_t m0 = simd::quote_bs_ctrl_mask_u64<'"'>(w0);
@@ -1713,7 +1713,7 @@ ErrorCode unescape_json_to_string_wide(
             p += 16u; wpos += 16u;
         }
         while (p <= safe8 && wpos <= 2032u) {
-            const uint64_t w = velori::detail::load_u64_le(p);
+            const uint64_t w = flexser::detail::load_u64_le(p);
             std::memcpy(sbuf + wpos, &w, 8u);
             const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
             if (m == 0ULL) [[likely]] { if (validate_utf8) seg_hi |= w; p += 8u; wpos += 8u; continue; }
@@ -1745,7 +1745,7 @@ ErrorCode unescape_json_to_string_wide(
         if (validate_utf8 && (seg_hi & 0x8080808080808080ULL) != 0ULL) {
             const char* u = seg_start;
             while (u < p) {
-                while (p - u >= 8 && (velori::detail::load_u64_le(u) & 0x8080808080808080ULL) == 0ULL) u += 8u;
+                while (p - u >= 8 && (flexser::detail::load_u64_le(u) & 0x8080808080808080ULL) == 0ULL) u += 8u;
                 while (u < p && static_cast<uint8_t>(*u) < 0x80u) ++u;
                 if (!simd::step_utf8_run(u, p)) [[unlikely]] {
                     out_err_off = static_cast<size_t>(u - base);
@@ -1762,4 +1762,4 @@ ErrorCode unescape_json_to_string_wide(
 
 HWY_AFTER_NAMESPACE();
 
-} // namespace velori::dsl::detail
+} // namespace flexser::dsl::detail

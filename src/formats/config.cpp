@@ -1,12 +1,12 @@
-// Copyright (c) 2026 Velori Contributors. SPDX-License-Identifier: MIT
-#include <velori/formats/cfg_writers.hpp>
-#include <velori/formats/env.hpp>
-#include <velori/formats/ini.hpp>
-#include <velori/core/escape.hpp>
-#include <velori/core/simd_scan.hpp>
-#include <velori/core/utf8_dfa.hpp>
+// Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
+#include <flexser/formats/cfg_writers.hpp>
+#include <flexser/formats/env.hpp>
+#include <flexser/formats/ini.hpp>
+#include <flexser/core/escape.hpp>
+#include <flexser/core/simd_scan.hpp>
+#include <flexser/core/utf8_dfa.hpp>
 
-namespace velori::ini {
+namespace flexser::ini {
 namespace detail {
 
 namespace {
@@ -126,7 +126,7 @@ Result<void> build_ini_tree(
                 in_arena = true;
             }
         } else if (!value.empty()) {
-            kind = velori::detail::cfg::bare_config_kind(value);
+            kind = flexser::detail::cfg::bare_config_kind(value);
         }
         auto probe = tree.probe_key(cur_sec, *tok);
         const uint32_t id = probe.child ? probe.child : tree.append_child(cur_sec, *tok, kind);
@@ -146,7 +146,7 @@ Result<void> parse_into(Document& doc, std::string_view raw_input, bool validate
     Error size_err{};
     if (!TapeBuilder::check_input_size(raw_input.size(), size_err)) return size_err;
     std::string_view sv = raw_input;
-    const size_t bom = velori::detail::strip_utf8_bom(sv);
+    const size_t bom = flexser::detail::strip_utf8_bom(sv);
     TapeBuilder tb(doc, Format::Ini, sv.data(), sv.size(), (sv.size() / 24u) + 32u);
     auto& scratch = core::CoreStagingTree::tls_scratch();
     core::CoreStagingTree tree(sv, tb.arena(), scratch, NodeKind::Object);
@@ -157,9 +157,9 @@ Result<void> parse_into(Document& doc, std::string_view raw_input, bool validate
 }
 
 std::string write_string(const Document& doc) {
-    velori::detail::ByteSink sink(doc.raw_input().size() + 64u);
-    velori::detail::cfg::write_dom_ini(sink, doc.root(), "");
+    flexser::detail::ByteSink sink(doc.raw_input().size() + 64u);
+    flexser::detail::cfg::write_dom_ini(sink, doc.root(), "");
     return sink.to_string();
 }
 
-} // namespace velori::ini
+} // namespace flexser::ini

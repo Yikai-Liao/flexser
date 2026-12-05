@@ -1,8 +1,8 @@
-// Copyright (c) 2026 Velori Contributors. SPDX-License-Identifier: MIT
-#include <velori/formats/yaml.hpp>
+// Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
+#include <flexser/formats/yaml.hpp>
 #include "yaml_parser_impl.hpp"
 
-namespace velori::yaml {
+namespace flexser::yaml {
 namespace detail {
 
 Result<void> parse_into_scratch(
@@ -14,7 +14,7 @@ Result<void> parse_into_scratch(
     }
 
     std::string_view sv = raw_input;
-    const size_t bom = velori::detail::strip_utf8_bom(sv);
+    const size_t bom = flexser::detail::strip_utf8_bom(sv);
 
     {
         YamlFastTapeEngine::KeyScratch ks{std::move(dedup)};
@@ -57,9 +57,9 @@ Result<void> parse_into(Document& doc, std::string_view raw_input, bool validate
 }
 
 std::string write_string(const Document& doc) {
-    velori::detail::ByteSink sink(doc.raw_input().size() + 64u);
-    velori::detail::cfg::write_dom_yaml(sink, doc.root(), 0u);
+    flexser::detail::ByteSink sink(doc.raw_input().size() + 64u);
+    flexser::detail::cfg::write_dom_yaml(sink, doc.root(), 0u);
     return sink.to_string();
 }
 
-} // namespace velori::yaml
+} // namespace flexser::yaml

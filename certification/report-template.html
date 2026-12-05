@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
-<title>Velori 1.0 · 架构与基准评测</title>
+<title>Flexser 1.0 · 架构与基准评测</title>
 <style>
 :root{--paper:#f6f2e8;--ink:#171f32;--muted:#526075;--navy:#111d32;--warm:#eeac75;--line:#c5c4bf;--blue:#244e79;--gold:#9f4e29;--code:ui-monospace,Consolas,monospace}
 *{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--paper);color:var(--ink);font-family:"Source Han Sans SC","Noto Sans CJK SC",system-ui,sans-serif;line-height:1.6}
@@ -26,9 +26,9 @@ table{border-collapse:collapse;width:100%;font-size:.88rem}th,td{text-align:left
 <body>
 <header class="masthead">
  <div class="wrap">
-  <div class="top"><div class="wordmark">VELORI / ENGINE</div><nav aria-label="报告章节"><a href="#bench">基准</a><a href="#arch">架构</a><a href="#tests">合规</a><a href="#matrix">矩阵</a></nav></div>
+  <div class="top"><div class="wordmark">FLEXSER / ENGINE</div><nav aria-label="报告章节"><a href="#bench">基准</a><a href="#arch">架构</a><a href="#tests">合规</a><a href="#matrix">矩阵</a></nav></div>
   <div class="hero">
-   <div><div class="edition">TECHNICAL REPORT · 2026.12</div><h1>Velori<span>1.0</span></h1><h2>架构与基准评测</h2><p>六种数据格式共享一条 16 字节 tape。用相同输入比较解析吞吐，再用上游用例界定兼容范围。</p></div>
+   <div><div class="edition">TECHNICAL REPORT · 2026.12</div><h1>Flexser<span>1.0</span></h1><h2>架构与基准评测</h2><p>六种数据格式共享一条 16 字节 tape。用相同输入比较解析吞吐，再用上游用例界定兼容范围。</p></div>
    <div class="signal" aria-label="主要测试结果">
     <div><strong>@JSON@</strong><span>JSON · DOM 与直读各自通过</span></div>
     <div><strong>@TOML@</strong><span>TOML 1.0.0 · 含预期值对照</span></div>
@@ -44,8 +44,8 @@ table{border-collapse:collapse;width:100%;font-size:.88rem}th,td{text-align:left
   <div class="section-head"><h2 id="bench-title">吞吐横向评测</h2><p>横条按各工作负载的最高中位数缩放。数字以 GB/s 表示，包含解析和对应对象构建的用时。</p></div>
   <div class="chart-grid">@CHARTS@</div>
   @PERFORMANCE@
-  <div class="chart-key"><span><b></b>Velori 1.0</span><span><b class="base-key"></b>v0.5 快照</span><span><b class="peer-key"></b>同格式参考库</span></div>
-  <p class="caption">单线程，固定 CPU @BENCHMARK_CPU@，GCC 16.2.1 Release。每组预热 5 次，记录 7 个样本的中位数。Velori 基准单独启用 <code>-march=native</code>。pugixml 从缓冲区解析并复制输入，simdjson 使用预先填充的输入，yyjson 每次创建并销毁 DOM，各自沿用公开入口。typed 行包含 C++ 对象绑定。不同严格度、分配方式和输出模型会影响可比性。</p>
+  <div class="chart-key"><span><b></b>Flexser 1.0</span><span><b class="base-key"></b>v0.5 快照</span><span><b class="peer-key"></b>同格式参考库</span></div>
+  <p class="caption">单线程，固定 CPU @BENCHMARK_CPU@，GCC 16.2.1 Release。每组预热 5 次，记录 7 个样本的中位数。Flexser 基准单独启用 <code>-march=native</code>。pugixml 从缓冲区解析并复制输入，simdjson 使用预先填充的输入，yyjson 每次创建并销毁 DOM，各自沿用公开入口。typed 行包含 C++ 对象绑定。不同严格度、分配方式和输出模型会影响可比性。</p>
  </section>
  <section class="chapter" id="arch" aria-labelledby="arch-title">
   <div class="section-head"><h2 id="arch-title">从输入到对象</h2><p>相同的 tape 支持查询和类型绑定。JSON 直读沿结构索引直接写入目标类型。</p></div>
@@ -73,7 +73,7 @@ table{border-collapse:collapse;width:100%;font-size:.88rem}th,td{text-align:left
    <div>
     <h3 style="margin:1rem 0 .45rem">差分与边界复审</h3>
     <details><summary>输入边界与所有权</summary><p>Python 标准库作为独立判定器。新增回归跨越 128 个 XML 窗口偏移，覆盖已存在 Node 的移动、未保留文档的视图、循环别名，以及输出引用自身目标缓冲区的场景。</p></details>
-    <details><summary>配置语法与写入</summary><p>测试了多种容器及 ankerl 的两种键类型、配置键的转义、TOML 合并表状态及 YAML 合并键。INI 与 dotenv 使用有记录的参考方言及 Velori 扩展。</p></details>
+    <details><summary>配置语法与写入</summary><p>测试了多种容器及 ankerl 的两种键类型、配置键的转义、TOML 合并表状态及 YAML 合并键。INI 与 dotenv 使用有记录的参考方言及 Flexser 扩展。</p></details>
    </div>
    <div>
     <h3 style="margin:1rem 0 .45rem">测试与规范来源</h3>
@@ -87,6 +87,6 @@ table{border-collapse:collapse;width:100%;font-size:.88rem}th,td{text-align:left
   </div>
  </section>
 </main>
-<footer class="foot"><div class="wrap"><span>VELORI / 1.0</span><span>复跑命令与逐例结果随 ZIP 提供</span></div></footer>
+<footer class="foot"><div class="wrap"><span>FLEXSER / 1.0</span><span>复跑命令与逐例结果随 ZIP 提供</span></div></footer>
 </body>
 </html>

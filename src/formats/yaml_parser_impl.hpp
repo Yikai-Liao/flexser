@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Velori Contributors. SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
 #pragma once
 
 // ============================================================================
@@ -15,13 +15,13 @@
 //      `<<` merge precedence.
 // ============================================================================
 
-#include <velori/core/document.hpp>
-#include <velori/core/escape.hpp>
-#include <velori/core/numbers.hpp>
+#include <flexser/core/document.hpp>
+#include <flexser/core/escape.hpp>
+#include <flexser/core/numbers.hpp>
 #include "../core/simd_hwy_internal.hpp"
-#include <velori/core/small_stack.hpp>
-#include <velori/core/staging.hpp>
-#include <velori/core/utf8_dfa.hpp>
+#include <flexser/core/small_stack.hpp>
+#include <flexser/core/staging.hpp>
+#include <flexser/core/utf8_dfa.hpp>
 
 #include <algorithm>
 #include <array>
@@ -36,7 +36,7 @@
 #include <utility>
 #include <vector>
 
-namespace velori::yaml::detail {
+namespace flexser::yaml::detail {
 
 [[nodiscard]] constexpr bool yaml_ws(char c) noexcept {
     return c == ' ' || c == '\t';
@@ -95,21 +95,21 @@ inline constexpr std::array<uint8_t, 256> kScalarStartClass = []() consteval {
     return t;
 }();
 
-[[nodiscard]] VELORI_AINLINE NodeKind core_kind_slow(std::string_view s) noexcept {
+[[nodiscard]] FLEXSER_AINLINE NodeKind core_kind_slow(std::string_view s) noexcept {
     const char c0 = s.front();
     if (c0 == 'n' || c0 == 'N') {
         if (s.size() != 4u) return NodeKind::String;
-        const uint32_t w = velori::detail::load_u32_le(s.data());
-        return (w == velori::detail::load_u32_le("null") ||
-                w == velori::detail::load_u32_le("Null") ||
-                w == velori::detail::load_u32_le("NULL")) ? NodeKind::Null : NodeKind::String;
+        const uint32_t w = flexser::detail::load_u32_le(s.data());
+        return (w == flexser::detail::load_u32_le("null") ||
+                w == flexser::detail::load_u32_le("Null") ||
+                w == flexser::detail::load_u32_le("NULL")) ? NodeKind::Null : NodeKind::String;
     }
     if (c0 == 't' || c0 == 'T') {
         if (s.size() != 4u) return NodeKind::String;
-        const uint32_t w = velori::detail::load_u32_le(s.data());
-        return (w == velori::detail::load_u32_le("true") ||
-                w == velori::detail::load_u32_le("True") ||
-                w == velori::detail::load_u32_le("TRUE")) ? NodeKind::Bool : NodeKind::String;
+        const uint32_t w = flexser::detail::load_u32_le(s.data());
+        return (w == flexser::detail::load_u32_le("true") ||
+                w == flexser::detail::load_u32_le("True") ||
+                w == flexser::detail::load_u32_le("TRUE")) ? NodeKind::Bool : NodeKind::String;
     }
     if (c0 == 'f' || c0 == 'F') {
         if (s.size() != 5u) return NodeKind::String;
@@ -119,7 +119,7 @@ inline constexpr std::array<uint8_t, 256> kScalarStartClass = []() consteval {
     return core_number_kind(s);
 }
 
-[[nodiscard]] VELORI_AINLINE NodeKind core_kind(std::string_view s) noexcept {
+[[nodiscard]] FLEXSER_AINLINE NodeKind core_kind(std::string_view s) noexcept {
     if (s.empty()) return NodeKind::Null;
     const uint8_t cls = kScalarStartClass[static_cast<uint8_t>(s.front())];
     if (cls == 0u) [[likely]] return NodeKind::String;
@@ -212,7 +212,7 @@ struct YamlBlockScan64 {
     bool has_bad_ctrl = false;
 };
 
-[[nodiscard]] HWY_ATTR VELORI_AINLINE YamlBlockScan64 scan_yaml_block64(
+[[nodiscard]] HWY_ATTR FLEXSER_AINLINE YamlBlockScan64 scan_yaml_block64(
     const char* first, size_t valid_len) noexcept {
     YamlBlockScan64 res{};
     alignas(64) uint8_t tail[64];
@@ -377,7 +377,7 @@ public:
           tb_(tb), ks_(ks),
           saw_non_ascii_(out_non_ascii), err_(out_err) {}
 
-    [[nodiscard]] HWY_ATTR VELORI_AINLINE FastStatus run() {
+    [[nodiscard]] HWY_ATTR FLEXSER_AINLINE FastStatus run() {
         out_ = tb_.reserve_raw_batch((input_.size() / 4u) + 16u);
         tape_base_ = tb_.nodes().data();
 
@@ -461,18 +461,18 @@ private:
         uint64_t inline_kw[4];
     };
 
-    [[nodiscard]] VELORI_AINLINE uint32_t cur_node_idx() const noexcept {
+    [[nodiscard]] FLEXSER_AINLINE uint32_t cur_node_idx() const noexcept {
         return static_cast<uint32_t>(out_ - tape_base_);
     }
 
-    VELORI_AINLINE void emit_fast64_leaf(
+    FLEXSER_AINLINE void emit_fast64_leaf(
         TapeNode*& __restrict out_p, NodeKind kind, uint32_t parent_idx,
         uint32_t koff, uint32_t klen, uint32_t voff, uint32_t vlen, bool btrue) noexcept {
         *out_p++ = TapeNode::make_fast_leaf(kind, parent_idx, koff, klen, voff, vlen, btrue, false, false);
     }
 
 
-    VELORI_AINLINE void emit_raw_leaf_to(
+    FLEXSER_AINLINE void emit_raw_leaf_to(
         TapeNode*& __restrict out_p, NodeKind kind, uint32_t parent_idx,
         uint32_t koff, uint32_t klen, bool karena,
         uint32_t voff, uint32_t vlen, bool varena, bool btrue) {
@@ -486,14 +486,14 @@ private:
         *out_p++ = TapeNode::make_fast_leaf(kind, parent_idx, koff, kp, voff, vp, btrue, karena, varena);
     }
 
-    VELORI_AINLINE void emit_raw_leaf(
+    FLEXSER_AINLINE void emit_raw_leaf(
         NodeKind kind, uint32_t parent_idx,
         uint32_t koff, uint32_t klen, bool karena,
         uint32_t voff, uint32_t vlen, bool varena, bool btrue) {
         emit_raw_leaf_to(out_, kind, parent_idx, koff, klen, karena, voff, vlen, varena, btrue);
     }
 
-    [[nodiscard]] VELORI_AINLINE uint32_t emit_raw_container_to(
+    [[nodiscard]] FLEXSER_AINLINE uint32_t emit_raw_container_to(
         TapeNode*& __restrict out_p, NodeKind kind, uint32_t parent_idx, uint32_t koff, uint32_t klen, bool karena) {
         const auto idx = static_cast<uint32_t>(out_p - tape_base_);
         uint32_t kp = klen;
@@ -505,18 +505,18 @@ private:
         return idx;
     }
 
-    [[nodiscard]] VELORI_AINLINE uint32_t emit_raw_container(
+    [[nodiscard]] FLEXSER_AINLINE uint32_t emit_raw_container(
         NodeKind kind, uint32_t parent_idx, uint32_t koff, uint32_t klen, bool karena) {
         return emit_raw_container_to(out_, kind, parent_idx, koff, klen, karena);
     }
 
-    VELORI_AINLINE void flush_pending_null_to(TapeNode*& __restrict out_p, Frame& f) {
+    FLEXSER_AINLINE void flush_pending_null_to(TapeNode*& __restrict out_p, Frame& f) {
         f.has_pending_key = false;
         emit_raw_leaf_to(out_p, NodeKind::Null, f.tape_idx, f.pending_key_off, f.pending_key_len,
                          f.pending_key_arena, f.pending_key_off, 0u, false, false);
     }
 
-    [[nodiscard]] VELORI_AINLINE FastStatus close_frames_above_to(
+    [[nodiscard]] FLEXSER_AINLINE FastStatus close_frames_above_to(
         TapeNode*& __restrict out_p, int target_indent, bool for_seq_dash) {
         while (!stack_.empty()) {
             Frame& top = stack_.back();
@@ -544,7 +544,7 @@ private:
         return FastStatus::Ok;
     }
 
-    [[nodiscard]] VELORI_AINLINE FastStatus close_frames_above(int target_indent, bool for_seq_dash) {
+    [[nodiscard]] FLEXSER_AINLINE FastStatus close_frames_above(int target_indent, bool for_seq_dash) {
         return close_frames_above_to(out_, target_indent, for_seq_dash);
     }
 
@@ -557,7 +557,7 @@ private:
         }
     }
 
-    [[nodiscard]] VELORI_AINLINE FastStatus open_frame_to(
+    [[nodiscard]] FLEXSER_AINLINE FastStatus open_frame_to(
         TapeNode*& __restrict out_p, bool is_seq, int indent, size_t off) {
         uint32_t parent_idx = 0u;
         uint32_t koff = 0u, klen = 0u;
@@ -592,12 +592,12 @@ private:
         return FastStatus::Ok;
     }
 
-    [[nodiscard]] VELORI_AINLINE FastStatus open_frame(bool is_seq, int indent, size_t off) {
+    [[nodiscard]] FLEXSER_AINLINE FastStatus open_frame(bool is_seq, int indent, size_t off) {
         return open_frame_to(out_, is_seq, indent, off);
     }
 
     // Returns `Ok`, `HardError` (confirmed exact duplicate `<= 8B` key), or `FallbackToFull` (`>8B` collision).
-    [[nodiscard]] VELORI_AINLINE FastStatus register_unique_key(
+    [[nodiscard]] FLEXSER_AINLINE FastStatus register_unique_key(
         Frame& f, const char* key_src_ptr, std::string_view k, bool from_source_buf = false) {
         if (f.inline_cnt == 5u) {
             const char* end_guard = from_source_buf ? buf_end_
@@ -616,8 +616,8 @@ private:
             const char* end_guard = from_source_buf ? buf_end_
                 : ((k.data() >= base_ && k.data() <= buf_end_) ? buf_end_ : (k.data() + k.size()));
             const uint64_t raw = (static_cast<size_t>(end_guard - k.data()) >= 8u)
-                ? (velori::detail::load_u64_le(k.data()) & ((uint64_t{1} << (k.size() * 8u)) - 1ULL))
-                : velori::detail::pack_first8(k.data(), k.size());
+                ? (flexser::detail::load_u64_le(k.data()) & ((uint64_t{1} << (k.size() * 8u)) - 1ULL))
+                : flexser::detail::pack_first8(k.data(), k.size());
             const uint64_t kw = (raw << 8) | static_cast<uint64_t>(k.size());
             for (uint8_t i = 0; i < f.inline_cnt; ++i) {
                 if (f.inline_kw[i] == kw) [[unlikely]] {
@@ -632,7 +632,7 @@ private:
         return register_unique_key_hashed(f, key_src_ptr, k);
     }
 
-    [[nodiscard]] VELORI_NOINLINE_COLD FastStatus register_unique_key_hashed(
+    [[nodiscard]] FLEXSER_NOINLINE_COLD FastStatus register_unique_key_hashed(
         Frame& f, const char* key_src_ptr, std::string_view k) {
         if (!keys_initialized_) {
             keys_initialized_ = true;
@@ -662,7 +662,7 @@ private:
     }
 
     // Zero-hazard clean-line fast path using pre-extracted `col_line` bitmask!
-    [[nodiscard]] HWY_ATTR VELORI_AINLINE FastStatus process_clean_inblock_line(
+    [[nodiscard]] HWY_ATTR FLEXSER_AINLINE FastStatus process_clean_inblock_line(
         TapeNode*& __restrict out_p, size_t line_start, size_t L, uint64_t col_line) {
         if (L == 0u) return FastStatus::Ok;
         const char* const lp = base_ + line_start;
@@ -679,13 +679,13 @@ private:
             }
             is_seq_dash = (*lp == '-') && (L == 1u || lp[1] == ' ');
         } else {
-            const uint32_t lead4 = (L >= 4u) ? velori::detail::load_u32_le(lp) : 0u;
+            const uint32_t lead4 = (L >= 4u) ? flexser::detail::load_u32_le(lp) : 0u;
             if (lead4 == 0x20202020u && L > 4u && lp[4] != ' ') [[likely]] {
                 if (doc_ended_) [[unlikely]] return FastStatus::FallbackToFull;
                 ind = 4u;
                 cur_rel = 4u;
                 is_seq_dash = (lp[4] == '-') && (L == 5u || lp[5] == ' ');
-            } else if (lead4 == velori::detail::load_u32_le("  - ") && L > 4u) [[likely]] {
+            } else if (lead4 == flexser::detail::load_u32_le("  - ") && L > 4u) [[likely]] {
                 if (doc_ended_) [[unlikely]] return FastStatus::FallbackToFull;
                 ind = 2u;
                 is_seq_dash = true;
@@ -955,7 +955,7 @@ private:
         return emit_dirty_value(top.tape_idx, koff, klen, vp, line_end);
     }
 
-    [[nodiscard]] VELORI_NOINLINE_COLD FastStatus process_line(const char* start, const char* end) {
+    [[nodiscard]] FLEXSER_NOINLINE_COLD FastStatus process_line(const char* start, const char* end) {
         if (end > start && end[-1] == '\r') --end;
         const char* pos = start;
         while (pos < end && *pos == ' ') ++pos;
@@ -1052,7 +1052,7 @@ private:
     Error& err_;
     TapeNode* tape_base_ = nullptr;
     TapeNode* out_ = nullptr;
-    velori::detail::SmallStack<Frame, 16> stack_;
+    flexser::detail::SmallStack<Frame, 16> stack_;
     uint32_t next_scope_id_ = 0;
     bool keys_initialized_ = false;
     bool root_started_ = false;
@@ -2086,4 +2086,4 @@ private:
     Error err_{ErrorCode::Ok, 0, {}};
 };
 
-} // namespace velori::yaml::detail
+} // namespace flexser::yaml::detail

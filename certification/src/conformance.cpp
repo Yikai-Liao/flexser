@@ -1,5 +1,5 @@
-// Copyright (c) 2026 Velori Contributors. SPDX-License-Identifier: MIT
-#include <velori/velori.hpp>
+// Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
+#include <flexser/flexser.hpp>
 
 #include <fstream>
 #include <iostream>
@@ -7,8 +7,8 @@
 
 namespace {
 
-void typed_toml(velori::detail::ByteSink& sink, velori::Node node) {
-    using velori::NodeKind;
+void typed_toml(flexser::detail::ByteSink& sink, flexser::Node node) {
+    using flexser::NodeKind;
     if (node.is_array() || node.is_object()) {
         const bool map = node.is_object();
         sink.put_char(map ? '{' : '[');
@@ -48,8 +48,8 @@ void typed_toml(velori::detail::ByteSink& sink, velori::Node node) {
     sink.put_char('}');
 }
 
-void report(const velori::Error& error) {
-    std::cerr << velori::error_code_name(error.code) << " @" << error.offset << ' ' << error.message() << '\n';
+void report(const flexser::Error& error) {
+    std::cerr << flexser::error_code_name(error.code) << " @" << error.offset << ' ' << error.message() << '\n';
 }
 
 } // namespace
@@ -66,26 +66,26 @@ int main(int argc, char** argv) {
     }
     const std::string_view mode(argv[1]);
     if (mode == "json-direct") {
-        auto result = velori::json::validate(input);
+        auto result = flexser::json::validate(input);
         if (!result) report(result.error());
         return result ? 0 : 1;
     }
-    velori::Format format = velori::Format::Auto;
-    if (mode == "toml") format = velori::Format::Toml;
-    else if (mode == "json") format = velori::Format::Json;
-    else if (mode == "xml") format = velori::Format::Xml;
-    else if (mode == "yaml") format = velori::Format::Yaml;
+    flexser::Format format = flexser::Format::Auto;
+    if (mode == "toml") format = flexser::Format::Toml;
+    else if (mode == "json") format = flexser::Format::Json;
+    else if (mode == "xml") format = flexser::Format::Xml;
+    else if (mode == "yaml") format = flexser::Format::Yaml;
     else return 2;
-    auto document = velori::parse(input, format);
+    auto document = flexser::parse(input, format);
     if (!document) {
         report(document.error());
         return 1;
     }
     if (mode == "toml") {
-        velori::detail::ByteSink sink;
+        flexser::detail::ByteSink sink;
         typed_toml(sink, document->root());
         std::cout << sink.view() << '\n';
     } else if (mode == "yaml") {
-        std::cout << velori::json::write_string(*document) << '\n';
+        std::cout << flexser::json::write_string(*document) << '\n';
     }
 }
