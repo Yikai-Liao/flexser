@@ -148,4 +148,100 @@ FLEXSER_AINLINE void write_len_colon_bytes_unchecked(char*& __restrict p, const 
     if (n > 0u) { std::memcpy(p, data, n); p += n; }
 }
 
+template <typename Dialect, typename Sink>
+[[nodiscard]] bool parse_counted_array(
+    dialect::ByteCursor& cur, size_t count, size_t off, Sink& sink, Error& err) {
+    if (!cur.enter_depth(err)) return false;
+    const bool ok = sink.enter_array(count, off, [&](auto& arr, Error& ae) -> bool {
+        size_t i = 0;
+        using ArrScopeT = std::remove_cvref_t<decltype(arr)>;
+        if constexpr (dialect::fast::can_decode_seq_scope<ArrScopeT>()) {
+            if (cur.remaining_depth() >= 2u) [[likely]] {
+                const uint8_t* p = cur.raw_ptr();
+                if (arr.idx == 0u && arr.seq.size() < count && count <= 65536u &&
+                    static_cast<size_t>(cur.end_ptr() - p) >= count) arr.seq.resize(count);
+                (void)dialect::fast::decode_struct_seq<Dialect>(
+                    p, cur.safe_end_ptr(), cur.end_ptr(), false, arr, count, i,
+                    [](const uint8_t*) noexcept { return true; },
+                    [](const uint8_t*&) noexcept { return dialect::fast::SeqSpecStep::Continue; });
+                cur.set_raw_ptr(p);
+            }
+        }
+        for (; i < count; ++i) {
+            if (!arr.next_element([&](auto& elem, Error& ee) { return Dialect::parse_value(cur, elem, ee); }, ae))
+                return false;
+        }
+        return true;
+    }, err);
+    cur.leave_depth();
+    return ok;
+}
+
+template <typename Dialect, typename Sink, typename KeyReaderFn>
+[[nodiscard]] bool parse_counted_map(
+    dialect::ByteCursor& cur, size_t count, size_t off, Sink& sink, KeyReaderFn&& read_key, Error& err) {
+    if (!cur.enter_depth(err)) return false;
+    const bool ok = sink.enter_object(count, off, [&](auto& obj, Error& oe) -> bool {
+        size_t parsed = 0;
+        using ScopeT = std::remove_cvref_t<decltype(obj)>;
+        if constexpr (ScopeT::kIsStructScope) {
+            const auto st = obj.template try_parse_ordered_fields<Dialect::kKeySpec>(
+                [&]<size_t K, size_t, auto ent, auto>(Error&) -> dialect::OrderedFieldStep {
+                    if (K >= count) return dialect::OrderedFieldStep::EarlyEnd;
+                    if constexpr (ent.len > 0u) {
+                        if (cur.match_advance<ent.len>(ent.bytes.data())) [[likely]] {
+                            ++parsed;
+                            return dialect::OrderedFieldStep::Matched;
+                        }
+                    }
+                    return dialect::OrderedFieldStep::FallbackMidPair;
+                },
+                [&](auto& fsink, Error& fe) { return Dialect::parse_value(cur, fsink, fe); }, oe);
+            if (st == dialect::OrderedFieldStep::EarlyEnd) return true;
+            if (st == dialect::OrderedFieldStep::Error) return false;
+            if (st == dialect::OrderedFieldStep::Matched && parsed == count) [[likely]] return true;
+        }
+        for (; parsed < count; ++parsed) {
+            dialect::StringToken key{};
+            if (!read_key(cur, key, oe)) return false;
+            if (!obj.on_key(key, [&](auto& fs, Error& fe) { return Dialect::parse_value(cur, fs, fe); },
+                            [&](Error& se) { return Dialect::skip_value(cur, se); }, oe)) return false;
+        }
+        return true;
+    }, err);
+    cur.leave_depth();
+    return ok;
+}
+
 } // namespace flexser::core::tlv
+
+#define FLEXSER_DEFINE_BINARY_EMITTER_API(EmitterT)                                                   \
+    [[nodiscard]] inline Result<void> validate(std::span<const std::byte> in) {                       \
+        return validate(std::string_view(reinterpret_cast<const char*>(in.data()), in.size()));       \
+    }                                                                                                 \
+    template <typename T>                                                                             \
+    [[nodiscard]] Result<void> read_direct_into(std::span<const std::byte> in, T& out, bool fv = false) { \
+        return read_direct_into<T>(std::string_view(reinterpret_cast<const char*>(in.data()), in.size()), out, fv); \
+    }                                                                                                 \
+    template <typename T>                                                                             \
+    [[nodiscard]] Result<T> read_direct(std::span<const std::byte> in, bool fv = false) {             \
+        return read_direct<T>(std::string_view(reinterpret_cast<const char*>(in.data()), in.size()), fv); \
+    }                                                                                                 \
+    template <typename T>                                                                             \
+    inline void to_bytes_into(const T& val, std::string& out) {                                       \
+        flexser::detail::ByteSink sink(out, 512u);                                                    \
+        dialect::emit_reflected<EmitterT>(sink, val);                                                 \
+        sink.finish_into_target();                                                                    \
+    }                                                                                                 \
+    template <typename T>                                                                             \
+    [[nodiscard]] inline std::string to_bytes(const T& val) {                                         \
+        flexser::detail::ByteSink sink(512u);                                                         \
+        dialect::emit_reflected<EmitterT>(sink, val);                                                 \
+        return sink.to_string();                                                                      \
+    }                                                                                                 \
+    [[nodiscard]] inline std::string write_bytes(const Document& doc) {                               \
+        flexser::detail::ByteSink sink(doc.raw_input().size() + 64u);                                 \
+        dialect::emit_dom_node<EmitterT>(sink, doc.root());                                           \
+        return sink.to_string();                                                                      \
+    }
+

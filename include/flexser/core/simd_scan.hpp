@@ -197,6 +197,15 @@ struct ConfigTextScan {
     bool has_quotes = false;
 };
 
+struct BlockLineScan64 {
+    uint64_t lf = 0;
+    uint64_t colon = 0;
+    bool clean_block = false;
+    bool has_graph_or_block = false;
+    bool has_non_ascii = false;
+    bool has_bad_ctrl = false;
+};
+
 [[nodiscard]] const char* target_name() noexcept;
 [[nodiscard]] size_t find_byte(const char* buf, size_t len, char target) noexcept;
 [[nodiscard]] size_t find_byte2(const char* buf, size_t len, char c0, char c1) noexcept;
@@ -204,6 +213,7 @@ struct ConfigTextScan {
 [[nodiscard]] size_t ident_prefix(std::string_view text) noexcept;
 [[nodiscard]] size_t scan_escaped_copy_wide(const char* buf, size_t len, char* out) noexcept;
 [[nodiscard]] ConfigTextScan scan_config_text(std::string_view sv, bool allow_brackets) noexcept;
+[[nodiscard]] BlockLineScan64 scan_block_lines64(const char* first, size_t valid_len) noexcept;
 
 // Inline 32-byte SWAR delimiter finder (`0` `<hwy/highway.h>` inclusion, ~2 cycles on `<32B` lines!)
 [[nodiscard]] FLEXSER_AINLINE size_t find_byte_fast(const char* buf, size_t len, char target) noexcept {

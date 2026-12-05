@@ -33,9 +33,7 @@ struct MsgPackDialect {
             ++q; return true;
         } else {
             uint64_t cnt = 0;
-            if (q >= end || *q != 0xdeu) [[unlikely]] return false;
-            ++q;
-            return core::tlv::read_be_uint<2u>(q, end, cnt) && cnt == N;
+            return q < end && *q == 0xdeu && core::tlv::read_be_uint<2u>(++q, end, cnt) && cnt == N;
         }
     }
     template <size_t>
@@ -112,6 +110,17 @@ struct MsgPackDialect {
         }
     }
 
+    [[nodiscard]] static bool read_map_key(dialect::ByteCursor& cur, dialect::StringToken& key, Error& oe) noexcept {
+        uint8_t ktag = 0;
+        if (!cur.read_u8(ktag, oe)) return false;
+        if ((ktag & 0xe0u) == 0xa0u) return cur.slice_str(ktag & 0x1fu, key, oe);
+        if (ktag == 0xd9u) { uint8_t n = 0;  return cur.read_u8(n, oe) && cur.slice_str(n, key, oe); }
+        if (ktag == 0xdau) { uint16_t n = 0; return cur.read_be16(n, oe) && cur.slice_str(n, key, oe); }
+        if (ktag == 0xdbu) { uint32_t n = 0; return cur.read_be32(n, oe) && cur.slice_str(n, key, oe); }
+        oe = Error{ErrorCode::TypeMismatch, cur.offset() - 1u, "expected string map key"};
+        return false;
+    }
+
     [[nodiscard]] static bool skip_value(dialect::ByteCursor& cur, Error& err) noexcept {
         dialect::ValidateSink vs{}; return parse_value(cur, vs, err);
     }
@@ -124,8 +133,8 @@ struct MsgPackDialect {
         if (tag <= 0x7fu) return sink.on_u64(tag, val_off, err);
         if (tag >= 0xe0u) return sink.on_i64(static_cast<int8_t>(tag), val_off, err);
         if ((tag & 0xe0u) == 0xa0u) { dialect::StringToken s{}; return cur.slice_str(tag & 0x1fu, s, err) && sink.on_string(s, err); }
-        if ((tag & 0xf0u) == 0x90u) return parse_array_n(cur, tag & 0x0fu, val_off, sink, err);
-        if ((tag & 0xf0u) == 0x80u) return parse_map_n(cur, tag & 0x0fu, val_off, sink, err);
+        if ((tag & 0xf0u) == 0x90u) return core::tlv::parse_counted_array<MsgPackDialect>(cur, tag & 0x0fu, val_off, sink, err);
+        if ((tag & 0xf0u) == 0x80u) return core::tlv::parse_counted_map<MsgPackDialect>(cur, tag & 0x0fu, val_off, sink, read_map_key, err);
         switch (tag) {
             case 0xc0u: return sink.on_null(val_off, err);
             case 0xc2u: return sink.on_bool(false, val_off, err);
@@ -146,10 +155,10 @@ struct MsgPackDialect {
             case 0xc4u: { uint8_t n = 0;  dialect::BytesToken b{}; return cur.read_u8(n, err) && cur.slice_bytes(n, b, err) && sink.on_bytes(b, err); }
             case 0xc5u: { uint16_t n = 0; dialect::BytesToken b{}; return cur.read_be16(n, err) && cur.slice_bytes(n, b, err) && sink.on_bytes(b, err); }
             case 0xc6u: { uint32_t n = 0; dialect::BytesToken b{}; return cur.read_be32(n, err) && cur.slice_bytes(n, b, err) && sink.on_bytes(b, err); }
-            case 0xdcu: { uint16_t n = 0; return cur.read_be16(n, err) && parse_array_n(cur, n, val_off, sink, err); }
-            case 0xddu: { uint32_t n = 0; return cur.read_be32(n, err) && parse_array_n(cur, n, val_off, sink, err); }
-            case 0xdeu: { uint16_t n = 0; return cur.read_be16(n, err) && parse_map_n(cur, n, val_off, sink, err); }
-            case 0xdfu: { uint32_t n = 0; return cur.read_be32(n, err) && parse_map_n(cur, n, val_off, sink, err); }
+            case 0xdcu: { uint16_t n = 0; return cur.read_be16(n, err) && core::tlv::parse_counted_array<MsgPackDialect>(cur, n, val_off, sink, err); }
+            case 0xddu: { uint32_t n = 0; return cur.read_be32(n, err) && core::tlv::parse_counted_array<MsgPackDialect>(cur, n, val_off, sink, err); }
+            case 0xdeu: { uint16_t n = 0; return cur.read_be16(n, err) && core::tlv::parse_counted_map<MsgPackDialect>(cur, n, val_off, sink, read_map_key, err); }
+            case 0xdfu: { uint32_t n = 0; return cur.read_be32(n, err) && core::tlv::parse_counted_map<MsgPackDialect>(cur, n, val_off, sink, read_map_key, err); }
             case 0xd4u: case 0xd5u: case 0xd6u: case 0xd7u: case 0xd8u: {
                 uint8_t et = 0; dialect::BytesToken b{};
                 return cur.read_u8(et, err) && cur.slice_bytes(size_t{1} << (tag - 0xd4u), b, err) && sink.on_bytes(b, err);
@@ -166,69 +175,6 @@ struct MsgPackDialect {
         dialect::ByteCursor cur(input);
         return parse_value(cur, sink, err) &&
                (cur.eof() || cur.fail(err, ErrorCode::InvalidSyntax, "trailing bytes after MessagePack root"));
-    }
-
-private:
-    template <typename Sink>
-    [[nodiscard]] static bool parse_array_n(dialect::ByteCursor& cur, size_t count, size_t off, Sink& sink, Error& err) {
-        if (!cur.enter_depth(err)) return false;
-        const bool ok = sink.enter_array(count, off, [&](auto& arr, Error& ae) -> bool {
-            size_t i = 0;
-            using ArrScopeT = std::remove_cvref_t<decltype(arr)>;
-            if constexpr (dialect::fast::can_decode_seq_scope<ArrScopeT>()) {
-                if (cur.remaining_depth() >= 2u) [[likely]] {
-                    const uint8_t* p = cur.raw_ptr();
-                    if (arr.idx == 0u && arr.seq.size() < count && count <= 65536u &&
-                        static_cast<size_t>(cur.end_ptr() - p) >= count) arr.seq.resize(count);
-                    (void)dialect::fast::decode_struct_seq<MsgPackDialect>(
-                        p, cur.safe_end_ptr(), cur.end_ptr(), false, arr, count, i,
-                        [](const uint8_t*) noexcept { return true; },
-                        [](const uint8_t*&) noexcept { return dialect::fast::SeqSpecStep::Continue; });
-                    cur.set_raw_ptr(p);
-                }
-            }
-            for (; i < count; ++i) {
-                if (!arr.next_element([&](auto& elem, Error& ee) { return parse_value(cur, elem, ee); }, ae)) return false;
-            }
-            return true;
-        }, err);
-        cur.leave_depth(); return ok;
-    }
-
-    template <typename Sink>
-    [[nodiscard]] static bool parse_map_n(dialect::ByteCursor& cur, size_t count, size_t off, Sink& sink, Error& err) {
-        if (!cur.enter_depth(err)) return false;
-        const bool ok = sink.enter_object(count, off, [&](auto& obj, Error& oe) -> bool {
-            size_t parsed = 0;
-            using ScopeT = std::remove_cvref_t<decltype(obj)>;
-            if constexpr (ScopeT::kIsStructScope) {
-                const auto st = obj.template try_parse_ordered_fields<kKeySpec>(
-                    [&]<size_t K, size_t, auto ent, auto>(Error&) -> dialect::OrderedFieldStep {
-                        if (K >= count) return dialect::OrderedFieldStep::EarlyEnd;
-                        if constexpr (ent.len > 0u) {
-                            if (cur.match_advance<ent.len>(ent.bytes.data())) [[likely]] { ++parsed; return dialect::OrderedFieldStep::Matched; }
-                        }
-                        return dialect::OrderedFieldStep::FallbackMidPair;
-                    },
-                    [&](auto& fsink, Error& fe) { return parse_value(cur, fsink, fe); }, oe);
-                if (st == dialect::OrderedFieldStep::EarlyEnd) return true;
-                if (st == dialect::OrderedFieldStep::Error) return false;
-                if (st == dialect::OrderedFieldStep::Matched && parsed == count) [[likely]] return true;
-            }
-            for (; parsed < count; ++parsed) {
-                uint8_t ktag = 0; dialect::StringToken key{};
-                if (!cur.read_u8(ktag, oe)) return false;
-                const bool kok = ((ktag & 0xe0u) == 0xa0u) ? cur.slice_str(ktag & 0x1fu, key, oe) :
-                                 (ktag == 0xd9u) ? ([&]{ uint8_t n=0; return cur.read_u8(n, oe) && cur.slice_str(n, key, oe); }()) :
-                                 (ktag == 0xdau) ? ([&]{ uint16_t n=0; return cur.read_be16(n, oe) && cur.slice_str(n, key, oe); }()) :
-                                 (ktag == 0xdbu) ? ([&]{ uint32_t n=0; return cur.read_be32(n, oe) && cur.slice_str(n, key, oe); }()) :
-                                 (oe = Error{ErrorCode::TypeMismatch, cur.offset() - 1u, "expected string map key"}, false);
-                if (!kok || !obj.on_key(key, [&](auto& fs, Error& fe) { return parse_value(cur, fs, fe); },
-                                        [&](Error& se) { return skip_value(cur, se); }, oe)) return false;
-            }
-            return true;
-        }, err);
-        cur.leave_depth(); return ok;
     }
 };
 
@@ -327,28 +273,6 @@ struct MsgPackEmitter {
 };
 
 FLEXSER_DEFINE_DIALECT_API_NO_OPTS(MsgPackDialect)
-
-[[nodiscard]] inline Result<void> validate(std::span<const std::byte> in) {
-    return validate(std::string_view(reinterpret_cast<const char*>(in.data()), in.size()));
-}
-template <typename T>
-[[nodiscard]] Result<void> read_direct_into(std::span<const std::byte> in, T& out, bool fv = false) {
-    return read_direct_into<T>(std::string_view(reinterpret_cast<const char*>(in.data()), in.size()), out, fv);
-}
-template <typename T>
-[[nodiscard]] Result<T> read_direct(std::span<const std::byte> in, bool fv = false) {
-    return read_direct<T>(std::string_view(reinterpret_cast<const char*>(in.data()), in.size()), fv);
-}
-template <typename T>
-inline void to_bytes_into(const T& val, std::string& out) {
-    flexser::detail::ByteSink sink(out, 512u); dialect::emit_reflected<MsgPackEmitter>(sink, val); sink.finish_into_target();
-}
-template <typename T>
-[[nodiscard]] inline std::string to_bytes(const T& val) {
-    flexser::detail::ByteSink sink(512u); dialect::emit_reflected<MsgPackEmitter>(sink, val); return sink.to_string();
-}
-[[nodiscard]] inline std::string write_bytes(const Document& doc) {
-    flexser::detail::ByteSink sink(doc.raw_input().size() + 64u); dialect::emit_dom_node<MsgPackEmitter>(sink, doc.root()); return sink.to_string();
-}
+FLEXSER_DEFINE_BINARY_EMITTER_API(MsgPackEmitter)
 
 } // namespace flexser::msgpack

@@ -248,14 +248,14 @@ namespace brace_detail {
     return true;
 }
 
+// Caller guarantees `q < field_safe` (`end - q >= 96`), so `s0 + 64 <= end` with 0 inner bounds checks!
 template <uint8_t QuoteByte>
 [[nodiscard]] FLEXSER_AINLINE bool try_read_quoted_string_reg(
-    const char*& __restrict q, const char* const safe_end, const char* const end,
+    const char*& __restrict q, const char* const /*safe_end*/, const char* const end,
     uint8_t esc_flags, bool chk_u8, bool forbid_views, std::string_view& out_sv) noexcept {
     const char* const s0 = ++q;
     uint64_t hi_acc = 0ULL;
     for (size_t off = 0; off < 64u; off += 8u) {
-        if (s0 + off >= safe_end) [[unlikely]] return false;
         const uint64_t w = flexser::detail::load_u64_le(s0 + off);
         const uint64_t m = simd::quote_bs_ctrl_mask_u64<QuoteByte>(w);
         if (m == 0ULL) [[likely]] { if (chk_u8) hi_acc |= w; continue; }
@@ -407,10 +407,13 @@ struct BraceDialect {
         ",", ":", '\0', brace_detail::is_ecma_ident_cont, KeyLenMode::None, brace_detail::is_ecma_ident_start};
 
     // --- `dialect::fast` Optimistic Register-Codec Hooks ---
+    // `field_safe = end - 96` guarantees `step_k` (`<=25B` key + `' '` + `64B` value) stays within `end`!
+    static constexpr size_t kSafeFieldMargin = 32u;
+
     template <size_t /*N*/>
     [[nodiscard]] static FLEXSER_AINLINE bool try_open_struct_reg(
-        const char*& __restrict q, const char* const safe_end, const char* const /*end*/) noexcept {
-        if (q >= safe_end || *q != '{') [[unlikely]] return false;
+        const char*& __restrict q, const char* const /*safe_end*/, const char* const /*end*/) noexcept {
+        if (*q != '{') [[unlikely]] return false;
         ++q;
         return true;
     }
@@ -442,14 +445,21 @@ struct BraceDialect {
         }
     }
 
+    [[nodiscard]] static FLEXSER_AINLINE bool is_num_stop(char c) noexcept {
+        if constexpr (kIsStrictJson) return dsl::kDefaultStopLut[static_cast<uint8_t>(c)];
+        else return Spec::kNum.stop_lut[static_cast<uint8_t>(c)];
+    }
+
     template <typename ArithT>
-    [[nodiscard]] static FLEXSER_AINLINE bool try_read_arith_reg(
-        const char*& __restrict q, const char* const safe_end, ArithT& out) noexcept {
-        if (q >= safe_end) [[unlikely]] return false;
-        q += (*q == ' ');
+    [[nodiscard]] static FLEXSER_AINLINE bool try_read_arith_no_ws(
+        const char*& __restrict q, ArithT& out) noexcept {
         if constexpr (std::is_floating_point_v<ArithT>) {
             double dv = 0.0;
-            if (!dsl::scan_safe_f64<Spec::kNum.stop_lut>(q, dv)) [[unlikely]] return false;
+            if constexpr (kIsStrictJson) {
+                if (!dsl::scan_safe_f64<dsl::kDefaultStopLut>(q, dv)) [[unlikely]] return false;
+            } else {
+                if (!dsl::scan_safe_f64<Spec::kNum.stop_lut>(q, dv)) [[unlikely]] return false;
+            }
             if constexpr (std::same_as<ArithT, float>) {
                 if (!std::isfinite(static_cast<float>(dv))) [[unlikely]] return false;
             }
@@ -457,7 +467,7 @@ struct BraceDialect {
             return true;
         } else if constexpr (std::is_unsigned_v<ArithT>) {
             if (*q == '0') {
-                if (!Spec::kNum.stop_lut[static_cast<uint8_t>(q[1])]) [[unlikely]] return false;
+                if (!is_num_stop(q[1])) [[unlikely]] return false;
                 out = 0; ++q; return true;
             }
             if (static_cast<uint8_t>(*q - '1') >= 9u) [[unlikely]] return false;
@@ -465,7 +475,7 @@ struct BraceDialect {
             const uint64_t noni = (wi | (wi - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi)) & 0x8080808080808080ULL;
             if (noni != 0ULL) [[likely]] {
                 const size_t r = static_cast<size_t>(std::countr_zero(noni) >> 3);
-                if (!Spec::kNum.stop_lut[static_cast<uint8_t>(q[r])]) [[unlikely]] return false;
+                if (!is_num_stop(q[r])) [[unlikely]] return false;
                 const uint64_t v = num::detail::swar_parse_1_to_8_digits_le(wi, r);
                 if (v > static_cast<uint64_t>(std::numeric_limits<ArithT>::max())) [[unlikely]] return false;
                 out = static_cast<ArithT>(v); q += r; return true;
@@ -475,7 +485,7 @@ struct BraceDialect {
                 const uint64_t noni2 = (wi2 | (wi2 - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi2)) & 0x8080808080808080ULL;
                 if (noni2 != 0ULL) [[likely]] {
                     const size_t r2 = static_cast<size_t>(std::countr_zero(noni2) >> 3);
-                    if (!Spec::kNum.stop_lut[static_cast<uint8_t>(q[8u + r2])]) [[unlikely]] return false;
+                    if (!is_num_stop(q[8u + r2])) [[unlikely]] return false;
                     out = num::detail::swar_parse_1_to_8_digits_le(wi, 8u) * num::detail::kPow10U64_8[r2] +
                           num::detail::swar_parse_1_to_8_digits_le(wi2, r2);
                     q += 8u + r2; return true;
@@ -485,7 +495,7 @@ struct BraceDialect {
         } else {
             const uint32_t neg = (*q == '-') ? 1u : 0u;
             if (!neg && *q == '0') {
-                if (!Spec::kNum.stop_lut[static_cast<uint8_t>(q[1])]) [[unlikely]] return false;
+                if (!is_num_stop(q[1])) [[unlikely]] return false;
                 out = 0; ++q; return true;
             }
             if (static_cast<uint8_t>(q[neg] - '1') >= 9u) [[unlikely]] return false;
@@ -493,7 +503,7 @@ struct BraceDialect {
             const uint64_t noni = (wi | (wi - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi)) & 0x8080808080808080ULL;
             if (noni == 0ULL) [[unlikely]] return false;
             const size_t r = static_cast<size_t>(std::countr_zero(noni) >> 3);
-            if (!Spec::kNum.stop_lut[static_cast<uint8_t>(q[neg + r])]) [[unlikely]] return false;
+            if (!is_num_stop(q[neg + r])) [[unlikely]] return false;
             const int64_t v = static_cast<int64_t>(num::detail::swar_parse_1_to_8_digits_le(wi, r));
             const int64_t sv = neg ? -v : v;
             if (sv < static_cast<int64_t>(std::numeric_limits<ArithT>::min()) ||
@@ -504,11 +514,18 @@ struct BraceDialect {
         }
     }
 
+    template <typename ArithT>
+    [[nodiscard]] static FLEXSER_AINLINE bool try_read_arith_reg(
+        const char*& __restrict q, const char* const safe_end, ArithT& out) noexcept {
+        if (q >= safe_end) [[unlikely]] return false;
+        q += (*q == ' ');
+        return try_read_arith_no_ws(q, out);
+    }
+
     template <typename F>
     [[nodiscard]] static FLEXSER_AINLINE bool try_read_scalar_reg(
         const char*& __restrict q, const char* const safe_end, const char* const end,
         bool chk_u8, bool forbid_views, F& fref) {
-        if (q >= safe_end) [[unlikely]] return false;
         q += (*q == ' ');
         if constexpr (std::same_as<F, bool>) {
             const char c = *q;
@@ -518,13 +535,13 @@ struct BraceDialect {
             const uint64_t exp_w = is_t ? 0x0000000065757274ULL : 0x00000065736C6166ULL;
             const uint64_t msk_w = is_t ? 0x00000000FFFFFFFFULL : 0x000000FFFFFFFFFFULL;
             const size_t adv = is_t ? 4u : 5u;
-            if (((w ^ exp_w) & msk_w) != 0ULL || !Spec::kNum.stop_lut[static_cast<uint8_t>(q[adv])]) [[unlikely]]
+            if (((w ^ exp_w) & msk_w) != 0ULL || !is_num_stop(q[adv])) [[unlikely]]
                 return false;
             fref = is_t;
             q += adv;
             return true;
         } else if constexpr (std::is_arithmetic_v<F>) {
-            return try_read_arith_reg(q, safe_end, fref);
+            return try_read_arith_no_ws(q, fref);
         } else if constexpr (std::same_as<F, std::string_view>) {
             if (*q == '"') [[likely]] {
                 return brace_detail::try_read_quoted_string_reg<uint8_t('"')>(
@@ -912,24 +929,65 @@ private:
                 }
             }
             // 3. Homogeneous reflected struct array (`vector<StructT>`) via `dialect::fast` + 3-strike guard
-            else if constexpr (ArrScopeT::kIsReflectableStructSeqScope && !Spec::kAllowNewlineSep) {
+            else if constexpr (dialect::fast::can_decode_seq_scope<ArrScopeT>() && !Spec::kAllowNewlineSep) {
                 using ElemT = typename ArrScopeT::elem_type;
-                if constexpr (dialect::fast::can_decode_struct<ElemT>()) {
-                    if (cur.remaining_depth() >= 2u) [[likely]] {
-                        const char* p = cur.ptr();
-                        size_t dummy_i = 0u;
-                        const bool finished = dialect::fast::decode_struct_seq<BraceDialect<Spec>>(
-                            p, cur.safe_end_ptr(), cur.end_ptr(), cur.validate_utf8(),
-                            arr, std::numeric_limits<size_t>::max(), dummy_i,
-                            [](const char* xp) noexcept { return *xp == '{'; },
-                            [](const char*& xp) noexcept -> dialect::fast::SeqSpecStep {
-                                if (*xp == ',') [[likely]] { ++xp; xp += (*xp == ' '); return dialect::fast::SeqSpecStep::Continue; }
-                                if (*xp == ']') [[likely]] { ++xp; return dialect::fast::SeqSpecStep::Done; }
-                                return dialect::fast::SeqSpecStep::Fallback;
-                            });
-                        cur.set_ptr(p);
-                        if (finished) [[likely]] return true;
+                if (cur.remaining_depth() >= 2u) [[likely]] {
+                    const char* p = cur.ptr();
+                    size_t dummy_i = 0u;
+                    const bool finished = dialect::fast::decode_struct_seq<BraceDialect<Spec>>(
+                        p, cur.safe_end_ptr(), cur.end_ptr(), cur.validate_utf8(),
+                        arr, std::numeric_limits<size_t>::max(), dummy_i,
+                        [](const char* xp) noexcept { return *xp == '{'; },
+                        [](const char*& xp) noexcept -> dialect::fast::SeqSpecStep {
+                            if (*xp == ',') [[likely]] { ++xp; xp += (*xp == ' '); return dialect::fast::SeqSpecStep::Continue; }
+                            if (*xp == ']') [[likely]] { ++xp; return dialect::fast::SeqSpecStep::Done; }
+                            return dialect::fast::SeqSpecStep::Fallback;
+                        });
+                    cur.set_ptr(p);
+                    if (finished) [[likely]] return true;
+                }
+                // Direct capacity-reusing tail loop for trailing elements near the 64B buffer boundary
+                size_t idx_local = arr.idx;
+                size_t seq_sz = arr.seq.size();
+                auto* seq_data = arr.seq.data();
+                for (;;) {
+                    if constexpr (Spec::kAllowTrailingComma) {
+                        if (!dsl::skip_trivia<Spec::kTrivia>(cur, ae)) { arr.idx = idx_local; return false; }
+                        if (cur.consume_if(']')) { arr.idx = idx_local; return true; }
+                    } else if (!cur.eof() && static_cast<uint8_t>(cur.peek_unchecked()) <= 0x20u) {
+                        if (!dsl::skip_trivia<Spec::kTrivia>(cur, ae)) { arr.idx = idx_local; return false; }
                     }
+                    if (!cur.eof() && cur.peek_unchecked() == '{') [[likely]] {
+                        if (idx_local < seq_sz) [[likely]] {
+                            dialect::DirectSink<ElemT> esink(seq_data[idx_local], arr.forbid_views);
+                            if (!parse_object(cur, esink, ae)) [[unlikely]] { arr.idx = idx_local; return false; }
+                            ++idx_local;
+                        } else {
+                            arr.seq.emplace_back();
+                            dialect::DirectSink<ElemT> esink(arr.seq.back(), arr.forbid_views);
+                            if (!parse_object(cur, esink, ae)) [[unlikely]] {
+                                arr.seq.pop_back(); arr.idx = idx_local; return false;
+                            }
+                            ++idx_local;
+                            seq_sz = arr.seq.size();
+                            seq_data = arr.seq.data();
+                        }
+                    } else {
+                        arr.idx = idx_local;
+                        if (!arr.next_element([&](auto& esink, Error& ee) { return parse_value(cur, esink, ee); }, ae))
+                            return false;
+                        idx_local = arr.idx;
+                        seq_sz = arr.seq.size();
+                        seq_data = arr.seq.data();
+                    }
+                    if (!cur.eof() && cur.peek_unchecked() == ',') [[likely]] { cur.advance(1u); continue; }
+                    if (!cur.eof() && cur.peek_unchecked() == ']') [[likely]] { arr.idx = idx_local; cur.advance(1u); return true; }
+                    if (!dsl::skip_trivia<Spec::kTrivia>(cur, ae)) { arr.idx = idx_local; return false; }
+                    if (cur.consume_if(',')) continue;
+                    if (cur.consume_if(']')) { arr.idx = idx_local; return true; }
+                    arr.idx = idx_local;
+                    return cur.fail(ae, cur.eof() ? ErrorCode::UnexpectedEof : ErrorCode::InvalidSyntax,
+                                    "expected ',' or ']' in struct array");
                 }
             }
 

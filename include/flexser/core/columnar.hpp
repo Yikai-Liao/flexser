@@ -440,6 +440,42 @@ public:
     using BoundColumn = BoundCol;
     void bind_column(size_t i, const BoundCol& bc) noexcept { cols_[i] = bc; }
     void set_length(size_t n) noexcept { length_ = n; }
+
+    template <size_t I>
+    [[nodiscard]] bool bind_c_column(
+        std::string_view fmt, int64_t null_count, int64_t n_buffers,
+        const void* const* buffers, size_t col_offset, size_t diag_col, Error& err) noexcept {
+        using Traits = detail::FieldTraits<std::tuple_element_t<I, TupleT>>;
+        bool fmt_ok = (fmt == Traits::format_str());
+        bool large_off = false;
+        if constexpr (Traits::kIsString) {
+            if (fmt == "U") { fmt_ok = true; large_off = true; }
+        } else if constexpr (Traits::kIsBytes) {
+            if (fmt == "Z") { fmt_ok = true; large_off = true; }
+        }
+        if (!fmt_ok) {
+            err = Error{ErrorCode::TypeMismatch, diag_col, "Arrow column format string mismatch"};
+            return false;
+        }
+        if (!Traits::kNullable && null_count > 0) {
+            err = Error{ErrorCode::TypeMismatch, diag_col, "Arrow column contains nulls for non-optional struct field"};
+            return false;
+        }
+        const int64_t req_bufs = (Traits::kIsString || Traits::kIsBytes) ? 3 : 2;
+        if (n_buffers < req_bufs || !buffers) {
+            err = Error{ErrorCode::InvalidSyntax, diag_col, "insufficient ArrowArray buffers"};
+            return false;
+        }
+        cols_[I] = BoundCol{
+            static_cast<const uint8_t*>(buffers[0]),
+            null_count,
+            buffers[1],
+            (req_bufs == 3) ? static_cast<const char*>(buffers[2]) : nullptr,
+            col_offset,
+            large_off,
+        };
+        return true;
+    }
 };
 
 } // namespace flexser::core::columnar

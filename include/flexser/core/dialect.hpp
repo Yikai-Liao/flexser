@@ -1608,18 +1608,27 @@ enum class SeqSpecStep : uint8_t { Continue = 0, Done = 1, Fallback = 2 };
 
 template <typename Codec, typename PtrT, typename ArrScopeT, typename ReadyFn, typename AfterElemFn>
 [[nodiscard]] FLEXSER_AINLINE bool decode_struct_seq(
-    PtrT& p, const PtrT safe_end, const PtrT end, bool chk_u8,
+    PtrT& p_in, const PtrT safe_end, const PtrT end, bool chk_u8,
     ArrScopeT& arr, size_t max_elems, size_t& inout_i,
     ReadyFn&& ready_at, AfterElemFn&& after_elem) {
+    PtrT __restrict p = p_in;
+    const PtrT field_safe = [&]() noexcept -> PtrT {
+        if constexpr (requires { Codec::kSafeFieldMargin; }) {
+            return (p < safe_end && static_cast<size_t>(safe_end - p) >= Codec::kSafeFieldMargin)
+                       ? (safe_end - Codec::kSafeFieldMargin) : p;
+        } else {
+            return safe_end;
+        }
+    }();
     size_t idx_local = arr.idx;
     size_t seq_sz = arr.seq.size();
     auto* seq_data = arr.seq.data();
     uint32_t misses = 0u;
     const bool fviews = arr.forbid_views;
-    for (; inout_i < max_elems && p < safe_end && misses <= kMaxSpeculationMisses && ready_at(p); ++inout_i) {
+    for (; inout_i < max_elems && p < field_safe && misses <= kMaxSpeculationMisses && ready_at(p); ++inout_i) {
         PtrT q = p;
         if (idx_local < seq_sz) [[likely]] {
-            if (!try_decode_struct_reg<Codec>(q, safe_end, end, chk_u8, fviews, seq_data[idx_local])) [[unlikely]] {
+            if (!try_decode_struct_reg<Codec>(q, field_safe, end, chk_u8, fviews, seq_data[idx_local])) [[unlikely]] {
                 ++misses;
                 break;
             }
@@ -1628,7 +1637,7 @@ template <typename Codec, typename PtrT, typename ArrScopeT, typename ReadyFn, t
             arr.seq.emplace_back();
             seq_sz = arr.seq.size();
             seq_data = arr.seq.data();
-            if (!try_decode_struct_reg<Codec>(q, safe_end, end, chk_u8, fviews, seq_data[idx_local])) [[unlikely]] {
+            if (!try_decode_struct_reg<Codec>(q, field_safe, end, chk_u8, fviews, seq_data[idx_local])) [[unlikely]] {
                 arr.seq.pop_back();
                 seq_sz = arr.seq.size();
                 seq_data = arr.seq.data();
@@ -1637,14 +1646,16 @@ template <typename Codec, typename PtrT, typename ArrScopeT, typename ReadyFn, t
             }
             ++idx_local;
         }
+        const SeqSpecStep st = after_elem(q);
         p = q;
-        const SeqSpecStep st = after_elem(p);
         if (st == SeqSpecStep::Continue) [[likely]] continue;
         arr.idx = idx_local;
+        p_in = p;
         ++inout_i;
         return (st == SeqSpecStep::Done);
     }
     arr.idx = idx_local;
+    p_in = p;
     return false;
 }
 
@@ -1680,9 +1691,9 @@ consteval bool emitter_has_fast_batch() noexcept {
     else return false;
 }
 
-template <typename Emitter, reflect::ReflectableAggregate StructT>
+template <typename Emitter, typename StructT>
 consteval bool is_fast_batch_struct() noexcept {
-    if constexpr (!emitter_has_fast_batch<Emitter>()) {
+    if constexpr (!reflect::ReflectableAggregate<StructT> || !emitter_has_fast_batch<Emitter>()) {
         return false;
     } else {
         constexpr size_t N = reflect::field_count_v<StructT>;
@@ -1888,6 +1899,30 @@ void emit_reflected(flexser::detail::ByteSink& sink, const T& raw_val) {
                 for (const auto& item : val) {
                     if (idx++ > 0u) Emitter::write_elem_sep_unchecked(p);
                     Emitter::write_fast_scalar_unchecked(sink, p, serde::detail::unwrap_all(item), 0u);
+                }
+                sink.set_raw_cursor(p);
+            }
+            Emitter::end_array(sink);
+        } else if constexpr (detail::is_fast_batch_struct<Emitter, ElemClean>()) {
+            // Single-cursor batch emission across homogeneous reflected struct sequences (`vector<StructT>`)
+            // benefiting JSON, JSON5, Hjson, MsgPack, and Bencode uniformly.
+            const size_t n = val.size();
+            Emitter::begin_array(sink, n);
+            if (n > 0u) {
+                char* __restrict p = sink.raw_cursor();
+                char* __restrict pend = sink.raw_end();
+                size_t idx = 0;
+                for (const auto& item : val) {
+                    const auto& uitem = serde::detail::unwrap_all(item);
+                    const size_t bound = detail::compute_fast_max_bytes<Emitter>(uitem) + 8u;
+                    if (static_cast<size_t>(pend - p) < bound) [[unlikely]] {
+                        sink.set_raw_cursor(p);
+                        sink.ensure(bound + 4096u);
+                        p = sink.raw_cursor();
+                        pend = sink.raw_end();
+                    }
+                    if (idx++ > 0u) Emitter::write_elem_sep_unchecked(p);
+                    detail::write_fast_field_unchecked<Emitter>(sink, p, uitem, 0u);
                 }
                 sink.set_raw_cursor(p);
             }

@@ -442,6 +442,69 @@ FLEXSER_AINLINE void record_wire_prefix(
     fp.sub_slot_or_len = 0u;
 }
 
+[[nodiscard]] FLEXSER_AINLINE bool scan_int_safe_inline(
+    const char*& __restrict p, uint32_t& out_len) noexcept {
+    constexpr uint64_t kZero = 0x3030303030303030ULL;
+    constexpr uint64_t kNine = 0x3939393939393939ULL;
+    constexpr uint64_t kHi   = 0x8080808080808080ULL;
+    const uint32_t neg = (*p == '-') ? 1u : 0u;
+    const uint64_t wi = flexser::detail::load_u64_le(p + neg);
+    const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
+    uint32_t ri = 0u;
+    if (noni != 0ULL) [[likely]] {
+        ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
+    } else {
+        if (p[neg] == '0') [[unlikely]] return false;
+        const uint64_t wi2 = flexser::detail::load_u64_le(p + neg + 8u);
+        const uint64_t noni2 = (wi2 | (wi2 - kZero) | (kNine - wi2)) & kHi;
+        if (noni2 == 0ULL) [[unlikely]] return false;
+        ri = 8u + static_cast<uint32_t>(std::countr_zero(noni2) >> 3);
+    }
+    if (ri == 0u || (ri > 1u && p[neg] == '0')) [[unlikely]] return false;
+    const uint32_t ilen = neg + ri;
+    if (!dsl::kDefaultStopLut[static_cast<uint8_t>(p[ilen])]) [[unlikely]] return false;
+    out_len = ilen;
+    p += ilen;
+    return true;
+}
+
+[[nodiscard]] FLEXSER_AINLINE bool scan_float_safe_inline(
+    const char*& __restrict p, uint32_t& out_len, NodeKind& out_kind) noexcept {
+    constexpr uint64_t kZero = 0x3030303030303030ULL;
+    constexpr uint64_t kNine = 0x3939393939393939ULL;
+    constexpr uint64_t kHi   = 0x8080808080808080ULL;
+    const uint32_t neg = (*p == '-') ? 1u : 0u;
+    const uint64_t wi = flexser::detail::load_u64_le(p + neg);
+    const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
+    if (noni == 0ULL) [[unlikely]] return false;
+    const uint32_t ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
+    if (ri == 0u || (ri > 1u && p[neg] == '0')) [[unlikely]] return false;
+    const uint32_t ilen = neg + ri;
+    const char nc = p[ilen];
+    if (nc == '.') [[likely]] {
+        const uint64_t wf = flexser::detail::load_u64_le(p + ilen + 1u);
+        const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & kHi;
+        if (nonf == 0ULL) [[unlikely]] return false;
+        const uint32_t rf = static_cast<uint32_t>(std::countr_zero(nonf) >> 3);
+        if (rf == 0u) [[unlikely]] return false;
+        const uint32_t flen = ilen + 1u + rf;
+        if (dsl::kDefaultStopLut[static_cast<uint8_t>(p[flen])]) [[likely]] {
+            out_len = flen;
+            out_kind = NodeKind::Float;
+            p += flen;
+            return true;
+        }
+        return false;
+    }
+    if (dsl::kDefaultStopLut[static_cast<uint8_t>(nc)]) {
+        out_len = ilen;
+        out_kind = NodeKind::Int;
+        p += ilen;
+        return true;
+    }
+    return false;
+}
+
 [[nodiscard]] FLEXSER_AINLINE bool scan_num_safe_inline(
     const char*& __restrict p, uint32_t& out_len, NodeKind& out_kind) noexcept {
     constexpr uint64_t kZero = 0x3030303030303030ULL;
@@ -486,12 +549,107 @@ FLEXSER_AINLINE void record_wire_prefix(
     return false;
 }
 
+template <bool BuildTape>
+[[nodiscard]] __attribute__((noinline)) bool unescape_quoted_to_arena_fast(
+    const char* s_start, const char* first_bs, const char* end_in, const char* base_in,
+    size_t bom, bool validate_utf8, StringArena* __restrict arena,
+    RawSpan& span, const char*& out_after_q, Error& err) {
+    const size_t prefix_len = static_cast<size_t>(first_bs - s_start);
+    if constexpr (BuildTape) {
+        uint64_t hi_post = 0ULL;
+        if (prefix_len < 1500u) [[likely]] {
+            uint32_t aoff = 0u;
+            char* const dst = arena->alloc_raw(2048u, aoff);
+            if (prefix_len > 0u) std::memcpy(dst, s_start, prefix_len);
+            size_t wpos = prefix_len;
+            const char* p = first_bs;
+            const char* const safe16 = (end_in - s_start >= 16) ? (end_in - 16) : s_start;
+            for (;;) {
+                const char* const bs_ptr = p;
+                if (p + 1 >= end_in) [[unlikely]] {
+                    err = Error{ErrorCode::UnclosedQuote, bom + static_cast<size_t>(end_in - base_in), "unclosed string"};
+                    return false;
+                }
+                ++p;
+                if (wpos >= 1980u) [[unlikely]] break;
+                char* up = dst + wpos;
+                if (escape::decode_backslash_step(p, end_in, escape::kEscapeStrict, up) != escape::EscapeStep::Ok) [[unlikely]] {
+                    err = Error{ErrorCode::InvalidEscape, bom + static_cast<size_t>(bs_ptr - base_in), "invalid escape"};
+                    return false;
+                }
+                wpos = static_cast<size_t>(up - dst);
+                while (p <= safe16 && wpos <= 2016u) {
+                    const uint64_t w0 = flexser::detail::load_u64_le(p);
+                    const uint64_t w1 = flexser::detail::load_u64_le(p + 8u);
+                    std::memcpy(dst + wpos, &w0, 8u);
+                    std::memcpy(dst + wpos + 8u, &w1, 8u);
+                    const uint64_t m0 = simd::quote_bs_ctrl_mask_u64<'"'>(w0);
+                    if (m0 != 0ULL) {
+                        const size_t hit = static_cast<size_t>(std::countr_zero(m0) >> 3);
+                        if (validate_utf8 && hit > 0u) hi_post |= (w0 << ((8u - hit) * 8u));
+                        p += hit; wpos += hit; goto a_hit;
+                    }
+                    if (validate_utf8) hi_post |= w0;
+                    const uint64_t m1 = simd::quote_bs_ctrl_mask_u64<'"'>(w1);
+                    if (m1 != 0ULL) {
+                        const size_t hit = static_cast<size_t>(std::countr_zero(m1) >> 3);
+                        if (validate_utf8 && hit > 0u) hi_post |= (w1 << ((8u - hit) * 8u));
+                        p += 8u + hit; wpos += 8u + hit; goto a_hit;
+                    }
+                    if (validate_utf8) hi_post |= w1;
+                    p += 16u; wpos += 16u;
+                }
+                while (p < end_in && wpos < 2040u) {
+                    const uint8_t b = static_cast<uint8_t>(*p);
+                    if (b == '"' || b == '\\' || b < 0x20u) goto a_hit;
+                    if (validate_utf8) hi_post |= (static_cast<uint64_t>(b) << 56);
+                    dst[wpos++] = static_cast<char>(b);
+                    ++p;
+                }
+                if (wpos >= 2040u) [[unlikely]] break;
+                err = Error{ErrorCode::UnclosedQuote, bom + static_cast<size_t>(end_in - base_in), "unclosed string"};
+                return false;
+            a_hit:
+                if (static_cast<uint8_t>(*p) < 0x20u) [[unlikely]] {
+                    err = Error{ErrorCode::InvalidSyntax, bom + static_cast<size_t>(p - base_in), "control char in string"};
+                    return false;
+                }
+                if (*p == '\\') continue;
+                if (validate_utf8 && (hi_post & 0x8080808080808080ULL) != 0ULL) {
+                    if (!simd::is_valid_utf8_l1(dst + prefix_len, wpos - prefix_len)) [[unlikely]] {
+                        arena->commit_used(aoff, 0u);
+                        break;
+                    }
+                }
+                arena->commit_used(aoff, wpos);
+                span = RawSpan{aoff, static_cast<uint32_t>(wpos), true};
+                out_after_q = p + 1u;
+                return true;
+            }
+            arena->commit_used(aoff, 0u);
+        }
+    }
+    uint32_t aoff = 0u;
+    const char* out_data = nullptr;
+    size_t out_len = 0, eoff = 0;
+    bool escaped = false;
+    const ErrorCode ec = dsl::detail::scan_or_unescape_quoted_wide(
+        s_start, first_bs, end_in, '"', escape::kEscapeStrict,
+        validate_utf8, false, BuildTape, arena, nullptr, aoff, out_data, out_len, escaped, out_after_q, eoff, base_in);
+    if (ec != ErrorCode::Ok) [[unlikely]] {
+        err = Error{ec, bom + eoff, "invalid string"};
+        return false;
+    }
+    if constexpr (BuildTape) span = RawSpan{aoff, static_cast<uint32_t>(out_len), true};
+    return true;
+}
+
 // Single unified predicted-object executor (`AllowNested == true` permits 1 level of
 // nested scalar objects and 1D numeric arrays; `AllowNested == false` executes leaf objects).
 template <bool BuildTape, bool AllowNested>
 [[nodiscard]] FLEXSER_AINLINE bool try_exec_predicted_object(
     const char*& __restrict p, const char* const base_in, const char* const safe_end, const char* const end_in,
-    bool validate_utf8, const DepthShape* const all_shapes, DepthShape& sh,
+    size_t bom, bool validate_utf8, const DepthShape* const all_shapes, const DepthShape& sh,
     uint32_t parent_idx, const RawSpan& obj_key,
     StringArena* __restrict arena, TapeNode*& __restrict out, TapeNode* const tape_base) {
     if (p >= safe_end || obj_key.len > TapeNode::kMaxFastKey) [[unlikely]] return false;
@@ -505,38 +663,61 @@ template <bool BuildTape, bool AllowNested>
             NodeKind::Object, parent_idx, obj_key.off, obj_key.len, obj_idx + 1u + sh.count, obj_key.in_arena);
     }
 
-    auto fail_rollback = [&]() __attribute__((always_inline)) -> bool {
-        out = saved_out;
-        if constexpr (BuildTape) { if (arena) arena->commit_used(0u, saved_arena_sz); }
-        if (++sh.miss_streak > 3u) [[unlikely]] {
-            sh.can_fast_exec = false;
-            sh.sealed = false;
-        }
-        return false;
-    };
-
-    for (uint8_t fi = 0u; fi < sh.count; ++fi) {
-        const ShapeFieldPred& fp = sh.fields[fi];
-        if (q >= safe_end || !match_wire_prefix(q, fp)) [[unlikely]] return fail_rollback();
+    auto step_field = [&](const ShapeFieldPred& fp) __attribute__((always_inline)) -> bool {
+        if (q >= safe_end || !match_wire_prefix(q, fp)) [[unlikely]] return false;
         const uint32_t koff = fp.key_len == 0u ? 0u : static_cast<uint32_t>((q - base_in) + fp.key_rel);
         q += fp.wire_len;
         const char vc = *q;
 
-        if (fp.kind_hint == NodeKind::Int || fp.kind_hint == NodeKind::Float) {
+        if (fp.kind_hint == NodeKind::Int) {
             const uint32_t voff = static_cast<uint32_t>(q - base_in);
             uint32_t nlen = 0u;
-            NodeKind nk = fp.kind_hint;
-            if (!scan_num_safe_inline(q, nlen, nk)) [[unlikely]] return fail_rollback();
+            if (!scan_int_safe_inline(q, nlen)) [[unlikely]] {
+                NodeKind nk = NodeKind::Float;
+                if (!scan_float_safe_inline(q, nlen, nk)) [[unlikely]] return false;
+                if constexpr (BuildTape) {
+                    *out++ = TapeNode::make_fast_leaf(nk, obj_idx, koff, fp.key_len, voff, nlen, false, false, false);
+                }
+                return true;
+            }
+            if constexpr (BuildTape) {
+                *out++ = TapeNode::make_fast_leaf(NodeKind::Int, obj_idx, koff, fp.key_len, voff, nlen, false, false, false);
+            }
+            return true;
+        }
+        if (fp.kind_hint == NodeKind::Float) {
+            const uint32_t voff = static_cast<uint32_t>(q - base_in);
+            uint32_t nlen = 0u;
+            NodeKind nk = NodeKind::Float;
+            if (!scan_float_safe_inline(q, nlen, nk)) [[unlikely]] return false;
             if constexpr (BuildTape) {
                 *out++ = TapeNode::make_fast_leaf(nk, obj_idx, koff, fp.key_len, voff, nlen, false, false, false);
             }
-        } else if (fp.kind_hint == NodeKind::String) {
-            if (vc != '"' || q >= safe_end) [[unlikely]] return fail_rollback();
+            return true;
+        }
+        if (fp.kind_hint == NodeKind::String) {
+            if (vc != '"' || q >= safe_end) [[unlikely]] return false;
             ++q;
             const char* const s0 = q;
             const uint32_t voff = static_cast<uint32_t>(s0 - base_in);
+            if constexpr (AllowNested) {
+                if (fp.sub_slot_or_len >= 8u && fp.sub_slot_or_len <= 16u && s0[fp.sub_slot_or_len] == '"') [[likely]] {
+                    const uint64_t w0 = flexser::detail::load_u64_le(s0);
+                    const uint64_t wt = flexser::detail::load_u64_le(s0 + fp.sub_slot_or_len - 8u);
+                    const uint64_t mh = validate_utf8
+                        ? (simd::quote_bs_ctrl_hi_mask_u64<'"'>(w0) | simd::quote_bs_ctrl_hi_mask_u64<'"'>(wt))
+                        : (simd::quote_bs_ctrl_mask_u64<'"'>(w0) | simd::quote_bs_ctrl_mask_u64<'"'>(wt));
+                    if (mh == 0ULL) [[likely]] {
+                        if constexpr (BuildTape) {
+                            *out++ = TapeNode::make_fast_leaf(NodeKind::String, obj_idx, koff, fp.key_len,
+                                                              voff, fp.sub_slot_or_len, false, false, false);
+                        }
+                        q = s0 + fp.sub_slot_or_len + 1u;
+                        return true;
+                    }
+                }
+            }
             uint64_t hi_acc = 0ULL;
-            bool done_str = false;
             for (size_t off = 0; off < 64u; off += 8u) {
                 const uint64_t w = flexser::detail::load_u64_le(s0 + off);
                 const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
@@ -547,7 +728,7 @@ template <bool BuildTape, bool AllowNested>
                 const char ch = s0[hit];
                 if (ch == '"') [[likely]] {
                     if (validate_utf8 && (hi_acc & 0x8080808080808080ULL) != 0ULL) {
-                        if (!simd::is_valid_utf8_l1(s0, hit)) [[unlikely]] return fail_rollback();
+                        if (!simd::is_valid_utf8_l1(s0, hit)) [[unlikely]] return false;
                     }
                     if constexpr (BuildTape) {
                         *out++ = TapeNode::make_fast_leaf(NodeKind::String, obj_idx, koff, fp.key_len,
@@ -555,107 +736,113 @@ template <bool BuildTape, bool AllowNested>
                                                           false, false, false);
                     }
                     q = s0 + hit + 1u;
-                    done_str = true;
-                    break;
+                    return true;
                 }
                 if constexpr (AllowNested) {
                     if (ch == '\\') {
-                        uint32_t aoff = 0u;
-                        const char* odata = nullptr;
-                        size_t olen = 0, eoff = 0;
-                        bool esc_flag = false;
+                        if (validate_utf8 && (hi_acc & 0x8080808080808080ULL) != 0ULL) {
+                            if (!simd::is_valid_utf8_l1(s0, hit)) [[unlikely]] return false;
+                        }
+                        RawSpan esc_sp{};
                         const char* after_q = nullptr;
-                        const ErrorCode ec = dsl::detail::scan_or_unescape_quoted_wide(
-                            s0, s0 + hit, end_in, '"', escape::kEscapeStrict,
-                            validate_utf8, (hi_acc & 0x8080808080808080ULL) != 0ULL, BuildTape,
-                            arena, nullptr, aoff, odata, olen, esc_flag, after_q, eoff, base_in);
-                        if (ec != ErrorCode::Ok || (BuildTape && olen > TapeNode::kMaxFastVal)) [[unlikely]]
-                            return fail_rollback();
+                        Error dummy_err{};
+                        if (!unescape_quoted_to_arena_fast<BuildTape>(
+                                s0, s0 + hit, end_in, base_in, bom, validate_utf8, arena, esc_sp, after_q, dummy_err)) [[unlikely]]
+                            return false;
+                        if (BuildTape && esc_sp.len > TapeNode::kMaxFastVal) [[unlikely]] return false;
                         if constexpr (BuildTape) {
                             *out++ = TapeNode::make_fast_leaf(NodeKind::String, obj_idx, koff, fp.key_len,
-                                                              aoff, static_cast<uint32_t>(olen), false, false, true);
+                                                              esc_sp.off, esc_sp.len, false, false, true);
                         }
                         q = after_q;
-                        done_str = true;
-                        break;
+                        return true;
                     }
                 }
-                return fail_rollback();
+                return false;
             }
-            if (!done_str) [[unlikely]] return fail_rollback();
-        } else if constexpr (AllowNested) {
+            return false;
+        }
+        if constexpr (AllowNested) {
             if (fp.kind_hint == NodeKind::Object) {
-                if (vc != '{') [[unlikely]] return fail_rollback();
-                DepthShape sub_copy = all_shapes[fp.sub_slot_or_len & 15u];
-                if (!sub_copy.all_scalars) [[unlikely]] return fail_rollback();
+                if (vc != '{') [[unlikely]] return false;
+                const DepthShape& sub_sh = all_shapes[fp.sub_slot_or_len & 15u];
+                if (!sub_sh.all_scalars) [[unlikely]] return false;
                 const char* sub_q = q + 1u;
                 const RawSpan sub_key{koff, fp.key_len, false};
                 if (!try_exec_predicted_object<BuildTape, false>(
-                        sub_q, base_in, safe_end, end_in, validate_utf8, all_shapes, sub_copy,
+                        sub_q, base_in, safe_end, end_in, bom, validate_utf8, all_shapes, sub_sh,
                         obj_idx, sub_key, arena, out, tape_base)) [[unlikely]] {
-                    return fail_rollback();
+                    return false;
                 }
                 q = sub_q;
-                continue;
+                return true;
             }
             if (fp.kind_hint == NodeKind::Array) {
-                if (vc != '[') [[unlikely]] return fail_rollback();
+                if (vc != '[') [[unlikely]] return false;
                 ++q;
                 uint32_t sub_idx = 0u;
                 if constexpr (BuildTape) {
                     sub_idx = static_cast<uint32_t>(out - tape_base);
                     *out++ = TapeNode::make_container(NodeKind::Array, obj_idx, koff, fp.key_len, sub_idx + 1u, false);
                 }
-                if (*q == ']') { ++q; continue; }
+                if (*q == ']') { ++q; return true; }
                 for (;;) {
-                    if (q >= safe_end) [[unlikely]] return fail_rollback();
+                    if (q >= safe_end) [[unlikely]] return false;
                     const uint32_t voff = static_cast<uint32_t>(q - base_in);
                     uint32_t nlen = 0u; NodeKind nk = NodeKind::Int;
-                    if (!scan_num_safe_inline(q, nlen, nk)) [[unlikely]] return fail_rollback();
+                    if (!scan_num_safe_inline(q, nlen, nk)) [[unlikely]] return false;
                     if constexpr (BuildTape) {
                         *out++ = TapeNode::make_fast_leaf(nk, sub_idx, 0u, 0u, voff, nlen, false, false, false);
                     }
                     if (*q == ',') { ++q; q += (*q == ' '); continue; }
                     if (*q == ']') { ++q; break; }
-                    return fail_rollback();
+                    return false;
                 }
                 if constexpr (BuildTape) tape_base[sub_idx].val_or_end = static_cast<uint32_t>(out - tape_base);
-                continue;
-            }
-            if (vc != 't' && vc != 'f') [[unlikely]] return fail_rollback();
-            const bool is_t = (vc == 't');
-            const uint64_t w = flexser::detail::load_u64_le(q);
-            const uint64_t exp_w = is_t ? 0x0000000065757274ULL : 0x00000065736C6166ULL;
-            const uint64_t msk_w = is_t ? 0x00000000FFFFFFFFULL : 0x000000FFFFFFFFFFULL;
-            const size_t adv = is_t ? 4u : 5u;
-            if (((w ^ exp_w) & msk_w) != 0ULL || !dsl::kDefaultStopLut[static_cast<uint8_t>(q[adv])]) [[unlikely]]
-                return fail_rollback();
-            q += adv;
-            if constexpr (BuildTape) {
-                *out++ = TapeNode::make_fast_leaf(NodeKind::Bool, obj_idx, koff, fp.key_len, 0u, 0u, is_t, false, false);
-            }
-        } else {
-            if (vc != 't' && vc != 'f') [[unlikely]] return fail_rollback();
-            const bool is_t = (vc == 't');
-            const uint64_t w = flexser::detail::load_u64_le(q);
-            const uint64_t exp_w = is_t ? 0x0000000065757274ULL : 0x00000065736C6166ULL;
-            const uint64_t msk_w = is_t ? 0x00000000FFFFFFFFULL : 0x000000FFFFFFFFFFULL;
-            const size_t adv = is_t ? 4u : 5u;
-            if (((w ^ exp_w) & msk_w) != 0ULL || !dsl::kDefaultStopLut[static_cast<uint8_t>(q[adv])]) [[unlikely]]
-                return fail_rollback();
-            q += adv;
-            if constexpr (BuildTape) {
-                *out++ = TapeNode::make_fast_leaf(NodeKind::Bool, obj_idx, koff, fp.key_len, 0u, 0u, is_t, false, false);
+                return true;
             }
         }
+        if (vc != 't' && vc != 'f') [[unlikely]] return false;
+        const bool is_t = (vc == 't');
+        const uint64_t w = flexser::detail::load_u64_le(q);
+        const uint64_t exp_w = is_t ? 0x0000000065757274ULL : 0x00000065736C6166ULL;
+        const uint64_t msk_w = is_t ? 0x00000000FFFFFFFFULL : 0x000000FFFFFFFFFFULL;
+        const size_t adv = is_t ? 4u : 5u;
+        if (((w ^ exp_w) & msk_w) != 0ULL || !dsl::kDefaultStopLut[static_cast<uint8_t>(q[adv])]) [[unlikely]]
+            return false;
+        q += adv;
+        if constexpr (BuildTape) {
+            *out++ = TapeNode::make_fast_leaf(NodeKind::Bool, obj_idx, koff, fp.key_len, 0u, 0u, is_t, false, false);
+        }
+        return true;
+    };
+
+    // General 2-way pipelined execution across arbitrary field counts `1..8`
+    bool ok = true;
+    uint8_t fi = 0u;
+    for (; fi + 2u <= sh.count; fi += 2u) {
+        if (!step_field(sh.fields[fi]) || !step_field(sh.fields[fi + 1u])) [[unlikely]] {
+            ok = false;
+            break;
+        }
+    }
+    if (ok && fi < sh.count) {
+        ok = step_field(sh.fields[fi]);
     }
 
-    if (q >= safe_end) [[unlikely]] return fail_rollback();
+    if (!ok || q >= safe_end) [[unlikely]] {
+        out = saved_out;
+        if constexpr (BuildTape) { if (arena) arena->commit_used(0u, saved_arena_sz); }
+        return false;
+    }
     const uint64_t cdiff = flexser::detail::load_u64_le(q) ^ sh.close_w;
     const bool closed = (sh.close_len == 8u) ? (cdiff == 0ULL) : ((cdiff << ((8u - sh.close_len) * 8u)) == 0ULL);
-    if (!closed) [[unlikely]] return fail_rollback();
+    if (!closed) [[unlikely]] {
+        out = saved_out;
+        if constexpr (BuildTape) { if (arena) arena->commit_used(0u, saved_arena_sz); }
+        return false;
+    }
     if constexpr (BuildTape) tape_base[obj_idx].val_or_end = static_cast<uint32_t>(out - tape_base);
-    sh.miss_streak = 0u;
     p = q + sh.close_len;
     return true;
 }
@@ -722,6 +909,21 @@ template <bool BuildTape>
                     if constexpr (BuildTape) {
                         span = RawSpan{hit == 0u ? 0u : raw_off, static_cast<uint32_t>(hit), false};
                     }
+                    return true;
+                }
+                if (ch == '\\') {
+                    if (validate_utf8 && (hi_acc & 0x8080808080808080ULL) != 0ULL) {
+                        if (!simd::is_valid_utf8_l1(s_start, hit)) [[unlikely]] {
+                            const size_t ok_len = utf8::valid_up_to(std::string_view(s_start, hit));
+                            err = Error{ErrorCode::InvalidUtf8, bom + raw_off + ok_len, "invalid UTF-8 in string"};
+                            return false;
+                        }
+                    }
+                    const char* after_q = nullptr;
+                    if (!unescape_quoted_to_arena_fast<BuildTape>(
+                            s_start, s_start + hit, end_in, base_in, bom, validate_utf8, arena, span, after_q, err)) [[unlikely]]
+                        return false;
+                    p = after_q;
                     return true;
                 }
                 if (static_cast<uint8_t>(ch) < 0x20u) [[unlikely]] {
@@ -880,9 +1082,12 @@ template <bool BuildTape>
                     while (p < safe_end && *p == '{') {
                         const char* q = p + 1u;
                         if (!try_exec_predicted_object<BuildTape, true>(
-                                q, base_in, safe_end, end_in, validate_utf8, shapes, sh,
-                                frame.container_idx, RawSpan{}, arena, out, tape_base))
+                                q, base_in, safe_end, end_in, bom, validate_utf8, shapes, sh,
+                                frame.container_idx, RawSpan{}, arena, out, tape_base)) [[unlikely]] {
+                            if (++sh.miss_streak > 3u) [[unlikely]] { sh.can_fast_exec = false; sh.sealed = false; }
                             break;
+                        }
+                        if (sh.miss_streak != 0u) [[unlikely]] sh.miss_streak = 0u;
                         p = q;
                         if (*p == ',') [[likely]] {
                             ++p;
@@ -949,6 +1154,10 @@ template <bool BuildTape>
                 ++p;
                 RawSpan val{};
                 if (!scan_str_gpr.template operator()<64u>(val)) return SimdDomStatus::Error;
+                if (frame.recording && frame.field_idx > 0u) {
+                    shapes[frame.shape_slot].fields[frame.field_idx - 1u].sub_slot_or_len =
+                        val.in_arena ? 255u : (val.len <= 64u ? static_cast<uint8_t>(val.len) : 0u);
+                }
                 if constexpr (BuildTape) {
                     if (key.len <= TapeNode::kMaxFastKey && val.len <= TapeNode::kMaxFastVal) [[likely]] {
                         *out++ = TapeNode::make_fast_leaf(NodeKind::String, frame.container_idx,
@@ -992,11 +1201,13 @@ template <bool BuildTape>
                     if (sh_peek.can_fast_exec) [[likely]] {
                         const char* q = p + 1u;
                         if (try_exec_predicted_object<BuildTape, true>(
-                                q, base_in, safe_end, end_in, validate_utf8, shapes, sh_peek,
+                                q, base_in, safe_end, end_in, bom, validate_utf8, shapes, sh_peek,
                                 frame.container_idx, key, arena, out, tape_base)) [[likely]] {
+                            if (sh_peek.miss_streak != 0u) [[unlikely]] sh_peek.miss_streak = 0u;
                             p = q;
                             goto after_val;
                         }
+                        if (++sh_peek.miss_streak > 3u) [[unlikely]] { sh_peek.can_fast_exec = false; sh_peek.sealed = false; }
                     }
                 } else if (!is_obj && p < safe_end && key.len <= TapeNode::kMaxFastKey &&
                            (p[1] == '-' || static_cast<uint8_t>(p[1] - '0') <= 9u)) {
