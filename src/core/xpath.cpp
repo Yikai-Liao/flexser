@@ -1,11 +1,11 @@
 // Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
-#include <flexser/xml/xpath.hpp>
+#include <flexser/core/xpath.hpp>
 #include <flexser/core/simd_scan.hpp>
 
 #include <algorithm>
 #include <cstring>
 
-namespace flexser::xml {
+namespace flexser::core::xpath {
 
 template <typename HitFn>
 void CompiledXPath::visit_single_descendant_step(
@@ -401,4 +401,4 @@ Result<size_t> xpath_count(const Document& doc, std::string_view expr) {
     return cx->count(doc);
 }
 
-} // namespace flexser::xml
+} // namespace flexser::core::xpath

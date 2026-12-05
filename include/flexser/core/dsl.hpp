@@ -950,29 +950,28 @@ template <QuoteSpec Spec, typename Sink>
     }
 }
 
-// Clinger 0-ULP binary64 fast path (`1..8` int digits + `0..8` frac digits, `ri + rf <= 15`).
-// Fast-paths 1..4 integer digits without SWAR tree latency while handling 5..8 digits seamlessly.
+// Clinger 0-ULP binary64 fast path (`1..7` int digits + `0..8` frac digits, `ri + rf <= 15`).
+// Fast-paths 1..4 integer digits with zero digit-count tracking and handles 5..7 digits on fallback.
 template <const auto& StopLut = kDefaultStopLut>
 [[nodiscard]] FLEXSER_AINLINE bool scan_safe_f64(const char*& __restrict p, double& out_val) noexcept {
-    const uint32_t neg = (*p == '-') ? 1u : 0u;
+    const bool neg = (*p == '-');
     const char* q = p + neg;
     const uint8_t d0 = static_cast<uint8_t>(*q - '0');
     if (d0 > 9u) [[unlikely]] return false;
     uint64_t mant = d0;
-    size_t ri = 1u;
     ++q;
     if (d0 == 0u) {
         if (static_cast<uint8_t>(*q - '0') <= 9u) [[unlikely]] return false;
     } else {
         uint8_t d = static_cast<uint8_t>(*q - '0');
         if (d <= 9u) {
-            mant = mant * 10ULL + d; ++q; ++ri;
+            mant = mant * 10ULL + d; ++q;
             d = static_cast<uint8_t>(*q - '0');
             if (d <= 9u) {
-                mant = mant * 10ULL + d; ++q; ++ri;
+                mant = mant * 10ULL + d; ++q;
                 d = static_cast<uint8_t>(*q - '0');
                 if (d <= 9u) {
-                    mant = mant * 10ULL + d; ++q; ++ri;
+                    mant = mant * 10ULL + d; ++q;
                     if (static_cast<uint8_t>(*q - '0') <= 9u) [[unlikely]] {
                         constexpr uint64_t kZero = 0x3030303030303030ULL;
                         constexpr uint64_t kNine = 0x3939393939393939ULL;
@@ -980,9 +979,10 @@ template <const auto& StopLut = kDefaultStopLut>
                         const uint64_t wi = flexser::detail::load_u64_le(q0);
                         const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & 0x8080808080808080ULL;
                         if (noni == 0ULL) [[unlikely]] return false;
-                        ri = static_cast<size_t>(std::countr_zero(noni) >> 3);
-                        mant = num::detail::swar_parse_1_to_8_digits_le(wi, ri);
-                        q = q0 + ri;
+                        const size_t ri5 = static_cast<size_t>(std::countr_zero(noni) >> 3);
+                        if (ri5 > 7u) [[unlikely]] return false;
+                        mant = num::detail::swar_parse_1_to_8_digits_le(wi, ri5);
+                        q = q0 + ri5;
                     }
                 }
             }
@@ -1000,7 +1000,7 @@ template <const auto& StopLut = kDefaultStopLut>
         const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & 0x8080808080808080ULL;
         if (nonf == 0ULL) [[unlikely]] return false;
         rf = static_cast<size_t>(std::countr_zero(nonf) >> 3);
-        if (rf == 0u || ri + rf > 15u) [[unlikely]] return false;
+        if (rf == 0u) [[unlikely]] return false;
         mant = mant * num::detail::kPow10U64_8[rf] + num::detail::swar_parse_1_to_8_digits_le(wf, rf);
         q += rf;
     }

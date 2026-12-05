@@ -2,11 +2,11 @@
 #pragma once
 
 // ============================================================================
-// xml/xpath.hpp — Thin Public XPath Header (Compiled in `libflexser`)
+// core/xpath.hpp — Format-Agnostic DOM Tape XPath Query Engine
 // ============================================================================
 
-#include "../core/document.hpp"
-#include "../core/result.hpp"
+#include "document.hpp"
+#include "result.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-namespace flexser::xml {
+namespace flexser::core::xpath {
 
 enum class XPathAxis : uint8_t {
     Child = 0,
@@ -91,4 +91,4 @@ private:
 [[nodiscard]] Result<std::vector<XPathHit>> xpath(const Document& doc, std::string_view expr);
 [[nodiscard]] Result<size_t> xpath_count(const Document& doc, std::string_view expr);
 
-} // namespace flexser::xml
+} // namespace flexser::core::xpath

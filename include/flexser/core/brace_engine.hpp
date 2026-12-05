@@ -857,6 +857,9 @@ private:
                 }
             }
             // 2. General N-element 2D numeric sequences (`vector<vector<ArithT>>` of ANY inner length!)
+            //    Uses a guarded optimistic tuple-arity prior (`pred_arity`) learned from the stream so
+            //    fixed-stride tuples (1D, 2D, 3D, 4D, ..., ND) run with zero per-element resize checks
+            //    and zero loop-exit branch mispredictions while falling back cleanly on ragged rows.
             else if constexpr (ArrScopeT::kIsNestedArithVecScope && !Spec::kAllowNewlineSep && !Spec::kAllowQuotelessStrings) {
                 using InnerT = typename ArrScopeT::elem_type::value_type;
                 if (cur.remaining_depth() > 0u) [[likely]] {
@@ -865,15 +868,76 @@ private:
                     size_t idx_local = arr.idx;
                     size_t seq_sz = arr.seq.size();
                     auto* seq_data = arr.seq.data();
+                    size_t pred_arity = (idx_local < seq_sz) ? seq_data[idx_local].size() : 0u;
                     uint32_t misses = 0u;
                     while (p < safe_end && *p == '[' && misses <= dialect::fast::kMaxSpeculationMisses) {
                         const char* q = p + 1u;
+                        if (pred_arity > 0u && idx_local < seq_sz) [[likely]] {
+                            auto& row = seq_data[idx_local];
+                            if (row.size() == pred_arity) [[likely]] {
+                                InnerT* __restrict rp = row.data();
+                                size_t rem = pred_arity - 1u;
+                                bool fast_ok = true;
+                                while (rem >= 2u) {
+                                    InnerT v0{}, v1{};
+                                    q += (*q == ' ');
+                                    if (!try_read_arith_no_ws(q, v0) || *q != ',') [[unlikely]] { fast_ok = false; break; }
+                                    ++q; q += (*q == ' ');
+                                    if (!try_read_arith_no_ws(q, v1) || *q != ',') [[unlikely]] { fast_ok = false; break; }
+                                    ++q;
+                                    rp[0] = v0;
+                                    rp[1] = v1;
+                                    rp += 2;
+                                    rem -= 2u;
+                                    if (q >= safe_end) [[unlikely]] { fast_ok = false; break; }
+                                }
+                                if (fast_ok) [[likely]] {
+                                    if (rem != 0u) [[likely]] {
+                                        InnerT v0{}, v1{};
+                                        q += (*q == ' ');
+                                        if (try_read_arith_no_ws(q, v0) && *q == ',') [[likely]] {
+                                            ++q; q += (*q == ' ');
+                                            if (try_read_arith_no_ws(q, v1) && *q == ']') [[likely]] {
+                                                rp[0] = v0;
+                                                rp[1] = v1;
+                                                ++idx_local;
+                                                p = q + 1u;
+                                                if (*p == ',') [[likely]] { ++p; p += (*p == ' '); continue; }
+                                                if (*p == ']') [[likely]] {
+                                                    arr.idx = idx_local;
+                                                    cur.set_ptr(p + 1u);
+                                                    return true;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        InnerT v0{};
+                                        q += (*q == ' ');
+                                        if (try_read_arith_no_ws(q, v0) && *q == ']') [[likely]] {
+                                            rp[0] = v0;
+                                            ++idx_local;
+                                            p = q + 1u;
+                                            if (*p == ',') [[likely]] { ++p; p += (*p == ' '); continue; }
+                                            if (*p == ']') [[likely]] {
+                                                arr.idx = idx_local;
+                                                cur.set_ptr(p + 1u);
+                                                return true;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                pred_arity = 0u;
+                                q = p + 1u;
+                            }
+                        }
                         bool row_ok = true;
+                        size_t k = 0u;
                         if (idx_local < seq_sz) [[likely]] {
                             auto& row = seq_data[idx_local];
                             size_t rsz = row.size();
                             InnerT* rp = row.data();
-                            size_t k = 0u;
                             if (*q == ']') {
                                 ++q;
                             } else {
@@ -899,6 +963,7 @@ private:
                                     InnerT val{};
                                     if (!try_read_arith_reg(q, safe_end, val)) { row_ok = false; break; }
                                     row.push_back(val);
+                                    ++k;
                                     if (*q == ',') [[likely]] { ++q; continue; }
                                     if (*q == ']') [[likely]] { ++q; break; }
                                     row_ok = false; break;
@@ -915,6 +980,7 @@ private:
                             seq_sz = arr.seq.size();
                             seq_data = arr.seq.data();
                         }
+                        if (k > 0u && k <= 64u && misses == 0u) pred_arity = k;
                         p = q;
                         if (*p == ',') [[likely]] { ++p; p += (*p == ' '); continue; }
                         if (*p == ']') [[likely]] {

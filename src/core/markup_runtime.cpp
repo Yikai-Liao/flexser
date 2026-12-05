@@ -1,17 +1,129 @@
 // Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
-#include "../core/simd_hwy_internal.hpp"
-#include <flexser/xml/parser.hpp>
-#include <flexser/xml/writer.hpp>
+#include "simd_hwy_internal.hpp"
+
+#include <flexser/core/markup_engine.hpp>
 #include <flexser/core/escape.hpp>
 #include <flexser/core/utf8_dfa.hpp>
-#include "dtd_parser_impl.hpp"
 
 #include <array>
 #include <bit>
 #include <cstring>
 
-namespace flexser::xml {
+namespace flexser::core::markup {
 namespace detail {
+[[nodiscard]] constexpr bool is_valid_xml_char_ref(uint32_t cp) noexcept {
+    return cp == 0x9u || cp == 0xAu || cp == 0xDu ||
+           (cp >= 0x20u && cp <= 0xD7FFu) ||
+           (cp >= 0xE000u && cp <= 0xFFFDu) ||
+           (cp >= 0x10000u && cp <= 0x10FFFFu);
+}
+
+[[nodiscard]] FLEXSER_AINLINE bool decode_xml_numeric_ref(
+    const char* src, size_t len, size_t& i, char*& out, bool strict) noexcept {
+    return escape::decode_numeric_char_ref<is_valid_xml_char_ref>(src, len, i, out, strict);
+}
+
+[[nodiscard]] constexpr bool dtd_space(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+[[nodiscard]] inline bool ascii_ieq(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + 32) : a[i];
+        const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] + 32) : b[i];
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool valid_enc_name(std::string_view enc) noexcept {
+    if (enc.empty()) return false;
+    const char c0 = enc.front();
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z'))) return false;
+    for (size_t i = 1; i < enc.size(); ++i) {
+        const char c = enc[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline std::string_view sniff_xml_decl_encoding(std::string_view sv) noexcept {
+    if (!sv.starts_with("<?xml") || sv.size() < 7u || !dtd_space(sv[5])) return {};
+    const size_t end = sv.find("?>", 5u);
+    if (end == std::string_view::npos) return {};
+    const std::string_view decl = sv.substr(5u, end - 5u);
+    for (size_t pos = decl.find("encoding"); pos != std::string_view::npos; pos = decl.find("encoding", pos + 8u)) {
+        if (pos > 0 && dtd_space(decl[pos - 1u])) {
+            size_t p = pos + 8u;
+            while (p < decl.size() && dtd_space(decl[p])) ++p;
+            if (p < decl.size() && decl[p] == '=') {
+                ++p;
+                while (p < decl.size() && dtd_space(decl[p])) ++p;
+                if (p < decl.size() && (decl[p] == '"' || decl[p] == '\'')) {
+                    const char q = decl[p++];
+                    const size_t close = decl.find(q, p);
+                    if (close != std::string_view::npos) return decl.substr(p, close - p);
+                }
+            }
+        }
+    }
+    return {};
+}
+
+bool validate_xml_decl(std::string_view decl_inner, bool& out_standalone_yes) noexcept {
+    out_standalone_yes = false;
+    size_t p = 0;
+    const size_t n = decl_inner.size();
+    auto skip_s = [&]() noexcept -> size_t {
+        const size_t s = p;
+        while (p < n && dtd_space(decl_inner[p])) ++p;
+        return p - s;
+    };
+    auto read_eq_q = [&](std::string_view& val_out) noexcept -> bool {
+        while (p < n && dtd_space(decl_inner[p])) ++p;
+        if (p >= n || decl_inner[p] != '=') return false;
+        ++p;
+        while (p < n && dtd_space(decl_inner[p])) ++p;
+        if (p >= n || (decl_inner[p] != '"' && decl_inner[p] != '\'')) return false;
+        const char q = decl_inner[p++];
+        const size_t close = decl_inner.find(q, p);
+        if (close == std::string_view::npos) return false;
+        val_out = decl_inner.substr(p, close - p);
+        p = close + 1u;
+        return true;
+    };
+
+    if (skip_s() == 0 || !decl_inner.substr(p).starts_with("version")) return false;
+    p += 7u;
+    std::string_view ver;
+    if (!read_eq_q(ver) || ver.size() < 3u || ver[0] != '1' || ver[1] != '.') return false;
+    for (size_t i = 2u; i < ver.size(); ++i) if (ver[i] < '0' || ver[i] > '9') return false;
+
+    size_t ws = skip_s();
+    if (p == n) return true;
+    if (ws == 0) return false;
+
+    if (decl_inner.substr(p).starts_with("encoding")) {
+        p += 8u;
+        std::string_view enc;
+        if (!read_eq_q(enc) || !valid_enc_name(enc)) return false;
+        ws = skip_s();
+        if (p == n) return true;
+        if (ws == 0) return false;
+    }
+    if (decl_inner.substr(p).starts_with("standalone")) {
+        p += 10u;
+        std::string_view sd;
+        if (!read_eq_q(sd) || (sd != "yes" && sd != "no")) return false;
+        out_standalone_yes = (sd == "yes");
+        (void)skip_s();
+    }
+    return p == n;
+}
+
+
 [[nodiscard]] constexpr bool is_xml_special(char c, bool attribute) noexcept {
     return c == '&' || c == '\r' || (attribute && (c == '\n' || c == '\t'));
 }
@@ -908,23 +1020,6 @@ HWY_AFTER_NAMESPACE();
     return true;
 }
 
-[[nodiscard]] inline Result<void> parse_xml_dtd_subset(
-    Document& doc, std::string_view raw_input, const ParseOptions& opts) {
-    std::string transcoded;
-    std::string_view active_view;
-    if (auto enc_res = normalize_xml_encoding(raw_input, transcoded, active_view); !enc_res) {
-        return enc_res.error();
-    }
-    if (!transcoded.empty()) {
-        doc.attach_owned_input(std::move(transcoded));
-        active_view = doc.raw_input();
-    }
-    const size_t bom_off = flexser::detail::strip_utf8_bom(active_view);
-    TapeBuilder tb(doc, Format::Xml, active_view.data(), active_view.size(), (active_view.size() / 24u) + 32u);
-    NativeDtdProcessor proc(tb, opts, raw_input.size());
-    return proc.parse_document(active_view, bom_off, &valid_xml_name, &check_xml_characters);
-}
-
 struct OpenElemFrame {
     uint32_t node_idx = 0;
     uint32_t name_off = 0;
@@ -932,8 +1027,9 @@ struct OpenElemFrame {
     uint64_t name_w0  = 0;
 };
 
-[[nodiscard]] HWY_ATTR Result<void> parse_xml_dom_hwy_impl(
-    Document& doc, std::string_view raw_input, const ParseOptions& opts) {
+[[nodiscard]] HWY_ATTR Result<void> parse_markup_dom_hwy_impl(
+    Document& doc, std::string_view raw_input, const ParseOptions& opts,
+    Format fmt, PrologueFallbackFn fallback_fn) {
     Error size_err{};
     if (!TapeBuilder::check_input_size(raw_input.size(), size_err)) return size_err;
 
@@ -943,7 +1039,8 @@ struct OpenElemFrame {
         if ((b0 == 0xFFu && b1 == 0xFEu) || (b0 == 0xFEu && b1 == 0xFFu) ||
             (b0 == 0x3Cu && b1 == 0x00u) || (b0 == 0x00u && b1 == 0x3Cu) ||
             (b0 == 0x00u && b1 == 0x00u)) [[unlikely]] {
-            return parse_xml_dtd_subset(doc, raw_input, opts);
+            if (fallback_fn) return fallback_fn(doc, raw_input, opts, &valid_xml_name, &check_xml_characters);
+            return Error{ErrorCode::InvalidSyntax, 0, "unsupported markup prologue or DTD"};
         }
     }
 
@@ -956,7 +1053,10 @@ struct OpenElemFrame {
             if (!valid_enc_name(enc)) return Error{ErrorCode::InvalidSyntax, bom_off, "invalid XML encoding name"};
             if (bom_off > 0 && !ascii_ieq(enc, "utf-8"))
                 return Error{ErrorCode::InvalidSyntax, bom_off, "XML encoding conflicts with UTF-8 BOM"};
-            if (!ascii_ieq(enc, "utf-8")) [[unlikely]] return parse_xml_dtd_subset(doc, raw_input, opts);
+            if (!ascii_ieq(enc, "utf-8")) [[unlikely]] {
+                if (fallback_fn) return fallback_fn(doc, raw_input, opts, &valid_xml_name, &check_xml_characters);
+                return Error{ErrorCode::InvalidSyntax, 0, "unsupported markup prologue or DTD"};
+            }
         }
     }
 
@@ -964,7 +1064,7 @@ struct OpenElemFrame {
     const size_t len = sv.size();
     const char* const buf_end = buf + len;
 
-    TapeBuilder tb(doc, Format::Xml, buf, len, (len / 2u) + 8u);
+    TapeBuilder tb(doc, fmt, buf, len, (len / 2u) + 8u);
     TapeNode* __restrict out = tb.reserve_raw_batch((len / 2u) + 8u);
     TapeNode* const tape_base = tb.nodes().data();
 
@@ -1034,7 +1134,8 @@ struct OpenElemFrame {
 
         if (lt + 1u < len && buf[lt + 1u] == '!' && opts.strict_xml && sv.substr(lt).starts_with("<!DOCTYPE")) [[unlikely]] {
             if (saw_root) return Error{ErrorCode::InvalidSyntax, bom_off + lt, "DOCTYPE after root element"};
-            return parse_xml_dtd_subset(doc, raw_input, opts);
+            if (fallback_fn) return fallback_fn(doc, raw_input, opts, &valid_xml_name, &check_xml_characters);
+            return Error{ErrorCode::InvalidSyntax, 0, "unsupported markup prologue or DTD"};
         }
 
         LexedMarkup tok;
@@ -1129,12 +1230,13 @@ struct OpenElemFrame {
 }
 
 
-Result<void> parse_xml_dom_hwy(
-    Document& doc, std::string_view raw_input, const ParseOptions& opts) {
-    return parse_xml_dom_hwy_impl(doc, raw_input, opts);
+Result<void> parse_markup_dom_hwy(
+    Document& doc, std::string_view raw_input, const ParseOptions& opts,
+    Format fmt, PrologueFallbackFn fallback_fn) {
+    return parse_markup_dom_hwy_impl(doc, raw_input, opts, fmt, fallback_fn);
 }
 
-size_t find_complete_xml_prefix(std::string_view sv) noexcept {
+size_t find_complete_markup_prefix(std::string_view sv) noexcept {
     const char* const p = sv.data();
     const size_t n = sv.size();
     size_t pos = 0;
@@ -1181,7 +1283,7 @@ size_t find_complete_xml_prefix(std::string_view sv) noexcept {
     return last_safe;
 }
 
-void put_xml_escaped(flexser::detail::ByteSink& sink, std::string_view s, bool escape_quotes) {
+void put_markup_escaped(flexser::detail::ByteSink& sink, std::string_view s, bool escape_quotes) {
     const char* p = s.data();
     size_t rem = s.size();
     while (rem > 0) {
@@ -1223,7 +1325,7 @@ void write_node_impl(flexser::detail::ByteSink& sink, Node n, const WriteOptions
                         sink.put_char(' ');
                         sink.put_sv(a.name());
                         sink.put_2chars('=', '"');
-                        put_xml_escaped(sink, a.value(), true);
+                        put_markup_escaped(sink, a.value(), true);
                         sink.put_char('"');
                     }
                 }
@@ -1250,7 +1352,7 @@ void write_node_impl(flexser::detail::ByteSink& sink, Node n, const WriteOptions
                 break;
             }
             case NodeKind::Text:
-                put_xml_escaped(sink, n.text(), false);
+                put_markup_escaped(sink, n.text(), false);
                 break;
             case NodeKind::CData:
                 sink.put_raw("<![CDATA[", 9);
@@ -1289,7 +1391,7 @@ void write_node_impl(flexser::detail::ByteSink& sink, Node n, const WriteOptions
                     sink.put_char('>');
                 } else {
                     sink.put_char('>');
-                    put_xml_escaped(sink, n.text(), false);
+                    put_markup_escaped(sink, n.text(), false);
                     sink.put_2chars('<', '/');
                     sink.put_sv(key);
                     sink.put_char('>');
@@ -1421,23 +1523,21 @@ PullEvent PullParser::fail_ev(ErrorCode c, size_t off, std::string_view msg) noe
         return PullEvent{EventKind::Error};
     }
 
-void write_escaped_xml(std::string& out, std::string_view s) {
-    flexser::detail::ByteSink sink(s.size() + 32u);
-    detail::put_xml_escaped(sink, s, true);
-    out.append(sink.view());
-}
+namespace detail {
 
-std::string write_string(const Document& doc, WriteOptions opts) {
+std::string write_markup_dom_string(const Document& doc, WriteOptions opts) {
     flexser::detail::ByteSink sink(doc.raw_input().size() + 128u);
     if (opts.xml_declaration) sink.put_sv("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     for (Node c = doc.virtual_root().first_child(); c; c = c.next_sibling()) {
-        detail::write_node_impl(sink, c, opts, 0);
+        write_node_impl(sink, c, opts, 0);
     }
     return sink.to_string();
 }
 
-void write_into(const Document& doc, std::string& out, WriteOptions opts) {
-    out = write_string(doc, opts);
+void write_markup_dom_into(const Document& doc, std::string& out, WriteOptions opts) {
+    out = write_markup_dom_string(doc, opts);
 }
 
-} // namespace flexser::xml
+} // namespace detail
+
+} // namespace flexser::core::markup

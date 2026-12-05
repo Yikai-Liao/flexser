@@ -1,14 +1,7 @@
 // Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
-#pragma once
+#include <flexser/formats/xml.hpp>
 
-// ============================================================================
-// xml/dtd_parser.hpp — Native Zero-Dependency W3C XML 1.0 §5.1 DTD Subset &
-//                      Encoding Normalizer (Replaces External Expat)
-// ============================================================================
-
-#include <flexser/core/document.hpp>
 #include <flexser/core/escape.hpp>
-#include <flexser/core/result.hpp>
 #include <flexser/core/utf8_dfa.hpp>
 
 #include <algorithm>
@@ -22,7 +15,9 @@
 #include <utility>
 #include <vector>
 
-namespace flexser::xml::detail {
+namespace flexser::xml {
+namespace {
+
 
 [[nodiscard]] constexpr bool is_valid_xml_char_ref(uint32_t cp) noexcept {
     return cp == 0x9u || cp == 0xAu || cp == 0xDu ||
@@ -172,59 +167,12 @@ namespace flexser::xml::detail {
     return {};
 }
 
-[[nodiscard]] inline bool validate_xml_decl(std::string_view decl_inner, bool& out_standalone_yes) noexcept {
-    out_standalone_yes = false;
-    size_t p = 0;
-    const size_t n = decl_inner.size();
-    auto skip_s = [&]() noexcept -> size_t {
-        const size_t s = p;
-        while (p < n && dtd_space(decl_inner[p])) ++p;
-        return p - s;
-    };
-    auto read_eq_q = [&](std::string_view& val_out) noexcept -> bool {
-        while (p < n && dtd_space(decl_inner[p])) ++p;
-        if (p >= n || decl_inner[p] != '=') return false;
-        ++p;
-        while (p < n && dtd_space(decl_inner[p])) ++p;
-        if (p >= n || (decl_inner[p] != '"' && decl_inner[p] != '\'')) return false;
-        const char q = decl_inner[p++];
-        const size_t close = decl_inner.find(q, p);
-        if (close == std::string_view::npos) return false;
-        val_out = decl_inner.substr(p, close - p);
-        p = close + 1u;
-        return true;
-    };
-
-    if (skip_s() == 0 || !decl_inner.substr(p).starts_with("version")) return false;
-    p += 7u;
-    std::string_view ver;
-    if (!read_eq_q(ver) || ver.size() < 3u || ver[0] != '1' || ver[1] != '.') return false;
-    for (size_t i = 2u; i < ver.size(); ++i) if (ver[i] < '0' || ver[i] > '9') return false;
-
-    size_t ws = skip_s();
-    if (p == n) return true;
-    if (ws == 0) return false;
-
-    if (decl_inner.substr(p).starts_with("encoding")) {
-        p += 8u;
-        std::string_view enc;
-        if (!read_eq_q(enc) || !valid_enc_name(enc)) return false;
-        ws = skip_s();
-        if (p == n) return true;
-        if (ws == 0) return false;
-    }
-    if (decl_inner.substr(p).starts_with("standalone")) {
-        p += 10u;
-        std::string_view sd;
-        if (!read_eq_q(sd) || (sd != "yes" && sd != "no")) return false;
-        out_standalone_yes = (sd == "yes");
-        (void)skip_s();
-    }
-    return p == n;
-}
+using core::markup::detail::validate_xml_decl;
 
 struct EntityDef { std::string value; bool external = false, unparsed = false; };
 struct AttrDefInfo { bool non_cdata = false, has_default = false, fixed = false; std::string default_val; };
+
+
 
 class NativeDtdProcessor {
 public:
@@ -947,4 +895,30 @@ private:
     Error err_{ErrorCode::Ok, 0, {}};
 };
 
-} // namespace flexser::xml::detail
+
+[[nodiscard]] Result<void> parse_xml_dtd_fallback(
+    Document& doc, std::string_view raw_input, const ParseOptions& opts,
+    bool (*valid_name_fn)(std::string_view) noexcept,
+    Result<void> (*char_check_fn)(std::string_view, const ParseOptions&)) {
+    std::string transcoded;
+    std::string_view active_view;
+    if (auto enc_res = normalize_xml_encoding(raw_input, transcoded, active_view); !enc_res) {
+        return enc_res.error();
+    }
+    if (!transcoded.empty()) {
+        doc.attach_owned_input(std::move(transcoded));
+        active_view = doc.raw_input();
+    }
+    const size_t bom_off = flexser::detail::strip_utf8_bom(active_view);
+    TapeBuilder tb(doc, Format::Xml, active_view.data(), active_view.size(), (active_view.size() / 24u) + 32u);
+    NativeDtdProcessor proc(tb, opts, raw_input.size());
+    return proc.parse_document(active_view, bom_off, valid_name_fn, char_check_fn);
+}
+
+} // namespace
+
+Result<void> parse_into(Document& doc, std::string_view input, ParseOptions opts) {
+    return core::markup::detail::parse_markup_dom_hwy(doc, input, opts, Format::Xml, &parse_xml_dtd_fallback);
+}
+
+} // namespace flexser::xml

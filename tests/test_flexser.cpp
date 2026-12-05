@@ -496,8 +496,53 @@ static void test_xpath_axes_and_error_codes() {
     }
 }
 
+static void test_optimistic_priors_and_ragged_fallbacks() {
+    // 1. Ragged 2D numeric arrays + 1D/3D/4D fixed-stride reuse + space-padded tuples
+    const std::string ragged = "[[1.25,2.5],[3.0,4.0],[5.0,6.0,7.0],[8.0],[],[ 9.5, 10.5 ],[123456.75,-0.125]]"
+                               + std::string(80, ' ');
+    std::vector<std::vector<double>> mat;
+    for (int pass = 0; pass < 3; ++pass) {
+        assert(bool(flexser::from_json_into(ragged, mat)));
+        assert(mat.size() == 7u);
+        assert(mat[0].size() == 2u && mat[0][0] == 1.25 && mat[0][1] == 2.5);
+        assert(mat[2].size() == 3u && mat[2][2] == 7.0);
+        assert(mat[3].size() == 1u && mat[3][0] == 8.0);
+        assert(mat[4].empty());
+        assert(mat[5].size() == 2u && mat[5][0] == 9.5 && mat[5][1] == 10.5);
+        assert(mat[6].size() == 2u && mat[6][0] == 123456.75 && mat[6][1] == -0.125);
+    }
+    const auto ragged_doc = flexser::json::parse(ragged).value();
+    assert(ragged_doc.root().size() == 7u);
+    assert(ragged_doc.root().at(2).size() == 3u);
+    assert(ragged_doc.root().at(4).size() == 0u);
+    assert(ragged_doc.root().at(6).at(0).as<double>() == 123456.75);
+
+    // 3D & 4D homogeneous tuples (`pred_arity == 3` and `pred_arity == 4`)
+    const std::string pts3d = "[[1.0,2.0,3.0],[4.0,5.0,6.0],[7.0,8.0,9.0]]" + std::string(80, ' ');
+    for (int pass = 0; pass < 2; ++pass) {
+        assert(bool(flexser::from_json_into(pts3d, mat)));
+        assert(mat.size() == 3u && mat[2].size() == 3u && mat[2][2] == 9.0);
+    }
+    const std::string pts4d = "[[1.0,2.0,3.0,4.0],[5.0,6.0,7.0,8.0],[9.0,10.0,11.0,12.0]]" + std::string(80, ' ');
+    for (int pass = 0; pass < 2; ++pass) {
+        assert(bool(flexser::from_json_into(pts4d, mat)));
+        assert(mat.size() == 3u && mat[2].size() == 4u && mat[2][3] == 12.0);
+    }
+
+    // 2. Sibling homogeneous arrays + alternating polymorphic array in SIMD DOM WireShapeCache
+    std::string poly = R"({"events":[{"id":1,"name":"e1"},{"id":2,"name":"e2"}],"runs":[)"
+                       R"({"a":1},{"b":2},{"a":3},{"b":4},{"a":5},{"b":6},{"a":7},{"b":8}]})"
+                       + std::string(80, ' ');
+    const auto pdoc = flexser::json::parse(poly).value();
+    assert(pdoc.root()["events"].size() == 2u);
+    assert(pdoc.root()["runs"].size() == 8u);
+    assert(pdoc.root()["runs"].at(6)["a"].as<int>() == 7);
+    assert(pdoc.root()["runs"].at(7)["b"].as<int>() == 8);
+}
+
 int main() {
     test_xpath_axes_and_error_codes();
+    test_optimistic_priors_and_ragged_fallbacks();
     std::printf("Running Flexser Unified Engine Test Suite (HWY_TARGET=%s)...\n",
                 flexser::simd_target());
     test_utf8_superscalar_dfa();

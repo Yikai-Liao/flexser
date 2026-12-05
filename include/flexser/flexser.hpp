@@ -36,16 +36,12 @@
 #include "core/tape.hpp"
 #include "core/utf8_dfa.hpp"
 
-#include "xml/parser.hpp"
-#include "xml/stream.hpp"
-#include "xml/writer.hpp"
-#include "xml/xpath.hpp"
-
 #include "formats/arrow.hpp"
 #include "formats/bencode.hpp"
 #include "formats/env.hpp"
 #include "formats/ini.hpp"
 #include "formats/toml.hpp"
+#include "formats/xml.hpp"
 #include "formats/yaml.hpp"
 #include "formats/csv.hpp"
 #include "formats/deb822.hpp"

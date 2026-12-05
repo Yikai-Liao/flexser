@@ -38,10 +38,11 @@ add_library(flexser STATIC
     src/core/brace_runtime.cpp
     src/core/block_runtime.cpp
     src/core/line_runtime.cpp
+    src/core/markup_runtime.cpp
+    src/core/xpath.cpp
     src/formats/toml.cpp
+    src/formats/xml.cpp
     src/formats/yaml.cpp
-    src/xml/xml.cpp
-    src/xml/xpath.cpp
 )
 add_library(flexser::flexser ALIAS flexser)
 
