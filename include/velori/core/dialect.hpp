@@ -88,6 +88,8 @@ struct ValidateSink {
 
     struct ArrayScope {
         static constexpr bool kIsContiguousArithScope = false;
+        static constexpr bool kIsNestedArithVecScope = false;
+        static constexpr bool kIsReflectableStructSeqScope = false;
         template <typename ElemFn>
         [[nodiscard]] VELORI_AINLINE bool next_element(ElemFn&& fn, Error& err) noexcept {
             ValidateSink elem{};
@@ -98,6 +100,10 @@ struct ValidateSink {
     struct ObjectScope {
         static constexpr bool kIsStructScope = false;
 
+        template <typename ValueFn>
+        [[nodiscard]] VELORI_AINLINE bool field(const StringToken& key, ValueFn&& fn, Error& err) {
+            return on_key(key, fn, [&](Error& se) { ValidateSink vs{}; return fn(vs, se); }, err);
+        }
         template <typename ValueFn, typename SkipFn>
         [[nodiscard]] VELORI_AINLINE bool on_key(
             const StringToken&, ValueFn&& parse_val, SkipFn&&, Error& err) noexcept {
@@ -106,14 +112,38 @@ struct ValidateSink {
         }
     };
 
+    struct RecordScope {
+        template <typename ElemFn>
+        [[nodiscard]] VELORI_AINLINE bool next_arg(ElemFn&& fn, Error& err) noexcept {
+            ValidateSink arg{};
+            return fn(arg, err);
+        }
+        template <typename ValueFn, typename SkipFn>
+        [[nodiscard]] VELORI_AINLINE bool on_prop(const StringToken&, ValueFn&& fn, SkipFn&&, Error& err) noexcept {
+            ValidateSink prop{};
+            return fn(prop, err);
+        }
+        template <typename BlockFn>
+        [[nodiscard]] VELORI_AINLINE bool enter_block(BlockFn&& fn, Error& err) noexcept {
+            ArrayScope blk{};
+            return fn(blk, err);
+        }
+    };
+
     [[nodiscard]] constexpr bool on_null(size_t, Error&) noexcept { return true; }
+    [[nodiscard]] constexpr bool on_undefined(size_t, Error&) noexcept { return true; }
     [[nodiscard]] constexpr bool on_bool(bool, size_t, Error&) noexcept { return true; }
     [[nodiscard]] constexpr bool on_i64(int64_t, size_t, Error&) noexcept { return true; }
     [[nodiscard]] constexpr bool on_u64(uint64_t, size_t, Error&) noexcept { return true; }
     [[nodiscard]] constexpr bool on_f64(double, size_t, Error&) noexcept { return true; }
     [[nodiscard]] constexpr bool on_number(const NumberToken&, Error&) noexcept { return true; }
+    [[nodiscard]] constexpr bool on_decimal(const StringToken&, Error&) noexcept { return true; }
+    [[nodiscard]] constexpr bool on_symbol(const StringToken&, Error&) noexcept { return true; }
+    [[nodiscard]] constexpr bool on_keyword(const StringToken&, Error&) noexcept { return true; }
     [[nodiscard]] constexpr bool on_string(const StringToken&, Error&) noexcept { return true; }
     [[nodiscard]] constexpr bool on_bytes(const BytesToken&, Error&) noexcept { return true; }
+    [[nodiscard]] constexpr bool on_ref(uint32_t, size_t, Error&) noexcept { return true; }
+    [[nodiscard]] constexpr uint32_t next_node_index() const noexcept { return 0u; }
 
     template <typename UnescapeFn>
     [[nodiscard]] VELORI_AINLINE bool on_escaped_string(
@@ -131,6 +161,32 @@ struct ValidateSink {
     template <bool Merge = false, typename BodyFn>
     [[nodiscard]] VELORI_AINLINE bool enter_object(size_t, size_t, BodyFn&& body, Error& err) noexcept {
         ObjectScope scope{};
+        return body(scope, err);
+    }
+
+    template <typename BodyFn>
+    [[nodiscard]] VELORI_AINLINE bool enter_set(size_t, size_t, BodyFn&& body, Error& err) noexcept {
+        ArrayScope scope{};
+        return body(scope, err);
+    }
+
+    template <typename BodyFn>
+    [[nodiscard]] VELORI_AINLINE bool enter_tuple(size_t, size_t, BodyFn&& body, Error& err) noexcept {
+        ArrayScope scope{};
+        return body(scope, err);
+    }
+
+    template <typename ValueFn>
+    [[nodiscard]] VELORI_AINLINE bool enter_tagged(const StringToken&, size_t, ValueFn&& parse_inner, Error& err) noexcept {
+        ValidateSink inner{};
+        return parse_inner(inner, err);
+    }
+
+    [[nodiscard]] constexpr bool on_unit_variant(const StringToken&, size_t, Error&) noexcept { return true; }
+
+    template <typename BodyFn>
+    [[nodiscard]] VELORI_AINLINE bool enter_record(const StringToken&, size_t, BodyFn&& body, Error& err) noexcept {
+        RecordScope scope{};
         return body(scope, err);
     }
 };
@@ -210,6 +266,8 @@ public:
 
     struct ArrayScope {
         static constexpr bool kIsContiguousArithScope = false;
+        static constexpr bool kIsNestedArithVecScope = false;
+        static constexpr bool kIsReflectableStructSeqScope = false;
         TapeBatchState& st;
         uint32_t arr_idx;
 
@@ -225,6 +283,10 @@ public:
         TapeBatchState& st;
         uint32_t obj_idx;
 
+        template <typename ValueFn>
+        [[nodiscard]] VELORI_AINLINE bool field(const StringToken& key, ValueFn&& fn, Error& err) {
+            return on_key(key, fn, [&](Error& se) { ValidateSink vs{}; return fn(vs, se); }, err);
+        }
         template <typename ValueFn, typename SkipFn>
         [[nodiscard]] VELORI_AINLINE bool on_key(
             const StringToken& key, ValueFn&& parse_val, SkipFn&&, Error& err) {
@@ -319,12 +381,83 @@ public:
         return true;
     }
 
+    struct RecordScope {
+        TapeBatchState& st;
+        uint32_t rec_idx;
+
+        template <typename ElemFn>
+        [[nodiscard]] VELORI_AINLINE bool next_arg(ElemFn&& fn, Error& err) {
+            TapeValueSink arg(st, rec_idx);
+            return fn(arg, err);
+        }
+
+        template <typename ValueFn, typename SkipFn>
+        [[nodiscard]] VELORI_AINLINE bool on_prop(
+            const StringToken& key, ValueFn&& parse_val, SkipFn&&, Error& err) {
+            uint32_t koff = 0;
+            bool karena = false;
+            resolve_span(st, key.bytes, key.origin, koff, karena);
+            TapeValueSink prop(st, rec_idx, koff, static_cast<uint32_t>(key.bytes.size()), karena);
+            return parse_val(prop, err);
+        }
+
+        template <typename BlockFn>
+        [[nodiscard]] VELORI_AINLINE bool enter_block(BlockFn&& fn, Error& err) {
+            const uint32_t bkoff = st.tb.arena().append(velori::detail::kRecordBlockKey);
+            const uint32_t blk_idx = st.open_container_raw(
+                NodeKind::Array, rec_idx, bkoff, static_cast<uint32_t>(velori::detail::kRecordBlockKey.size()), true);
+            ArrayScope blk{st, blk_idx};
+            if (!fn(blk, err)) return false;
+            st.close_container_raw(blk_idx);
+            return true;
+        }
+    };
+
+    [[nodiscard]] VELORI_AINLINE uint32_t next_node_index() const noexcept { return st_.current_idx(); }
+
+    [[nodiscard]] VELORI_AINLINE bool on_undefined(size_t, Error&) {
+        st_.emit_leaf_raw(NodeKind::Undefined, parent_, koff_, klen_, karena_, 0u, 0u, false, false);
+        return true;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool on_decimal(const StringToken& tok, Error&) {
+        uint32_t voff = 0;
+        bool varena = false;
+        resolve_span(st_, tok.bytes, tok.origin, voff, varena);
+        st_.emit_leaf_raw(NodeKind::Decimal, parent_, koff_, klen_, karena_,
+                          voff, static_cast<uint32_t>(tok.bytes.size()), varena, false);
+        return true;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool on_symbol(const StringToken& tok, Error&) {
+        uint32_t voff = 0;
+        bool varena = false;
+        resolve_span(st_, tok.bytes, tok.origin, voff, varena);
+        st_.emit_leaf_raw(NodeKind::Symbol, parent_, koff_, klen_, karena_,
+                          voff, static_cast<uint32_t>(tok.bytes.size()), varena, false);
+        return true;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool on_keyword(const StringToken& tok, Error&) {
+        uint32_t voff = 0;
+        bool varena = false;
+        resolve_span(st_, tok.bytes, tok.origin, voff, varena);
+        st_.emit_leaf_raw(NodeKind::Keyword, parent_, koff_, klen_, karena_,
+                          voff, static_cast<uint32_t>(tok.bytes.size()), varena, false);
+        return true;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool on_ref(uint32_t target_idx, size_t, Error&) {
+        st_.emit_leaf_raw(NodeKind::Ref, parent_, koff_, klen_, karena_, target_idx, 0u, false, false);
+        return true;
+    }
+
     [[nodiscard]] VELORI_AINLINE bool on_bytes(const BytesToken& tok, Error&) {
         const std::string_view sv(reinterpret_cast<const char*>(tok.bytes.data()), tok.bytes.size());
         uint32_t voff = 0;
         bool varena = false;
         resolve_span(st_, sv, tok.origin, voff, varena);
-        st_.emit_leaf_raw(NodeKind::String, parent_, koff_, klen_, karena_,
+        st_.emit_leaf_raw(NodeKind::Bytes, parent_, koff_, klen_, karena_,
                           voff, static_cast<uint32_t>(sv.size()), varena, false);
         return true;
     }
@@ -333,6 +466,62 @@ public:
     [[nodiscard]] VELORI_AINLINE bool enter_array(size_t, size_t, BodyFn&& body, Error& err) {
         const uint32_t idx = st_.open_container_raw(NodeKind::Array, parent_, koff_, klen_, karena_);
         ArrayScope scope{st_, idx};
+        if (!body(scope, err)) return false;
+        st_.close_container_raw(idx);
+        return true;
+    }
+
+    template <typename BodyFn>
+    [[nodiscard]] VELORI_AINLINE bool enter_set(size_t, size_t, BodyFn&& body, Error& err) {
+        const uint32_t idx = st_.open_container_raw(NodeKind::Set, parent_, koff_, klen_, karena_);
+        ArrayScope scope{st_, idx};
+        if (!body(scope, err)) return false;
+        st_.close_container_raw(idx);
+        return true;
+    }
+
+    template <typename BodyFn>
+    [[nodiscard]] VELORI_AINLINE bool enter_tuple(size_t, size_t, BodyFn&& body, Error& err) {
+        const uint32_t idx = st_.open_container_raw(NodeKind::Tuple, parent_, koff_, klen_, karena_);
+        ArrayScope scope{st_, idx};
+        if (!body(scope, err)) return false;
+        st_.close_container_raw(idx);
+        return true;
+    }
+
+    template <typename ValueFn>
+    [[nodiscard]] VELORI_AINLINE bool enter_tagged(const StringToken& tag, size_t, ValueFn&& parse_inner, Error& err) {
+        const uint32_t idx = st_.open_container_raw(NodeKind::Tagged, parent_, koff_, klen_, karena_);
+        uint32_t toff = 0;
+        bool tarena = false;
+        resolve_span(st_, tag.bytes, tag.origin, toff, tarena);
+        st_.emit_leaf_raw(NodeKind::Symbol, idx, 0u, 0u, false,
+                          toff, static_cast<uint32_t>(tag.bytes.size()), tarena, false);
+        TapeValueSink inner(st_, idx);
+        if (!parse_inner(inner, err)) return false;
+        st_.close_container_raw(idx);
+        return true;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool on_unit_variant(const StringToken& tag, size_t, Error&) {
+        const uint32_t idx = st_.open_container_raw(NodeKind::Tagged, parent_, koff_, klen_, karena_);
+        uint32_t toff = 0;
+        bool tarena = false;
+        resolve_span(st_, tag.bytes, tag.origin, toff, tarena);
+        st_.emit_leaf_raw(NodeKind::Symbol, idx, 0u, 0u, false,
+                          toff, static_cast<uint32_t>(tag.bytes.size()), tarena, false);
+        st_.close_container_raw(idx);
+        return true;
+    }
+
+    template <typename BodyFn>
+    [[nodiscard]] VELORI_AINLINE bool enter_record(const StringToken& name, size_t, BodyFn&& body, Error& err) {
+        uint32_t rkoff = 0;
+        bool rkarena = false;
+        resolve_span(st_, name.bytes, name.origin, rkoff, rkarena);
+        const uint32_t idx = st_.open_container_raw(
+            NodeKind::RecordNode, parent_, rkoff, static_cast<uint32_t>(name.bytes.size()), rkarena);
+        RecordScope scope{st_, idx};
         if (!body(scope, err)) return false;
         st_.close_container_raw(idx);
         return true;
@@ -390,14 +579,90 @@ public:
     constexpr DirectSink(RawT& target, bool forbid_views) noexcept
         : out_(serde::detail::unwrap_all(target)), forbid_views_(forbid_views) {}
 
+    [[nodiscard]] VELORI_AINLINE std::string* direct_string_ptr() noexcept {
+        if constexpr (std::same_as<Clean, std::string>) return &out_;
+        else return nullptr;
+    }
+
+    [[nodiscard]] constexpr uint32_t next_node_index() const noexcept { return 0u; }
+
     [[nodiscard]] VELORI_AINLINE bool on_null(size_t off, Error& err) {
         if constexpr (reflect::is_optional_v<Clean>) {
             out_.reset();
+            return true;
+        } else if constexpr (std::same_as<Clean, UndefinedVal>) {
+            out_ = UndefinedVal{};
             return true;
         } else {
             err = Error{ErrorCode::TypeMismatch, off, "unexpected null for non-optional field"};
             return false;
         }
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool on_undefined(size_t off, Error& err) {
+        if constexpr (std::same_as<Clean, UndefinedVal>) {
+            out_ = UndefinedVal{};
+            return true;
+        } else if constexpr (reflect::is_optional_v<Clean>) {
+            out_.reset();
+            return true;
+        } else {
+            err = Error{ErrorCode::TypeMismatch, off, "unexpected undefined for target field"};
+            return false;
+        }
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool on_decimal(const StringToken& tok, Error& err) {
+        if constexpr (reflect::is_optional_v<Clean>) {
+            if (!out_.has_value()) out_.emplace();
+            DirectSink<typename Clean::value_type> sub(*out_, forbid_views_);
+            return sub.on_decimal(tok, err);
+        } else if constexpr (std::same_as<Clean, Decimal>) {
+            out_.digits.assign(tok.bytes.data(), tok.bytes.size());
+            return true;
+        } else if constexpr (std::same_as<Clean, std::string> || std::same_as<Clean, std::string_view>) {
+            return on_string(tok, err);
+        } else if constexpr (std::is_arithmetic_v<Clean> && !std::same_as<Clean, bool>) {
+            return serde::detail::decode_strict_number(tok.bytes, tok.offset, out_, err);
+        } else {
+            err = Error{ErrorCode::TypeMismatch, tok.offset, "expected decimal/string/numeric target"};
+            return false;
+        }
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool on_symbol(const StringToken& tok, Error& err) {
+        if constexpr (reflect::is_optional_v<Clean>) {
+            if (tok.bytes == "None" || tok.bytes == "nil") { out_.reset(); return true; }
+            if (!out_.has_value()) out_.emplace();
+            DirectSink<typename Clean::value_type> sub(*out_, forbid_views_);
+            return sub.on_symbol(tok, err);
+        } else if constexpr (std::same_as<Clean, Symbol>) {
+            out_.name.assign(tok.bytes.data(), tok.bytes.size());
+            return true;
+        } else if constexpr (reflect::is_tagged_v<Clean>) {
+            out_.tag.assign(tok.bytes.data(), tok.bytes.size());
+            return true;
+        } else {
+            return on_string(tok, err);
+        }
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool on_keyword(const StringToken& tok, Error& err) {
+        if constexpr (reflect::is_optional_v<Clean>) {
+            if (!out_.has_value()) out_.emplace();
+            DirectSink<typename Clean::value_type> sub(*out_, forbid_views_);
+            return sub.on_keyword(tok, err);
+        } else if constexpr (std::same_as<Clean, Keyword>) {
+            out_.name.assign(tok.bytes.data(), tok.bytes.size());
+            return true;
+        } else {
+            return on_string(tok, err);
+        }
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool on_ref(uint32_t, size_t off, Error& err) {
+        err = Error{ErrorCode::TypeMismatch, off, "DAG ref requires Document or Direct resolver"};
+        return false;
     }
 
     [[nodiscard]] VELORI_AINLINE bool on_bool(bool v, size_t off, Error& err) {
@@ -483,6 +748,19 @@ public:
         }
     }
 
+    [[nodiscard]] VELORI_AINLINE bool on_borrowed_string(const char* ptr, size_t len, size_t off, Error& err) {
+        if constexpr (std::same_as<Clean, std::string_view>) {
+            if (len > 0u && forbid_views_) [[unlikely]] {
+                err = Error{ErrorCode::UnbufferedEscapeInView, off, "borrowed string_view requires persistent input"};
+                return false;
+            }
+            out_ = len == 0u ? std::string_view{} : std::string_view(ptr, len);
+            return true;
+        } else {
+            return on_string(StringToken{std::string_view(ptr, len), StringOrigin::InputBorrowed, off}, err);
+        }
+    }
+
     [[nodiscard]] VELORI_AINLINE bool on_string(const StringToken& tok, Error& err) {
         if constexpr (reflect::is_optional_v<Clean>) {
             if (!out_.has_value()) out_.emplace();
@@ -497,7 +775,26 @@ public:
             out_ = tok.bytes.empty() ? std::string_view{} : tok.bytes;
             return true;
         } else if constexpr (std::same_as<Clean, std::string>) {
-            out_.assign(tok.bytes.data(), tok.bytes.size());
+            const size_t n = tok.bytes.size();
+            if (out_.size() == n) [[likely]] {
+                char* dst = out_.data();
+                const char* src = tok.bytes.data();
+                if (n >= 8u && n <= 16u) [[likely]] {
+                    std::memcpy(dst, src, 8u);
+                    std::memcpy(dst + n - 8u, src + n - 8u, 8u);
+                    return true;
+                }
+                if (n > 16u && n <= 64u) [[likely]] {
+                    std::memcpy(dst, src, 16u);
+                    if (n > 32u) std::memcpy(dst + 16u, src + 16u, 16u);
+                    if (n > 48u) std::memcpy(dst + 32u, src + 32u, 16u);
+                    std::memcpy(dst + n - 16u, src + n - 16u, 16u);
+                    return true;
+                }
+                if (n > 0u) std::memcpy(dst, src, n);
+                return true;
+            }
+            out_.assign(tok.bytes.data(), n);
             return true;
         } else if constexpr (reflect::is_byte_span_v<Clean>) {
             if (!tok.bytes.empty() && (forbid_views_ || tok.origin != StringOrigin::InputBorrowed)) [[unlikely]] {
@@ -590,6 +887,19 @@ public:
             if (!out_.has_value()) out_.emplace();
             DirectSink<typename Clean::value_type> sub(*out_, forbid_views_);
             return sub.enter_array(size_hint, off, std::forward<BodyFn>(body), err);
+        } else if constexpr (reflect::is_tuple_like_v<Clean>) {
+            size_t idx = 0;
+            TupleScope<Clean> scope{out_, idx, forbid_views_};
+            if (!body(scope, err)) return false;
+            if (idx != std::tuple_size_v<Clean>) [[unlikely]] {
+                err = Error{ErrorCode::TypeMismatch, off, "tuple arity mismatch"};
+                return false;
+            }
+            return true;
+        } else if constexpr (reflect::SetContainerLike<Clean>) {
+            out_.clear();
+            SetScope<Clean> scope{out_, forbid_views_};
+            return body(scope, err);
         } else if constexpr (reflect::is_std_array_v<Clean>) {
             size_t idx = 0;
             FixedArrScope<Clean> scope{out_, idx, forbid_views_};
@@ -610,10 +920,9 @@ public:
                 if constexpr (requires { out_.reserve(size_t{}); }) {
                     if (size_hint > out_.capacity() && size_hint <= 65536u) out_.reserve(size_hint);
                 }
-                size_t idx = 0;
-                ReuseSeqScope<Clean> scope{out_, idx, forbid_views_};
+                ReuseSeqScope<Clean> scope{out_, 0u, forbid_views_};
                 if (!body(scope, err)) return false;
-                if (out_.size() > idx) out_.resize(idx);
+                if (out_.size() > scope.idx) out_.resize(scope.idx);
                 return true;
             } else {
                 out_.clear();
@@ -633,8 +942,37 @@ public:
             DirectSink<typename Clean::value_type> sub(*out_, forbid_views_);
             return sub.template enter_object<Merge>(0u, off, std::forward<BodyFn>(body), err);
         } else if constexpr (reflect::StringMapLike<Clean>) {
-            if constexpr (!Merge) out_.clear();
+            if constexpr (!Merge) {
+                if (out_.size() == 1u) [[likely]] {
+                    MapScopeReuseOne<Clean> scope{out_, forbid_views_, false};
+                    if (!body(scope, err)) return false;
+                    if (!scope.matched_sole) out_.clear();
+                    return true;
+                }
+                if constexpr (std::same_as<typename Clean::mapped_type, std::string_view> &&
+                              requires { out_.try_emplace(typename Clean::key_type{}); out_.erase(out_.begin()); }) {
+                    if (!out_.empty()) [[likely]] {
+                        char unvisited_tag = 0;
+                        const size_t init_sz = out_.size();
+                        for (auto& kv : out_) kv.second = std::string_view(&unvisited_tag, 0u);
+                        MapScopeReuseSv<Clean> scope{out_, &unvisited_tag, 0u, forbid_views_};
+                        if (!body(scope, err)) return false;
+                        if (scope.reused_count != init_sz) [[unlikely]] {
+                            for (auto it = out_.begin(); it != out_.end(); ) {
+                                if (it->second.data() == &unvisited_tag) it = out_.erase(it);
+                                else ++it;
+                            }
+                        }
+                        return true;
+                    }
+                }
+                out_.clear();
+            }
             MapScope<Clean, Merge> scope{out_, forbid_views_};
+            return body(scope, err);
+        } else if constexpr (reflect::StringMultiMapLike<Clean>) {
+            if constexpr (!Merge) out_.clear();
+            MultiMapScope<Clean> scope{out_, forbid_views_};
             return body(scope, err);
         } else if constexpr (reflect::ReflectableAggregate<Clean>) {
             StructScope<Clean, Merge> scope{out_, forbid_views_};
@@ -643,6 +981,76 @@ public:
             return true;
         } else {
             err = Error{ErrorCode::TypeMismatch, off, "expected struct or map target for object"};
+            return false;
+        }
+    }
+
+    template <typename BodyFn>
+    [[nodiscard]] VELORI_AINLINE bool enter_set(size_t size_hint, size_t off, BodyFn&& body, Error& err) {
+        return enter_array(size_hint, off, std::forward<BodyFn>(body), err);
+    }
+
+    template <typename BodyFn>
+    [[nodiscard]] VELORI_AINLINE bool enter_tuple(size_t size_hint, size_t off, BodyFn&& body, Error& err) {
+        return enter_array(size_hint, off, std::forward<BodyFn>(body), err);
+    }
+
+    template <typename ValueFn>
+    [[nodiscard]] VELORI_AINLINE bool enter_tagged(const StringToken& tag, size_t off, ValueFn&& parse_inner, Error& err) {
+        if constexpr (reflect::is_tagged_v<Clean>) {
+            out_.tag.assign(tag.bytes.data(), tag.bytes.size());
+            DirectSink<typename Clean::value_type> sub(out_.value, forbid_views_);
+            return parse_inner(sub, err);
+        } else if constexpr (reflect::is_optional_v<Clean>) {
+            if (tag.bytes == "None") {
+                out_.reset();
+                return true;
+            }
+            if (!out_.has_value()) out_.emplace();
+            DirectSink<typename Clean::value_type> sub(*out_, forbid_views_);
+            return parse_inner(sub, err);
+        } else {
+            (void)off;
+            return parse_inner(*this, err);
+        }
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool on_unit_variant(const StringToken& tag, size_t off, Error& err) {
+        if constexpr (reflect::is_tagged_v<Clean>) {
+            out_.tag.assign(tag.bytes.data(), tag.bytes.size());
+            out_.value = typename Clean::value_type{};
+            return true;
+        } else if constexpr (reflect::is_optional_v<Clean>) {
+            if (tag.bytes == "None") { out_.reset(); return true; }
+            if (!out_.has_value()) out_.emplace();
+            DirectSink<typename Clean::value_type> sub(*out_, forbid_views_);
+            return sub.on_symbol(tag, err);
+        } else {
+            return on_symbol(tag, err);
+        }
+    }
+
+    template <typename BodyFn>
+    [[nodiscard]] VELORI_AINLINE bool enter_record(const StringToken& name, size_t off, BodyFn&& body, Error& err) {
+        if constexpr (reflect::is_optional_v<Clean>) {
+            if (!out_.has_value()) out_.emplace();
+            DirectSink<typename Clean::value_type> sub(*out_, forbid_views_);
+            return sub.enter_record(name, off, std::forward<BodyFn>(body), err);
+        } else if constexpr (reflect::is_record_v<Clean>) {
+            out_.name.assign(name.bytes.data(), name.bytes.size());
+            out_.args.clear();
+            out_.props.clear();
+            out_.children.clear();
+            out_.has_block = false;
+            RecordModelScope<Clean> scope{out_, forbid_views_};
+            return body(scope, err);
+        } else if constexpr (reflect::ReflectableAggregate<Clean>) {
+            StructRecordAdapter<Clean> scope{out_, forbid_views_};
+            if (!body(scope, err)) return false;
+            scope.inner.finalize_omitted_fields();
+            return true;
+        } else {
+            err = Error{ErrorCode::TypeMismatch, off, "expected Record or struct target"};
             return false;
         }
     }
@@ -669,9 +1077,136 @@ public:
     }
 
 private:
+    template <typename AggT, bool Merge>
+    struct StructScope;
+
+    template <typename TupT>
+    struct TupleScope {
+        static constexpr bool kIsContiguousArithScope = false;
+        static constexpr bool kIsNestedArithVecScope = false;
+        static constexpr bool kIsReflectableStructSeqScope = false;
+        TupT& tup;
+        size_t& idx;
+        bool forbid_views;
+        template <typename ElemFn>
+        [[nodiscard]] VELORI_AINLINE bool next_element(ElemFn&& fn, Error& e) {
+            constexpr size_t N = std::tuple_size_v<TupT>;
+            if (idx >= N) [[unlikely]] {
+                e = Error{ErrorCode::TypeMismatch, 0, "tuple arity exceeded"};
+                return false;
+            }
+            bool ok = false;
+            [&]<size_t... Is>(std::index_sequence<Is...>) {
+                (void)((idx == Is ? (ok = [&]() {
+                    DirectSink<std::tuple_element_t<Is, TupT>> esink(std::get<Is>(tup), forbid_views);
+                    return fn(esink, e);
+                }(), true) : false) || ...);
+            }(std::make_index_sequence<N>{});
+            ++idx;
+            return ok;
+        }
+    };
+
+    template <typename SetT>
+    struct SetScope {
+        static constexpr bool kIsContiguousArithScope = false;
+        static constexpr bool kIsNestedArithVecScope = false;
+        static constexpr bool kIsReflectableStructSeqScope = false;
+        SetT& set;
+        bool forbid_views;
+        template <typename ElemFn>
+        [[nodiscard]] VELORI_AINLINE bool next_element(ElemFn&& fn, Error& e) {
+            typename SetT::value_type item{};
+            DirectSink<typename SetT::value_type> esink(item, forbid_views);
+            if (!fn(esink, e)) return false;
+            set.insert(std::move(item));
+            return true;
+        }
+    };
+
+    template <typename MultiMapT>
+    struct MultiMapScope {
+        static constexpr bool kIsStructScope = false;
+        MultiMapT& map;
+        bool forbid_views;
+        template <typename ValueFn>
+        [[nodiscard]] VELORI_AINLINE bool field(const StringToken& key, ValueFn&& fn, Error& err) {
+            return on_key(key, fn, [&](Error& se) { ValidateSink vs{}; return fn(vs, se); }, err);
+        }
+        template <typename ValueFn, typename SkipFn>
+        [[nodiscard]] VELORI_AINLINE bool on_key(
+            const StringToken& key, ValueFn&& parse_val, SkipFn&&, Error& e) {
+            using KeyT = typename MultiMapT::key_type;
+            using ValT = typename MultiMapT::mapped_type;
+            if constexpr (std::same_as<KeyT, std::string_view>) {
+                if (!key.bytes.empty() && (forbid_views || key.origin != StringOrigin::InputBorrowed)) [[unlikely]] {
+                    e = Error{ErrorCode::UnbufferedEscapeInView, key.offset,
+                              "multimap key string_view requires a retained Document"};
+                    return false;
+                }
+            }
+            ValT val{};
+            DirectSink<ValT> vsink(val, forbid_views);
+            if (!parse_val(vsink, e)) return false;
+            map.emplace(KeyT(key.bytes.empty() ? std::string_view{} : key.bytes), std::move(val));
+            return true;
+        }
+    };
+
+    template <typename RecT>
+    struct RecordModelScope {
+        RecT& rec;
+        bool forbid_views;
+        template <typename ElemFn>
+        [[nodiscard]] bool next_arg(ElemFn&& fn, Error& e) {
+            rec.args.emplace_back();
+            DirectSink<typename RecT::arg_type> asink(rec.args.back(), forbid_views);
+            if (!fn(asink, e)) { rec.args.pop_back(); return false; }
+            return true;
+        }
+        template <typename ValueFn, typename SkipFn>
+        [[nodiscard]] bool on_prop(const StringToken& key, ValueFn&& fn, SkipFn&&, Error& e) {
+            typename RecT::prop_type pval{};
+            DirectSink<typename RecT::prop_type> psink(pval, forbid_views);
+            if (!fn(psink, e)) return false;
+            rec.props.emplace_back(std::string(key.bytes), std::move(pval));
+            return true;
+        }
+        template <typename BlockFn>
+        [[nodiscard]] bool enter_block(BlockFn&& fn, Error& e) {
+            rec.has_block = true;
+            ReuseSeqScope<std::vector<RecT>> blk{rec.children, 0u, forbid_views};
+            if (!fn(blk, e)) return false;
+            if (rec.children.size() > blk.idx) rec.children.resize(blk.idx);
+            return true;
+        }
+    };
+
+    template <typename AggT>
+    struct StructRecordAdapter {
+        StructScope<AggT, false> inner;
+        StructRecordAdapter(AggT& o, bool fv) noexcept : inner{o, fv} {}
+        template <typename ElemFn>
+        [[nodiscard]] bool next_arg(ElemFn&& fn, Error& e) {
+            ValidateSink ignore{};
+            return fn(ignore, e);
+        }
+        template <typename ValueFn, typename SkipFn>
+        [[nodiscard]] bool on_prop(const StringToken& key, ValueFn&& fn, SkipFn&& skip, Error& e) {
+            return inner.on_key(key, std::forward<ValueFn>(fn), std::forward<SkipFn>(skip), e);
+        }
+        template <typename BlockFn>
+        [[nodiscard]] bool enter_block(BlockFn&& fn, Error& e) {
+            ValidateSink::ArrayScope ignore{};
+            return fn(ignore, e);
+        }
+    };
+
     template <typename ArrT>
     struct FixedArrScope {
         static constexpr bool kIsContiguousArithScope = false;
+        static constexpr bool kIsNestedArithVecScope = false;
+        static constexpr bool kIsReflectableStructSeqScope = false;
         ArrT& arr;
         size_t& idx;
         bool forbid_views;
@@ -691,9 +1226,19 @@ private:
         using elem_type = typename SeqT::value_type;
         static constexpr bool kIsContiguousArithScope =
             std::is_arithmetic_v<elem_type> && !std::same_as<elem_type, bool>;
+        static constexpr bool kIsReflectableStructSeqScope =
+            reflect::ReflectableAggregate<elem_type>;
+        static constexpr bool kIsNestedArithVecScope = []() consteval {
+            if constexpr (reflect::SequenceContainerLike<elem_type> && !reflect::is_byte_vector_v<elem_type>) {
+                using inner_t = typename elem_type::value_type;
+                return std::is_arithmetic_v<inner_t> && !std::same_as<inner_t, bool> &&
+                       requires(elem_type& v) { v.resize(size_t{}); v.push_back(inner_t{}); v[size_t{}]; };
+            }
+            return false;
+        }();
 
         SeqT& seq;
-        size_t& idx;
+        size_t idx = 0;
         bool forbid_views;
 
         template <typename ParseElemFn>
@@ -730,6 +1275,8 @@ private:
     template <typename SeqT>
     struct SeqScope {
         static constexpr bool kIsContiguousArithScope = false;
+        static constexpr bool kIsNestedArithVecScope = false;
+        static constexpr bool kIsReflectableStructSeqScope = false;
         SeqT& seq;
         bool forbid_views;
         template <typename ElemFn>
@@ -742,12 +1289,103 @@ private:
         }
     };
 
+    template <typename MapT>
+    struct MapScopeReuseOne {
+        static constexpr bool kIsStructScope = false;
+        MapT& map;
+        bool forbid_views;
+        bool matched_sole = false;
+
+        template <typename ValueFn>
+        [[nodiscard]] VELORI_AINLINE bool field(const StringToken& key, ValueFn&& fn, Error& err) {
+            return on_key(key, fn, [&](Error& se) { ValidateSink vs{}; return fn(vs, se); }, err);
+        }
+        template <typename ValueFn, typename SkipFn>
+        [[nodiscard]] VELORI_AINLINE bool on_key(
+            const StringToken& key, ValueFn&& parse_val, SkipFn&& skip_fn, Error& e) {
+            using KeyT = typename MapT::key_type;
+            using ValT = typename MapT::mapped_type;
+            if constexpr (std::same_as<KeyT, std::string_view>) {
+                if (!key.bytes.empty() && (forbid_views || key.origin != StringOrigin::InputBorrowed)) [[unlikely]] {
+                    e = Error{ErrorCode::UnbufferedEscapeInView, key.offset,
+                              "map key string_view requires a retained Document"};
+                    return false;
+                }
+            }
+            const std::string_view ksv = key.bytes.empty() ? std::string_view{} : key.bytes;
+            if (!matched_sole) [[likely]] {
+                auto it = map.begin();
+                if (std::string_view(it->first) == ksv) [[likely]] {
+                    matched_sole = true;
+                    DirectSink<ValT> val_sink(it->second, forbid_views);
+                    return parse_val(val_sink, e);
+                }
+                map.clear();
+                matched_sole = true;
+            }
+            MapScope<MapT, false> fallback{map, forbid_views};
+            return fallback.on_key(key, std::forward<ValueFn>(parse_val), std::forward<SkipFn>(skip_fn), e);
+        }
+
+        template <typename UnescapeFn, typename ValueFn>
+        [[nodiscard]] bool on_escaped_key(
+            size_t open_off, size_t max_len, UnescapeFn&& unescape_fn, ValueFn&& parse_val, Error& e) {
+            if (!matched_sole) { map.clear(); matched_sole = true; }
+            MapScope<MapT, false> fallback{map, forbid_views};
+            return fallback.on_escaped_key(open_off, max_len, std::forward<UnescapeFn>(unescape_fn), std::forward<ValueFn>(parse_val), e);
+        }
+    };
+
+    template <typename MapT>
+    struct MapScopeReuseSv {
+        static constexpr bool kIsStructScope = false;
+        MapT& map;
+        const char* unvisited_tag;
+        size_t reused_count = 0;
+        bool forbid_views;
+
+        template <typename ValueFn>
+        [[nodiscard]] VELORI_AINLINE bool field(const StringToken& key, ValueFn&& fn, Error& err) {
+            return on_key(key, fn, [&](Error& se) { ValidateSink vs{}; return fn(vs, se); }, err);
+        }
+        template <typename ValueFn, typename SkipFn>
+        [[nodiscard]] VELORI_AINLINE bool on_key(
+            const StringToken& key, ValueFn&& parse_val, SkipFn&&, Error& e) {
+            using KeyT = typename MapT::key_type;
+            if constexpr (std::same_as<KeyT, std::string_view>) {
+                if (!key.bytes.empty() && (forbid_views || key.origin != StringOrigin::InputBorrowed)) [[unlikely]] {
+                    e = Error{ErrorCode::UnbufferedEscapeInView, key.offset,
+                              "map key string_view requires a retained Document"};
+                    return false;
+                }
+            }
+            const KeyT kobj(key.bytes.empty() ? std::string_view{} : key.bytes);
+            auto [it, inserted] = map.try_emplace(kobj);
+            if (!inserted && it->second.data() == unvisited_tag) [[likely]] {
+                ++reused_count;
+            }
+            DirectSink<std::string_view> val_sink(it->second, forbid_views);
+            return parse_val(val_sink, e);
+        }
+
+        template <typename UnescapeFn, typename ValueFn>
+        [[nodiscard]] bool on_escaped_key(
+            size_t open_off, size_t max_len, UnescapeFn&& unescape_fn, ValueFn&& parse_val, Error& e) {
+            MapScope<MapT, true> fallback{map, forbid_views};
+            return fallback.on_escaped_key(open_off, max_len, std::forward<UnescapeFn>(unescape_fn), std::forward<ValueFn>(parse_val), e);
+        }
+    };
+
     template <typename MapT, bool Merge>
     struct MapScope {
         static constexpr bool kIsStructScope = false;
         MapT& map;
         bool forbid_views;
 
+        template <typename ValueFn>
+        [[nodiscard]] VELORI_AINLINE bool field(const StringToken& key, ValueFn&& fn, Error& err) {
+            return on_key(key, fn, [&](Error& se) { ValidateSink vs{}; return fn(vs, se); }, err);
+        }
         template <typename ValueFn, typename SkipFn>
         [[nodiscard]] VELORI_AINLINE bool on_key(
             const StringToken& key, ValueFn&& parse_val, SkipFn&&, Error& e) {
@@ -848,11 +1486,13 @@ private:
                         constexpr auto& plain_ent = FirstKeys::kEntries[I];
                         status = match_key.template operator()<K, I, ent, plain_ent>(e);
                         if (status != OrderedFieldStep::Matched) [[unlikely]] {
+                            for (size_t prev = 0; prev < K; ++prev) {
+                                if (kPerm[prev] < 64u) seen_mask |= (uint64_t{1} << kPerm[prev]);
+                            }
                             expected_idx = K;
                             ordered = false;
                             return false;
                         }
-                        if constexpr (I < 64u) seen_mask |= (uint64_t{1} << I);
                         DirectSink<std::remove_reference_t<decltype(std::get<I>(refs))>> fsink(
                             std::get<I>(refs), forbid_views);
                         if (!parse_val(fsink, e)) [[unlikely]] {
@@ -861,13 +1501,19 @@ private:
                         }
                         return true;
                     };
-                    (void)(step_k.template operator()<Ks>() && ...);
+                    if ((step_k.template operator()<Ks>() && ...)) [[likely]] {
+                        seen_mask = kAllMask;
+                    }
                 }(std::make_index_sequence<N>{});
 
                 return status;
             }
         }
 
+        template <typename ValueFn>
+        [[nodiscard]] VELORI_AINLINE bool field(const StringToken& key, ValueFn&& fn, Error& err) {
+            return on_key(key, fn, [&](Error& se) { ValidateSink vs{}; return fn(vs, se); }, err);
+        }
         template <typename ValueFn, typename SkipFn>
         [[nodiscard]] VELORI_AINLINE bool on_key(
             const StringToken& key, ValueFn&& parse_val, SkipFn&& skip_val, Error& e) {
@@ -1066,7 +1712,82 @@ void emit_reflected(velori::detail::ByteSink& sink, const T& raw_val) {
 
     if constexpr (reflect::is_optional_v<Clean>) {
         if (val.has_value()) emit_reflected<Emitter>(sink, *val);
+        else {
+            if constexpr (requires { Emitter::emit_optional_none(sink); }) Emitter::emit_optional_none(sink);
+            else Emitter::emit_null(sink);
+        }
+    } else if constexpr (std::same_as<Clean, UndefinedVal>) {
+        if constexpr (requires { Emitter::emit_undefined(sink); }) Emitter::emit_undefined(sink);
         else Emitter::emit_null(sink);
+    } else if constexpr (std::same_as<Clean, Decimal>) {
+        if constexpr (requires { Emitter::emit_decimal(sink, std::string_view{}); }) Emitter::emit_decimal(sink, val.digits);
+        else Emitter::emit_string(sink, val.digits);
+    } else if constexpr (std::same_as<Clean, Symbol>) {
+        if constexpr (requires { Emitter::emit_symbol(sink, std::string_view{}); }) Emitter::emit_symbol(sink, val.name);
+        else Emitter::emit_string(sink, val.name);
+    } else if constexpr (std::same_as<Clean, Keyword>) {
+        if constexpr (requires { Emitter::emit_keyword(sink, std::string_view{}); }) Emitter::emit_keyword(sink, val.name);
+        else Emitter::emit_string(sink, val.name);
+    } else if constexpr (reflect::is_tagged_v<Clean>) {
+        if constexpr (requires { Emitter::begin_tagged(sink, std::string_view{}); Emitter::end_tagged(sink); }) {
+            Emitter::begin_tagged(sink, val.tag);
+            emit_reflected<Emitter>(sink, val.value);
+            Emitter::end_tagged(sink);
+        } else {
+            emit_reflected<Emitter>(sink, val.value);
+        }
+    } else if constexpr (reflect::is_record_v<Clean>) {
+        if constexpr (requires { Emitter::emit_record_value(sink, val); }) {
+            Emitter::emit_record_value(sink, val);
+        } else {
+            Emitter::begin_object(sink, val.props.size());
+            for (size_t i = 0; i < val.props.size(); ++i) {
+                Emitter::emit_key(sink, val.props[i].first, i);
+                emit_reflected<Emitter>(sink, val.props[i].second);
+            }
+            Emitter::end_object(sink);
+        }
+    } else if constexpr (reflect::is_tuple_like_v<Clean>) {
+        constexpr size_t N = std::tuple_size_v<Clean>;
+        if constexpr (requires { Emitter::begin_tuple(sink, N); Emitter::end_tuple(sink); }) {
+            Emitter::begin_tuple(sink, N);
+            [&]<size_t... Is>(std::index_sequence<Is...>) {
+                ((Emitter::before_element(sink, Is), emit_reflected<Emitter>(sink, std::get<Is>(val))), ...);
+            }(std::make_index_sequence<N>{});
+            Emitter::end_tuple(sink);
+        } else {
+            Emitter::begin_array(sink, N);
+            [&]<size_t... Is>(std::index_sequence<Is...>) {
+                ((Emitter::before_element(sink, Is), emit_reflected<Emitter>(sink, std::get<Is>(val))), ...);
+            }(std::make_index_sequence<N>{});
+            Emitter::end_array(sink);
+        }
+    } else if constexpr (reflect::SetContainerLike<Clean>) {
+        if constexpr (requires { Emitter::begin_set(sink, val.size()); Emitter::end_set(sink); }) {
+            Emitter::begin_set(sink, val.size());
+            size_t idx = 0;
+            for (const auto& item : val) {
+                Emitter::before_element(sink, idx++);
+                emit_reflected<Emitter>(sink, item);
+            }
+            Emitter::end_set(sink);
+        } else {
+            Emitter::begin_array(sink, val.size());
+            size_t idx = 0;
+            for (const auto& item : val) {
+                Emitter::before_element(sink, idx++);
+                emit_reflected<Emitter>(sink, item);
+            }
+            Emitter::end_array(sink);
+        }
+    } else if constexpr (reflect::StringMultiMapLike<Clean>) {
+        Emitter::begin_object(sink, val.size());
+        size_t idx = 0;
+        for (const auto& [k, v] : val) {
+            Emitter::emit_key(sink, std::string_view(k), idx++);
+            emit_reflected<Emitter>(sink, v);
+        }
+        Emitter::end_object(sink);
     } else if constexpr (std::same_as<Clean, bool>) {
         Emitter::emit_bool(sink, val);
     } else if constexpr (reflect::is_byte_span_v<Clean>) {
@@ -1263,9 +1984,98 @@ void emit_reflected(velori::detail::ByteSink& sink, const T& raw_val) {
 }
 
 template <typename Emitter>
-void emit_dom_node(velori::detail::ByteSink& sink, Node n) {
+void emit_dom_node(velori::detail::ByteSink& sink, Node raw_n) {
+    Node n = raw_n.is_ref() ? raw_n.deref() : raw_n;
     if (!n || n.is_null()) { Emitter::emit_null(sink); return; }
     switch (n.kind()) {
+        case NodeKind::Undefined:
+            if constexpr (requires { Emitter::emit_undefined(sink); }) Emitter::emit_undefined(sink);
+            else Emitter::emit_null(sink);
+            break;
+        case NodeKind::Bytes:
+            Emitter::emit_bytes(sink, n.as_bytes());
+            break;
+        case NodeKind::Decimal:
+            if constexpr (requires { Emitter::emit_decimal(sink, std::string_view{}); }) Emitter::emit_decimal(sink, n.text());
+            else Emitter::emit_string(sink, n.text());
+            break;
+        case NodeKind::Symbol:
+            if constexpr (requires { Emitter::emit_symbol(sink, std::string_view{}); }) Emitter::emit_symbol(sink, n.text());
+            else Emitter::emit_string(sink, n.text());
+            break;
+        case NodeKind::Keyword:
+            if constexpr (requires { Emitter::emit_keyword(sink, std::string_view{}); }) Emitter::emit_keyword(sink, n.text());
+            else Emitter::emit_string(sink, n.text());
+            break;
+        case NodeKind::Set: {
+            if constexpr (requires { Emitter::begin_set(sink, size_t{}); Emitter::end_set(sink); }) {
+                Emitter::begin_set(sink, n.size());
+                size_t idx = 0;
+                for (Node c = n.first_child(); c; c = c.next_sibling()) {
+                    Emitter::before_element(sink, idx++);
+                    emit_dom_node<Emitter>(sink, c);
+                }
+                Emitter::end_set(sink);
+            } else {
+                Emitter::begin_array(sink, n.size());
+                size_t idx = 0;
+                for (Node c = n.first_child(); c; c = c.next_sibling()) {
+                    Emitter::before_element(sink, idx++);
+                    emit_dom_node<Emitter>(sink, c);
+                }
+                Emitter::end_array(sink);
+            }
+            break;
+        }
+        case NodeKind::Tuple: {
+            if constexpr (requires { Emitter::begin_tuple(sink, size_t{}); Emitter::end_tuple(sink); }) {
+                Emitter::begin_tuple(sink, n.size());
+                size_t idx = 0;
+                for (Node c = n.first_child(); c; c = c.next_sibling()) {
+                    Emitter::before_element(sink, idx++);
+                    emit_dom_node<Emitter>(sink, c);
+                }
+                Emitter::end_tuple(sink);
+            } else {
+                Emitter::begin_array(sink, n.size());
+                size_t idx = 0;
+                for (Node c = n.first_child(); c; c = c.next_sibling()) {
+                    Emitter::before_element(sink, idx++);
+                    emit_dom_node<Emitter>(sink, c);
+                }
+                Emitter::end_array(sink);
+            }
+            break;
+        }
+        case NodeKind::Tagged: {
+            if constexpr (requires { Emitter::emit_tagged_dom(sink, n); }) {
+                Emitter::emit_tagged_dom(sink, n);
+            } else if constexpr (requires { Emitter::begin_tagged(sink, std::string_view{}); Emitter::end_tagged(sink); }) {
+                Emitter::begin_tagged(sink, n.tag());
+                if (Node v = n.tagged_value()) emit_dom_node<Emitter>(sink, v);
+                Emitter::end_tagged(sink);
+            } else if (Node v = n.tagged_value()) {
+                emit_dom_node<Emitter>(sink, v);
+            } else {
+                Emitter::emit_string(sink, n.tag());
+            }
+            break;
+        }
+        case NodeKind::RecordNode: {
+            if constexpr (requires { Emitter::emit_record_dom(sink, n); }) {
+                Emitter::emit_record_dom(sink, n);
+            } else {
+                Emitter::begin_object(sink, n.props_count());
+                size_t idx = 0;
+                for (Node c = n.first_child(); c; c = c.next_sibling()) {
+                    if (c.name().empty() || c.name() == velori::detail::kRecordBlockKey) continue;
+                    Emitter::emit_key(sink, c.name(), idx++);
+                    emit_dom_node<Emitter>(sink, c);
+                }
+                Emitter::end_object(sink);
+            }
+            break;
+        }
         case NodeKind::Bool:  Emitter::emit_bool(sink, n.as<bool>()); break;
         case NodeKind::Int:
             if (const auto iv = n.try_as<int64_t>()) Emitter::emit_i64(sink, *iv);
@@ -1383,6 +2193,8 @@ template <typename Emitter>
 class TranscodeSink {
     struct StreamArrScope {
         static constexpr bool kIsContiguousArithScope = false;
+        static constexpr bool kIsNestedArithVecScope = false;
+        static constexpr bool kIsReflectableStructSeqScope = false;
         velori::detail::ByteSink& s;
         size_t& idx;
         template <typename ElemFn>
@@ -1394,6 +2206,8 @@ class TranscodeSink {
     };
     struct BufArrScope {
         static constexpr bool kIsContiguousArithScope = false;
+        static constexpr bool kIsNestedArithVecScope = false;
+        static constexpr bool kIsReflectableStructSeqScope = false;
         std::vector<std::string>& items;
         template <typename ElemFn>
         bool next_element(ElemFn&& fn, Error& e) {
@@ -1407,6 +2221,10 @@ class TranscodeSink {
     struct BufObjScope {
         static constexpr bool kIsStructScope = false;
         std::vector<std::pair<std::string, std::string>>& kvs;
+        template <typename ValueFn>
+        [[nodiscard]] VELORI_AINLINE bool field(const StringToken& key, ValueFn&& fn, Error& err) {
+            return on_key(key, fn, [&](Error& se) { ValidateSink vs{}; return fn(vs, se); }, err);
+        }
         template <typename ValueFn, typename SkipFn>
         bool on_key(const StringToken& k, ValueFn&& parse_val, SkipFn&&, Error& e) {
             velori::detail::ByteSink vsink(64u);
@@ -1428,10 +2246,42 @@ class TranscodeSink {
             return true;
         }
     };
+    struct BufRecScope {
+        std::vector<std::string> args;
+        std::vector<std::pair<std::string, std::string>> props;
+        std::vector<std::string> children;
+        bool has_block = false;
+        template <typename ElemFn>
+        bool next_arg(ElemFn&& fn, Error& e) {
+            velori::detail::ByteSink asink(32u);
+            TranscodeSink<Emitter> sub(asink);
+            if (!fn(sub, e)) return false;
+            args.push_back(asink.to_string());
+            return true;
+        }
+        template <typename ValueFn, typename SkipFn>
+        bool on_prop(const StringToken& k, ValueFn&& fn, SkipFn&&, Error& e) {
+            velori::detail::ByteSink psink(32u);
+            TranscodeSink<Emitter> sub(psink);
+            if (!fn(sub, e)) return false;
+            props.emplace_back(std::string(k.bytes), psink.to_string());
+            return true;
+        }
+        template <typename BlockFn>
+        bool enter_block(BlockFn&& fn, Error& e) {
+            has_block = true;
+            BufArrScope bscope{children};
+            return fn(bscope, e);
+        }
+    };
     struct StreamObjScope {
         static constexpr bool kIsStructScope = false;
         velori::detail::ByteSink& s;
         size_t& idx;
+        template <typename ValueFn>
+        [[nodiscard]] VELORI_AINLINE bool field(const StringToken& key, ValueFn&& fn, Error& err) {
+            return on_key(key, fn, [&](Error& se) { ValidateSink vs{}; return fn(vs, se); }, err);
+        }
         template <typename ValueFn, typename SkipFn>
         bool on_key(const StringToken& k, ValueFn&& parse_val, SkipFn&&, Error& e) {
             Emitter::emit_key(s, k.bytes, idx++);
@@ -1454,7 +2304,32 @@ public:
     using target_type = void;
     explicit constexpr TranscodeSink(velori::detail::ByteSink& out) noexcept : sink_(out) {}
 
+    [[nodiscard]] constexpr uint32_t next_node_index() const noexcept { return 0u; }
     [[nodiscard]] VELORI_AINLINE bool on_null(size_t, Error&) { Emitter::emit_null(sink_); return true; }
+    [[nodiscard]] VELORI_AINLINE bool on_undefined(size_t, Error&) {
+        if constexpr (requires { Emitter::emit_undefined(sink_); }) Emitter::emit_undefined(sink_);
+        else Emitter::emit_null(sink_);
+        return true;
+    }
+    [[nodiscard]] VELORI_AINLINE bool on_decimal(const StringToken& tok, Error&) {
+        if constexpr (requires { Emitter::emit_decimal(sink_, std::string_view{}); }) Emitter::emit_decimal(sink_, tok.bytes);
+        else Emitter::emit_string(sink_, tok.bytes);
+        return true;
+    }
+    [[nodiscard]] VELORI_AINLINE bool on_symbol(const StringToken& tok, Error&) {
+        if constexpr (requires { Emitter::emit_symbol(sink_, std::string_view{}); }) Emitter::emit_symbol(sink_, tok.bytes);
+        else Emitter::emit_string(sink_, tok.bytes);
+        return true;
+    }
+    [[nodiscard]] VELORI_AINLINE bool on_keyword(const StringToken& tok, Error&) {
+        if constexpr (requires { Emitter::emit_keyword(sink_, std::string_view{}); }) Emitter::emit_keyword(sink_, tok.bytes);
+        else Emitter::emit_string(sink_, tok.bytes);
+        return true;
+    }
+    [[nodiscard]] VELORI_AINLINE bool on_ref(uint32_t, size_t off, Error& err) {
+        err = Error{ErrorCode::InvalidSyntax, off, "streaming transcode does not support DAG back-refs"};
+        return false;
+    }
     [[nodiscard]] VELORI_AINLINE bool on_bool(bool v, size_t, Error&) { Emitter::emit_bool(sink_, v); return true; }
     [[nodiscard]] VELORI_AINLINE bool on_i64(int64_t v, size_t, Error&) { Emitter::emit_i64(sink_, v); return true; }
     [[nodiscard]] VELORI_AINLINE bool on_u64(uint64_t v, size_t, Error&) { Emitter::emit_u64(sink_, v); return true; }
@@ -1560,6 +2435,66 @@ public:
             Emitter::end_object(sink_);
             return true;
         }
+    }
+
+    template <typename BodyFn>
+    [[nodiscard]] bool enter_set(size_t size_hint, size_t off, BodyFn&& body, Error& err) {
+        return enter_array(size_hint, off, std::forward<BodyFn>(body), err);
+    }
+    template <typename BodyFn>
+    [[nodiscard]] bool enter_tuple(size_t size_hint, size_t off, BodyFn&& body, Error& err) {
+        return enter_array(size_hint, off, std::forward<BodyFn>(body), err);
+    }
+    template <typename ValueFn>
+    [[nodiscard]] bool enter_tagged(const StringToken& tag, size_t, ValueFn&& parse_inner, Error& err) {
+        if constexpr (requires { Emitter::begin_tagged(sink_, std::string_view{}); Emitter::end_tagged(sink_); }) {
+            Emitter::begin_tagged(sink_, tag.bytes);
+            if (!parse_inner(*this, err)) return false;
+            Emitter::end_tagged(sink_);
+            return true;
+        }
+        return parse_inner(*this, err);
+    }
+    [[nodiscard]] bool on_unit_variant(const StringToken& tag, size_t off, Error& err) {
+        return on_symbol(tag, err);
+    }
+    template <typename BodyFn>
+    [[nodiscard]] bool enter_record(const StringToken& name, size_t, BodyFn&& body, Error& err) {
+        BufRecScope rscope{};
+        if (!body(rscope, err)) return false;
+        const size_t total_keys =
+            (!name.bytes.empty() ? 1u : 0u) + (!rscope.args.empty() ? 1u : 0u) +
+            rscope.props.size() + (rscope.has_block ? 1u : 0u);
+        Emitter::begin_object(sink_, total_keys);
+        size_t idx = 0;
+        if (!name.bytes.empty()) {
+            Emitter::emit_key(sink_, "$name", idx++);
+            Emitter::emit_string(sink_, name.bytes);
+        }
+        if (!rscope.args.empty()) {
+            Emitter::emit_key(sink_, "$args", idx++);
+            Emitter::begin_array(sink_, rscope.args.size());
+            for (size_t i = 0; i < rscope.args.size(); ++i) {
+                Emitter::before_element(sink_, i);
+                sink_.put_sv(rscope.args[i]);
+            }
+            Emitter::end_array(sink_);
+        }
+        for (const auto& [k, v] : rscope.props) {
+            Emitter::emit_key(sink_, k, idx++);
+            sink_.put_sv(v);
+        }
+        if (rscope.has_block) {
+            Emitter::emit_key(sink_, "$children", idx++);
+            Emitter::begin_array(sink_, rscope.children.size());
+            for (size_t i = 0; i < rscope.children.size(); ++i) {
+                Emitter::before_element(sink_, i);
+                sink_.put_sv(rscope.children[i]);
+            }
+            Emitter::end_array(sink_);
+        }
+        Emitter::end_object(sink_);
+        return true;
     }
 
 private:

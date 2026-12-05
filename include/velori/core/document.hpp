@@ -25,6 +25,7 @@
 #include <cstring>
 #include <optional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -57,7 +58,17 @@ public:
     [[nodiscard]] bool is_bool() const noexcept { return valid() && kind() == NodeKind::Bool; }
     [[nodiscard]] bool is_int() const noexcept { return valid() && kind() == NodeKind::Int; }
     [[nodiscard]] bool is_float() const noexcept { return valid() && kind() == NodeKind::Float; }
-    [[nodiscard]] bool is_number() const noexcept { return is_int() || is_float(); }
+    [[nodiscard]] bool is_decimal() const noexcept { return valid() && kind() == NodeKind::Decimal; }
+    [[nodiscard]] bool is_number() const noexcept { return is_int() || is_float() || is_decimal(); }
+    [[nodiscard]] bool is_bytes() const noexcept { return valid() && kind() == NodeKind::Bytes; }
+    [[nodiscard]] bool is_symbol() const noexcept { return valid() && kind() == NodeKind::Symbol; }
+    [[nodiscard]] bool is_keyword() const noexcept { return valid() && kind() == NodeKind::Keyword; }
+    [[nodiscard]] bool is_set() const noexcept { return valid() && kind() == NodeKind::Set; }
+    [[nodiscard]] bool is_tuple() const noexcept { return valid() && kind() == NodeKind::Tuple; }
+    [[nodiscard]] bool is_tagged() const noexcept { return valid() && kind() == NodeKind::Tagged; }
+    [[nodiscard]] bool is_record() const noexcept { return valid() && kind() == NodeKind::RecordNode; }
+    [[nodiscard]] bool is_ref() const noexcept { return valid() && kind() == NodeKind::Ref; }
+    [[nodiscard]] bool is_undefined() const noexcept { return valid() && kind() == NodeKind::Undefined; }
     [[nodiscard]] bool is_string() const noexcept {
         if (!valid()) return false;
         const NodeKind k = kind();
@@ -68,11 +79,7 @@ public:
         const NodeKind k = kind();
         return k == NodeKind::Text || k == NodeKind::CData;
     }
-    [[nodiscard]] bool is_container() const noexcept {
-        if (!valid()) return false;
-        const NodeKind k = kind();
-        return k == NodeKind::Element || k == NodeKind::Object || k == NodeKind::Array;
-    }
+    [[nodiscard]] bool is_container() const noexcept;
 
     [[nodiscard]] std::string_view name() const noexcept;
     [[nodiscard]] std::string_view key() const noexcept { return name(); }
@@ -88,10 +95,26 @@ public:
         return pos == std::string_view::npos ? std::string_view{} : n.substr(0, pos);
     }
     [[nodiscard]] std::string_view text() const noexcept;
+    [[nodiscard]] std::span<const std::byte> as_bytes() const noexcept {
+        const auto sv = text();
+        return std::span<const std::byte>(reinterpret_cast<const std::byte*>(sv.data()), sv.size());
+    }
     [[nodiscard]] std::string_view as_str(std::string_view fallback = {}) const noexcept {
-        if (!valid() || kind() == NodeKind::Null) return fallback;
+        if (!valid() || kind() == NodeKind::Null || kind() == NodeKind::Undefined) return fallback;
         return text();
     }
+    // Lossless accessors for Tagged, Ref, RecordNode, and duplicate-key maps
+    [[nodiscard]] std::string_view tag() const noexcept;
+    [[nodiscard]] Node tagged_value() const noexcept;
+    [[nodiscard]] uint32_t ref_target_index() const noexcept;
+    [[nodiscard]] Node deref(uint32_t max_hops = 64u) const noexcept;
+    [[nodiscard]] size_t args_count() const noexcept;
+    [[nodiscard]] Node arg(size_t idx) const noexcept;
+    [[nodiscard]] Node prop(std::string_view key_name) const noexcept;
+    [[nodiscard]] size_t props_count() const noexcept;
+    [[nodiscard]] bool has_block() const noexcept { return is_record() && static_cast<bool>(child(detail::kRecordBlockKey)); }
+    [[nodiscard]] Node block() const noexcept { return is_record() ? child(detail::kRecordBlockKey) : Node{}; }
+    [[nodiscard]] size_t count_named(std::string_view key_name) const noexcept;
     [[nodiscard]] std::string inner_text() const;
     [[nodiscard]] bool has_attrs() const noexcept;
     [[nodiscard]] bool key_in_arena() const noexcept;
@@ -209,7 +232,8 @@ public:
             } else {
                 cur = cur.next_sibling();
                 if (only_elements_or_keyed) {
-                    while (cur && cur.kind() != NodeKind::Element && cur.name().empty()) {
+                    while (cur && ((cur.kind() != NodeKind::Element && cur.name().empty()) ||
+                                   cur.name() == detail::kRecordBlockKey)) {
                         cur = cur.next_sibling();
                     }
                 }
@@ -573,6 +597,19 @@ public:
         return emit_leaf(kind, parent_idx, key_off, key_len, key_arena, val_off, val_len, val_arena, bool_true_flag);
     }
 
+    VELORI_AINLINE uint32_t emit_ref(
+        uint32_t parent_idx, uint32_t key_off, uint32_t key_len, bool key_arena, uint32_t target_node_idx) {
+        const auto idx = static_cast<uint32_t>(doc_.nodes_.size());
+        uint32_t k_pack = key_len;
+        if (key_len > TapeNode::kMaxFastKey) [[unlikely]] {
+            k_pack = TapeNode::kKeySentinel;
+            doc_.overflow_.push_back(OverflowSpan{idx, key_len, 0u});
+        }
+        doc_.nodes_.push_back(TapeNode::make_fast_leaf(
+            NodeKind::Ref, parent_idx, key_off, k_pack, target_node_idx, 0u, false, key_arena, false));
+        return idx;
+    }
+
     VELORI_AINLINE void finish() noexcept {
         doc_.nodes_[0].val_or_end = static_cast<uint32_t>(doc_.nodes_.size());
     }
@@ -606,6 +643,88 @@ inline Format Node::format() const noexcept { return valid() ? doc_->format_ : F
 
 inline NodeKind Node::kind() const noexcept {
     return valid() ? doc_->nodes_[idx_].kind() : NodeKind::Null;
+}
+
+inline bool Node::is_container() const noexcept {
+    return valid() && doc_->nodes_[idx_].is_container();
+}
+
+inline std::string_view Node::tag() const noexcept {
+    if (!is_tagged()) return {};
+    const TapeNode& n = doc_->nodes_[idx_];
+    if (idx_ + 1u >= n.val_or_end) return {};
+    return doc_->leaf_value(idx_ + 1u);
+}
+
+inline Node Node::tagged_value() const noexcept {
+    if (!is_tagged()) return Node{};
+    const TapeNode& n = doc_->nodes_[idx_];
+    if (idx_ + 2u >= n.val_or_end) return Node{};
+    return Node(*doc_, idx_ + 2u);
+}
+
+inline uint32_t Node::ref_target_index() const noexcept {
+    if (!is_ref()) return TapeNode::kNullIdx;
+    return doc_->nodes_[idx_].val_or_end;
+}
+
+inline Node Node::deref(uint32_t max_hops) const noexcept {
+    if (!valid()) return Node{};
+    uint32_t cur = idx_;
+    const auto total = static_cast<uint32_t>(doc_->nodes_.size());
+    for (uint32_t hop = 0; hop <= max_hops; ++hop) {
+        if (cur == 0u || cur >= total) return Node{};
+        const TapeNode& n = doc_->nodes_[cur];
+        if (n.kind() != NodeKind::Ref) return Node(*doc_, cur);
+        cur = n.val_or_end;
+    }
+    return Node{};
+}
+
+inline size_t Node::args_count() const noexcept {
+    if (!is_record()) return 0u;
+    size_t cnt = 0;
+    for (Node c = first_child(); c; c = c.next_sibling()) {
+        if (c.name().empty()) ++cnt;
+    }
+    return cnt;
+}
+
+inline Node Node::arg(size_t idx) const noexcept {
+    if (!is_record()) return Node{};
+    size_t pos = 0;
+    for (Node c = first_child(); c; c = c.next_sibling()) {
+        if (c.name().empty()) {
+            if (pos == idx) return c;
+            ++pos;
+        }
+    }
+    return Node{};
+}
+
+inline Node Node::prop(std::string_view key_name) const noexcept {
+    if (!is_record() || key_name == detail::kRecordBlockKey) return Node{};
+    Node last{};
+    for (Node c = child(key_name); c; c = c.next_sibling(key_name)) {
+        last = c;
+    }
+    return last;
+}
+
+inline size_t Node::props_count() const noexcept {
+    if (!is_record()) return 0u;
+    size_t cnt = 0;
+    for (Node c = first_child(); c; c = c.next_sibling()) {
+        const auto nm = c.name();
+        if (!nm.empty() && nm != detail::kRecordBlockKey) ++cnt;
+    }
+    return cnt;
+}
+
+inline size_t Node::count_named(std::string_view key_name) const noexcept {
+    size_t cnt = 0;
+    for (Node c = child(key_name); c; c = c.next_sibling(key_name)) ++cnt;
+    return cnt;
 }
 
 inline std::string_view Node::name() const noexcept {
@@ -799,7 +918,8 @@ inline Node::ChildRange Node::children(std::string_view tag_filter) const noexce
         r.first_ = child(tag_filter);
     } else {
         Node c = first_child();
-        while (c && c.kind() != NodeKind::Element && c.name().empty()) {
+        while (c && ((c.kind() != NodeKind::Element && c.name().empty()) ||
+                     c.name() == detail::kRecordBlockKey)) {
             c = c.next_sibling();
         }
         r.first_ = c;

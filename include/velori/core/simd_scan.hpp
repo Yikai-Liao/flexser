@@ -10,6 +10,7 @@
 // ============================================================================
 
 #include "macros.hpp"
+#include "utf8_dfa.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -44,14 +45,14 @@ namespace velori::simd {
         prev_escaped = escape_bits >> 63;
         return target_bits & ~escaped;
     }
-    uint64_t escaped = 0;
-    uint64_t carry = prev_escaped;
-    for (int i = 0; i < 64; ++i) {
-        const uint64_t bit = uint64_t{1} << i;
-        escaped |= (carry << i);
-        carry = ((escape_bits & bit) != 0) ? (carry ^ 1ULL) : 0ULL;
-    }
-    prev_escaped = carry;
+    constexpr uint64_t kOddBits = 0xAAAAAAAAAAAAAAAAULL;
+    const uint64_t bs_clean = escape_bits & ~prev_escaped;
+    const uint64_t follows_escape = bs_clean << 1;
+    const uint64_t odd_starts = bs_clean & ~kOddBits & ~follows_escape;
+    const uint64_t even_series = bs_clean + odd_starts;
+    const uint64_t invert_mask = even_series << 1;
+    const uint64_t escaped = ((kOddBits ^ invert_mask) & follows_escape) | prev_escaped;
+    prev_escaped = (escape_bits >> 63) & ~(escaped >> 63);
     return target_bits & ~escaped;
 }
 
@@ -78,6 +79,66 @@ template <uint8_t QuoteChar = uint8_t('"')>
     const uint64_t mb = (xb - kOne) & ~xb;
     const uint64_t mc = (w - k20) & ~w;
     return (mq | mb | mc) & kHi;
+}
+
+template <uint8_t QuoteChar = uint8_t('"')>
+[[nodiscard]] VELORI_AINLINE constexpr uint64_t quote_bs_ctrl_hi_mask_u64(uint64_t w) noexcept {
+    constexpr uint64_t kOne = 0x0101010101010101ULL;
+    constexpr uint64_t k20  = 0x2020202020202020ULL;
+    constexpr uint64_t kHi  = 0x8080808080808080ULL;
+    const uint64_t xq = w ^ (kOne * QuoteChar);
+    const uint64_t xb = w ^ (kOne * uint8_t('\\'));
+    const uint64_t mq = (xq - kOne) & ~xq;
+    const uint64_t mb = (xb - kOne) & ~xb;
+    return (mq | mb | (w - k20) | w) & kHi;
+}
+
+// Register-level inline RFC 3629 UTF-8 run validator: advances `p` over all contiguous
+// valid multi-byte UTF-8 codepoints (`>= 0x80`). On invalid UTF-8, leaves `p` at the
+// exact start of the ill-formed codepoint and returns `false` (`0` function calls!).
+[[nodiscard]] VELORI_AINLINE bool step_utf8_run(const char*& __restrict p, const char* const end) noexcept {
+    while (p < end) {
+        const uint8_t b0 = static_cast<uint8_t>(*p);
+        if (b0 < 0x80u) return true;
+        if ((b0 & 0xF0u) == 0xE0u) [[likely]] {
+            if (end - p < 3) [[unlikely]] return false;
+            const uint8_t b1 = static_cast<uint8_t>(p[1]);
+            const uint8_t b2 = static_cast<uint8_t>(p[2]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) [[unlikely]] return false;
+            if ((b0 == 0xE0u && b1 < 0xA0u) || (b0 == 0xEDu && b1 >= 0xA0u)) [[unlikely]] return false;
+            p += 3;
+            // Fast 2nd CJK char pair check when 3+ bytes remain:
+            while (end - p >= 3 && (static_cast<uint8_t>(p[0]) - 0xE1u) <= 0x0Eu &&
+                   static_cast<uint8_t>(p[0]) != 0xEDu &&
+                   (static_cast<uint8_t>(p[1]) & 0xC0u) == 0x80u &&
+                   (static_cast<uint8_t>(p[2]) & 0xC0u) == 0x80u) {
+                p += 3;
+            }
+            continue;
+        }
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (end - p < 2 || (static_cast<uint8_t>(p[1]) & 0xC0u) != 0x80u) [[unlikely]] return false;
+            p += 2;
+            continue;
+        }
+        if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (end - p < 4) [[unlikely]] return false;
+            const uint8_t b1 = static_cast<uint8_t>(p[1]);
+            const uint8_t b2 = static_cast<uint8_t>(p[2]);
+            const uint8_t b3 = static_cast<uint8_t>(p[3]);
+            if (((b1 & 0xC0u) != 0x80u) || ((b2 & 0xC0u) != 0x80u) || ((b3 & 0xC0u) != 0x80u)) [[unlikely]]
+                return false;
+            if ((b0 == 0xF0u && b1 < 0x90u) || (b0 == 0xF4u && b1 >= 0x90u)) [[unlikely]] return false;
+            p += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] VELORI_AINLINE bool is_valid_utf8_l1(const char* s, size_t len) noexcept {
+    return utf8::is_valid_l1_fast(s, len);
 }
 
 template <uint8_t CtrlLimit, uint8_t Stop0, uint8_t Stop1>

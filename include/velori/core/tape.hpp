@@ -3,6 +3,11 @@
 
 // ============================================================================
 // core/tape.hpp — Single Authoritative 16-Byte Flat Tape (`TapeNode`)
+// ----------------------------------------------------------------------------
+// Packs 26 lossless semantic `NodeKind`s (`kKindMask = 0x1F`, 5 bits), 3 arena/
+// boolean flags (`0x20`, `0x40`, `0x80`), 10-bit fast key length (`<= 1022B`),
+// and 14-bit fast value length (`<= 16382B`) into `meta` while preserving
+// `sizeof(TapeNode) == 16` and 2-instruction bitmask container classification.
 // ============================================================================
 
 #include "arena.hpp"
@@ -18,6 +23,7 @@ namespace velori {
 
 enum class Format : uint8_t {
     Auto = 0,
+    // Foundational 9 formats
     Xml,
     Json,
     Toml,
@@ -27,25 +33,58 @@ enum class Format : uint8_t {
     Bencode,
     MsgPack,
     Arrow,
+    // Batch 1 (#1..#10: 9 -> 19)
+    Properties,
+    GitConfig,
+    Deb822,
+    Csv,
+    Json5,
+    Hjson,
+    Kdl,
+    Ron,
+    Cbor,
+    Midi,
+    // Batch 2 (#11..#20: 19 -> 29)
+    Ubjson,
+    Systemd,
+    Nginx,
+    Edn,
+    Hocon,
+    Hcl,
+    Bson,
+    BPlist,
+    Ion,
+    Resp3,
 };
 
 enum class NodeKind : uint8_t {
     Null = 0,
-    Bool,
-    Int,
-    Float,
-    String,
-    Object,
-    Array,
-    Element,
-    Text,
-    CData,
-    Comment,
-    PI,
-    Date,
-    Time,
-    LocalDateTime,
-    OffsetDateTime,
+    Bool = 1,
+    Int = 2,
+    Float = 3,
+    String = 4,
+    Object = 5,
+    Array = 6,
+    Element = 7,
+    Text = 8,
+    CData = 9,
+    Comment = 10,
+    PI = 11,
+    Date = 12,
+    Time = 13,
+    LocalDateTime = 14,
+    OffsetDateTime = 15,
+    // Unified Lossless Semantic Extensions (16..25)
+    Bytes = 16,       // Raw binary byte string (distinct from UTF-8 String)
+    Decimal = 17,     // Exact base-10 decimal / arbitrary-precision BigNumber
+    Symbol = 18,      // Unquoted algebraic symbol / identifier / unit enum variant
+    Keyword = 19,     // Interned/prefixed keyword (e.g. `:kw`)
+    Set = 20,         // Container: unordered mathematical set
+    Tuple = 21,       // Container: positional tuple / S-expression list
+    Tagged = 22,      // Container: Child 0 = Symbol(tag), Child 1 = payload (optional)
+    RecordNode = 23,  // Container: `name()` + unnamed `arg(i)` + named `prop(k)` + `\0block`
+    Ref = 24,         // Leaf: `val_or_end` = target node index in `Document` (DAG ref)
+    Undefined = 25,   // Distinct `undefined` singleton (CBOR 0xf7, BSON 0x06)
 };
 
 struct OverflowSpan {
@@ -69,12 +108,20 @@ struct alignas(16) TapeNode {
     static constexpr uint32_t kKeySentinel = 0x3FFu;
     static constexpr uint32_t kValSentinel = 0x3FFFu;
 
+    static constexpr uint32_t kContainerKindMask =
+        (1u << static_cast<uint32_t>(NodeKind::Object)) |
+        (1u << static_cast<uint32_t>(NodeKind::Array)) |
+        (1u << static_cast<uint32_t>(NodeKind::Element)) |
+        (1u << static_cast<uint32_t>(NodeKind::Set)) |
+        (1u << static_cast<uint32_t>(NodeKind::Tuple)) |
+        (1u << static_cast<uint32_t>(NodeKind::Tagged)) |
+        (1u << static_cast<uint32_t>(NodeKind::RecordNode));
+
     [[nodiscard]] VELORI_AINLINE NodeKind kind() const noexcept {
         return static_cast<NodeKind>(meta & kKindMask);
     }
     [[nodiscard]] VELORI_AINLINE bool is_container() const noexcept {
-        const NodeKind k = kind();
-        return k == NodeKind::Element || k == NodeKind::Object || k == NodeKind::Array;
+        return ((kContainerKindMask >> (meta & kKindMask)) & 1u) != 0u;
     }
     [[nodiscard]] VELORI_AINLINE bool has_attrs() const noexcept { return (meta & kAttrsOrBoolFlag) != 0; }
     [[nodiscard]] VELORI_AINLINE bool bool_val() const noexcept { return (meta & kAttrsOrBoolFlag) != 0; }
@@ -131,10 +178,10 @@ struct alignas(16) TapeNode {
     }
 
 private:
-    static constexpr uint32_t kKindMask        = 0x0Fu;
-    static constexpr uint32_t kAttrsOrBoolFlag = 0x10u;
-    static constexpr uint32_t kKeyArenaFlag    = 0x20u;
-    static constexpr uint32_t kValArenaFlag    = 0x40u;
+    static constexpr uint32_t kKindMask        = 0x1Fu;
+    static constexpr uint32_t kAttrsOrBoolFlag = 0x20u;
+    static constexpr uint32_t kKeyArenaFlag    = 0x40u;
+    static constexpr uint32_t kValArenaFlag    = 0x80u;
     static constexpr uint32_t kKeyLenShift     = 8u;
     static constexpr uint32_t kValLenShift     = 18u;
 
@@ -145,6 +192,10 @@ private:
 static_assert(sizeof(TapeNode) == 16, "TapeNode must be strictly 16 bytes");
 
 namespace detail {
+
+// Canonical internal key isolating `RecordNode` child blocks from named properties.
+inline constexpr char kRecordBlockKeyChars[6] = {'\0', 'b', 'l', 'o', 'c', 'k'};
+inline constexpr std::string_view kRecordBlockKey(kRecordBlockKeyChars, 6u);
 
 struct ArenaAttrRecord {
     std::string_view name;

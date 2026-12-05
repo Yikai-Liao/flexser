@@ -65,7 +65,7 @@ public:
 
     void reserve(size_t new_cap) {
         if (new_cap <= cap_) return;
-        size_t target = cap_ == 0 ? 4096u : cap_ * 2u;
+        size_t target = cap_ == 0 ? 16384u : cap_ * 2u;
         if (target < new_cap) target = new_cap;
         auto* p = static_cast<char*>(std::realloc(buf_, target));
         if (!p) [[unlikely]] detail::fail_oom();

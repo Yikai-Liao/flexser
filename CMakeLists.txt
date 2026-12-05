@@ -39,6 +39,7 @@ add_library(velori STATIC
     src/formats/toml.cpp
     src/formats/yaml.cpp
     src/formats/config.cpp
+    src/formats/csv_simd.cpp
     src/xml/xml.cpp
     src/xml/xpath.cpp
 )
@@ -113,6 +114,9 @@ if(VELORI_BUILD_BENCHMARKS)
         target_include_directories(velori_bench PRIVATE "${VELORI_TOMLPLUSPLUS_INCLUDE}")
         target_link_libraries(velori_bench PRIVATE PkgConfig::VELORI_PEERS)
         target_compile_definitions(velori_bench PRIVATE VELORI_BENCH_PEERS)
+        add_executable(velori_bench_yyjson benchmarks/bench_yyjson_4x4.cpp)
+        target_link_libraries(velori_bench_yyjson PRIVATE velori::velori PkgConfig::VELORI_PEERS)
+        velori_apply_native_arch(velori_bench_yyjson)
     endif()
     velori_apply_native_arch(velori_bench)
 endif()

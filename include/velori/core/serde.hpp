@@ -83,6 +83,35 @@ template <typename T>
         if (!decode_scalar_leaf(kind, sv, temp_buf, err_offset, strict_types, inner, lifetime, err)) return false;
         out = std::move(inner);
         return true;
+    } else if constexpr (std::same_as<Clean, UndefinedVal>) {
+        if (kind != NodeKind::Undefined && kind != NodeKind::Null) {
+            err = Error{ErrorCode::TypeMismatch, err_offset, "expected undefined"};
+            return false;
+        }
+        out = UndefinedVal{};
+        return true;
+    } else if constexpr (std::same_as<Clean, Decimal>) {
+        out.digits.assign(sv.data(), sv.size());
+        return true;
+    } else if constexpr (std::same_as<Clean, Symbol>) {
+        out.name.assign(sv.data(), sv.size());
+        return true;
+    } else if constexpr (std::same_as<Clean, Keyword>) {
+        out.name.assign(sv.data(), sv.size());
+        return true;
+    } else if constexpr (std::same_as<Clean, std::vector<std::byte>> || std::same_as<Clean, std::vector<uint8_t>>) {
+        using Elem = typename Clean::value_type;
+        const auto* p = reinterpret_cast<const Elem*>(sv.data());
+        out.assign(p, p + sv.size());
+        return true;
+    } else if constexpr (std::same_as<Clean, std::span<const std::byte>> || std::same_as<Clean, std::span<const uint8_t>>) {
+        if (!lifetime.allows(sv, temp_buf)) {
+            err = Error{ErrorCode::UnbufferedEscapeInView, err_offset, "byte span requires a retained Document"};
+            return false;
+        }
+        using Elem = typename Clean::element_type;
+        out = Clean(reinterpret_cast<Elem*>(sv.data()), sv.size());
+        return true;
     } else if constexpr (std::same_as<Clean, std::string_view>) {
         if (strict_types && kind != NodeKind::String && kind != NodeKind::Text && kind != NodeKind::CData) {
             err = Error{ErrorCode::TypeMismatch, err_offset, "expected string scalar"};
@@ -202,6 +231,110 @@ template <typename Cursor, typename T>
         if (!decode_cursor(cur, inner, lifetime, err)) return false;
         out = std::move(inner);
         return true;
+    } else if constexpr (reflect::is_tagged_v<Clean>) {
+        if constexpr (requires { cur.raw_node(); }) {
+            Node n = cur.raw_node();
+            if (!n.is_tagged()) {
+                err = Error{ErrorCode::TypeMismatch, cur.offset(), "expected tagged node"};
+                return false;
+            }
+            out.tag = std::string(n.tag());
+            Node inner = n.tagged_value();
+            if (inner) {
+                Cursor sub(inner);
+                return decode_cursor(sub, out.value, lifetime, err);
+            }
+            return true;
+        }
+        return false;
+    } else if constexpr (reflect::is_record_v<Clean>) {
+        if constexpr (requires { cur.raw_node(); }) {
+            Node n = cur.raw_node();
+            if (!n.is_record()) {
+                err = Error{ErrorCode::TypeMismatch, cur.offset(), "expected record node"};
+                return false;
+            }
+            out.name = std::string(n.name());
+            out.args.clear();
+            out.props.clear();
+            out.children.clear();
+            out.has_block = n.has_block();
+            for (Node c = n.first_child(); c; c = c.next_sibling()) {
+                const auto nm = c.name();
+                if (nm == velori::detail::kRecordBlockKey) {
+                    for (Node bc = c.first_child(); bc; bc = bc.next_sibling()) {
+                        Clean child_rec{};
+                        Cursor bcur(bc);
+                        if (!decode_cursor(bcur, child_rec, lifetime, err)) return false;
+                        out.children.push_back(std::move(child_rec));
+                    }
+                } else if (nm.empty()) {
+                    typename Clean::arg_type aval{};
+                    Cursor acur(c);
+                    if (!decode_cursor(acur, aval, lifetime, err)) return false;
+                    out.args.push_back(std::move(aval));
+                } else {
+                    typename Clean::prop_type pval{};
+                    Cursor pcur(c);
+                    if (!decode_cursor(pcur, pval, lifetime, err)) return false;
+                    out.props.emplace_back(std::string(nm), std::move(pval));
+                }
+            }
+            return true;
+        }
+        return false;
+    } else if constexpr (reflect::is_tuple_like_v<Clean>) {
+        if (!cur.check_sequence(err)) return false;
+        constexpr size_t N = std::tuple_size_v<Clean>;
+        size_t idx = 0;
+        const bool ok = cur.for_each_element(err, [&](auto& elem_cur) -> bool {
+            if (idx >= N) {
+                err = Error{ErrorCode::TypeMismatch, cur.offset(), "tuple arity exceeded"};
+                return false;
+            }
+            bool step_ok = false;
+            [&]<size_t... Is>(std::index_sequence<Is...>) {
+                (void)((idx == Is ? (step_ok = decode_cursor(elem_cur, std::get<Is>(out), lifetime, err), true) : false) || ...);
+            }(std::make_index_sequence<N>{});
+            ++idx;
+            return step_ok;
+        });
+        if (!ok) return false;
+        if (idx != N) {
+            err = Error{ErrorCode::TypeMismatch, cur.offset(), "tuple arity mismatch"};
+            return false;
+        }
+        return true;
+    } else if constexpr (reflect::SetContainerLike<Clean>) {
+        using ElemT = typename Clean::value_type;
+        if (!cur.check_sequence(err)) return false;
+        out.clear();
+        return cur.for_each_element(err, [&](auto& elem_cur) -> bool {
+            ElemT elem{};
+            if (!decode_cursor(elem_cur, elem, lifetime, err)) return false;
+            out.insert(std::move(elem));
+            return true;
+        });
+    } else if constexpr (reflect::StringMultiMapLike<Clean>) {
+        using MappedT = typename Clean::mapped_type;
+        using KeyT = typename Clean::key_type;
+        if (!cur.check_mapping(err)) return false;
+        out.clear();
+        return cur.for_each_member(
+            err,
+            [&](std::string_view k, bool k_temp, size_t koff, auto& val_cur) -> bool {
+                if constexpr (std::same_as<KeyT, std::string_view>) {
+                    if (!lifetime.allows(k, k_temp)) {
+                        err = Error{ErrorCode::UnbufferedEscapeInView, koff, "key view requires a retained Document"};
+                        return false;
+                    }
+                }
+                MappedT mv{};
+                if (!decode_cursor(val_cur, mv, lifetime, err)) return false;
+                out.emplace(KeyT(k.empty() ? std::string_view{} : k), std::move(mv));
+                return true;
+            },
+            [](std::string_view, bool, size_t) noexcept { return true; });
     } else if constexpr (reflect::is_std_array_v<Clean>) {
         if (!cur.check_sequence(err)) return false;
         size_t idx = 0;
@@ -348,7 +481,8 @@ public:
     static constexpr bool kHasAttributes = true;
     static constexpr bool kPluralizeTags = true;
 
-    explicit constexpr NodeValueCursor(Node n) noexcept : node_(n) {}
+    explicit NodeValueCursor(Node n) noexcept : node_(n.is_ref() ? n.deref() : n) {}
+    [[nodiscard]] Node raw_node() const noexcept { return node_; }
 
     [[nodiscard]] VELORI_AINLINE size_t offset() const noexcept { return node_.byte_offset(); }
     [[nodiscard]] VELORI_AINLINE bool is_null() const noexcept { return !node_ || node_.is_null(); }
@@ -358,13 +492,13 @@ public:
     [[nodiscard]] VELORI_AINLINE bool skip(Error&) noexcept { return true; }
 
     [[nodiscard]] VELORI_AINLINE bool check_sequence(Error& err) const noexcept {
-        if (node_.is_array() || node_.is_element()) return true;
+        if (node_.is_array() || node_.is_tuple() || node_.is_set() || node_.is_element()) return true;
         err = Error{ErrorCode::TypeMismatch, offset(), "expected sequence"};
         return false;
     }
 
     [[nodiscard]] VELORI_AINLINE bool check_mapping(Error& err) const noexcept {
-        if (node_.is_object() || node_.is_element()) return true;
+        if (node_.is_object() || node_.is_record() || node_.is_element()) return true;
         err = Error{ErrorCode::TypeMismatch, offset(), "expected mapping"};
         return false;
     }

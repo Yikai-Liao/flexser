@@ -82,10 +82,15 @@ const char* skip_ascii_ws_wide(const char* cur, const char* end) noexcept;
     const char* start, const char* first_bs, const char* close_quote,
     bool validate_utf8, char* dst, size_t& out_written, size_t& out_err_off, const char* base) noexcept;
 
+[[nodiscard]] ErrorCode unescape_json_to_string_wide(
+    const char* start, const char* first_bs, const char* end,
+    uint8_t utf8_mode, bool prefix_already_copied, std::string& target, const char*& out_after_quote,
+    size_t& out_err_off, const char* base) noexcept;
+
 [[nodiscard]] ErrorCode scan_or_unescape_json_wide(
     const char* start, const char* cur, const char* end,
     bool validate_utf8, bool prefix_has_hi, bool need_output,
-    char* stack_buf, size_t stack_cap, std::string& overflow_str,
+    StringArena* opt_arena, std::string* opt_target_str, uint32_t& out_arena_off,
     const char*& out_data, size_t& out_len, bool& out_escaped,
     const char*& out_after_quote, size_t& out_err_off, const char* base) noexcept;
 
@@ -359,9 +364,32 @@ public:
     [[nodiscard]] VELORI_AINLINE bool in_safe_zone() const noexcept { return cur_ < safe_end_; }
     [[nodiscard]] VELORI_AINLINE size_t remaining() const noexcept { return static_cast<size_t>(end_ - cur_); }
     [[nodiscard]] VELORI_AINLINE size_t offset() const noexcept { return static_cast<size_t>(cur_ - base_); }
+    [[nodiscard]] VELORI_AINLINE const uint8_t* base_ptr() const noexcept { return base_; }
     [[nodiscard]] VELORI_AINLINE const uint8_t* raw_ptr() const noexcept { return cur_; }
     [[nodiscard]] VELORI_AINLINE const uint8_t* end_ptr() const noexcept { return end_; }
+    [[nodiscard]] VELORI_AINLINE size_t total_size() const noexcept { return static_cast<size_t>(end_ - base_); }
     VELORI_AINLINE void set_raw_ptr(const uint8_t* p) noexcept { cur_ = p; }
+    [[nodiscard]] VELORI_AINLINE uint32_t remaining_depth() const noexcept { return depth_rem_; }
+
+    [[nodiscard]] VELORI_AINLINE bool seek(size_t abs_offset, Error& err) noexcept {
+        if (abs_offset > total_size()) [[unlikely]] {
+            err = Error{ErrorCode::UnexpectedEof, abs_offset, "binary seek offset exceeds buffer"};
+            return false;
+        }
+        cur_ = base_ + abs_offset;
+        return true;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool subcursor(
+        size_t abs_offset, size_t len, ByteCursor& out, Error& err) const noexcept {
+        const size_t tot = total_size();
+        if (abs_offset > tot || len > (tot - abs_offset)) [[unlikely]] {
+            err = Error{ErrorCode::UnexpectedEof, abs_offset, "binary slice exceeds buffer"};
+            return false;
+        }
+        out = ByteCursor(base_ + abs_offset, len, depth_rem_);
+        return true;
+    }
     [[nodiscard]] VELORI_AINLINE std::string_view full_view() const noexcept {
         return std::string_view(reinterpret_cast<const char*>(base_), static_cast<size_t>(end_ - base_));
     }
@@ -445,6 +473,122 @@ public:
         return true;
     }
 
+    [[nodiscard]] VELORI_AINLINE bool read_le16(uint16_t& out, Error& err) noexcept {
+        if (remaining() < 2u) [[unlikely]] return fail(err, ErrorCode::UnexpectedEof, "unexpected EOF reading le16");
+        uint16_t raw = 0;
+        std::memcpy(&raw, cur_, 2u);
+        cur_ += 2;
+        out = (std::endian::native == std::endian::little) ? raw : velori::detail::bswap16(raw);
+        return true;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool read_le32(uint32_t& out, Error& err) noexcept {
+        if (remaining() < 4u) [[unlikely]] return fail(err, ErrorCode::UnexpectedEof, "unexpected EOF reading le32");
+        uint32_t raw = 0;
+        std::memcpy(&raw, cur_, 4u);
+        cur_ += 4;
+        out = (std::endian::native == std::endian::little) ? raw : velori::detail::bswap32(raw);
+        return true;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool read_le64(uint64_t& out, Error& err) noexcept {
+        if (remaining() < 8u) [[unlikely]] return fail(err, ErrorCode::UnexpectedEof, "unexpected EOF reading le64");
+        uint64_t raw = 0;
+        std::memcpy(&raw, cur_, 8u);
+        cur_ += 8;
+        out = (std::endian::native == std::endian::little) ? raw : velori::detail::bswap64(raw);
+        return true;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool read_i32_le(int32_t& out, Error& err) noexcept {
+        uint32_t u = 0;
+        if (!read_le32(u, err)) return false;
+        out = static_cast<int32_t>(u);
+        return true;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool read_i64_le(int64_t& out, Error& err) noexcept {
+        uint64_t u = 0;
+        if (!read_le64(u, err)) return false;
+        out = static_cast<int64_t>(u);
+        return true;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool read_f32_be(float& out, Error& err) noexcept {
+        uint32_t u = 0;
+        if (!read_be32(u, err)) return false;
+        out = std::bit_cast<float>(u);
+        return true;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool read_f32_le(float& out, Error& err) noexcept {
+        uint32_t u = 0;
+        if (!read_le32(u, err)) return false;
+        out = std::bit_cast<float>(u);
+        return true;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool read_f64_be(double& out, Error& err) noexcept {
+        uint64_t u = 0;
+        if (!read_be64(u, err)) return false;
+        out = std::bit_cast<double>(u);
+        return true;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool read_f64_le(double& out, Error& err) noexcept {
+        uint64_t u = 0;
+        if (!read_le64(u, err)) return false;
+        out = std::bit_cast<double>(u);
+        return true;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool read_be_uint_n(size_t nbytes, uint64_t& out, Error& err) noexcept {
+        if (nbytes > 8u) [[unlikely]] return fail(err, ErrorCode::InvalidSyntax, "integer width > 8 bytes");
+        if (remaining() < nbytes) [[unlikely]] return fail(err, ErrorCode::UnexpectedEof, "truncated variable-width uint");
+        uint64_t acc = 0;
+        for (size_t i = 0; i < nbytes; ++i) {
+            acc = (acc << 8u) | static_cast<uint64_t>(cur_[i]);
+        }
+        cur_ += nbytes;
+        out = acc;
+        return true;
+    }
+
+    template <bool StopBitIsZero = true>
+    [[nodiscard]] VELORI_AINLINE bool read_vlq_be(uint64_t& out, Error& err, size_t max_bytes = 10u) noexcept {
+        const size_t start_off = offset();
+        uint64_t acc = 0;
+        for (size_t i = 0; i < max_bytes; ++i) {
+            if (cur_ >= end_) [[unlikely]] {
+                err = Error{ErrorCode::UnexpectedEof, offset(), "truncated variable-length quantity"};
+                return false;
+            }
+            const uint8_t b = *cur_++;
+            if (acc > (std::numeric_limits<uint64_t>::max() >> 7u)) [[unlikely]] {
+                err = Error{ErrorCode::InvalidNumber, start_off, "VLQ integer overflow"};
+                return false;
+            }
+            acc = (acc << 7u) | static_cast<uint64_t>(b & 0x7Fu);
+            const bool is_last = StopBitIsZero ? ((b & 0x80u) == 0u) : ((b & 0x80u) != 0u);
+            if (is_last) {
+                out = acc;
+                return true;
+            }
+        }
+        err = Error{ErrorCode::InvalidNumber, start_off, "VLQ exceeds maximum byte length"};
+        return false;
+    }
+
+    [[nodiscard]] VELORI_AINLINE bool read_cstring(StringToken& out, Error& err) noexcept {
+        const size_t rem = remaining();
+        const size_t nul = simd::find_byte_fast(reinterpret_cast<const char*>(cur_), rem, char(0));
+        if (nul >= rem) [[unlikely]] return fail(err, ErrorCode::UnexpectedEof, "unterminated CString");
+        const size_t off = offset();
+        out = StringToken{std::string_view(reinterpret_cast<const char*>(cur_), nul), StringOrigin::InputBorrowed, off};
+        cur_ += nul + 1u;
+        return true;
+    }
+
     [[nodiscard]] VELORI_AINLINE bool advance(size_t n, Error& err) noexcept {
         if (remaining() < n) [[unlikely]] return fail(err, ErrorCode::UnexpectedEof, "truncated binary payload during skip");
         cur_ += n;
@@ -459,59 +603,84 @@ private:
     uint32_t depth_rem_ = 512;
 };
 
+// Pure IEEE 754 binary16 <-> binary64 & Unicode UTF-16BE / codepoint helpers
+[[nodiscard]] inline double decode_ieee_f16(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
+    const uint32_t exp  = (h >> 10u) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t f32 = 0;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            f32 = sign;
+        } else {
+            uint32_t m = mant;
+            uint32_t e = 127u - 14u;
+            while ((m & 0x0400u) == 0u) { m <<= 1u; --e; }
+            f32 = sign | (e << 23u) | ((m & 0x03FFu) << 13u);
+        }
+    } else if (exp == 31u) {
+        f32 = sign | 0x7F800000u | (mant << 13u);
+    } else {
+        f32 = sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
+    }
+    return static_cast<double>(std::bit_cast<float>(f32));
+}
+
+[[nodiscard]] inline bool append_utf8_codepoint(std::string& out, uint32_t cp) noexcept {
+    if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18u)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool decode_utf16be_to_utf8(std::span<const uint8_t> raw, std::string& out) noexcept {
+    if ((raw.size() & 1u) != 0u) return false;
+    out.clear();
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); i += 2u) {
+        const uint32_t u = (static_cast<uint32_t>(raw[i]) << 8u) | static_cast<uint32_t>(raw[i + 1u]);
+        if (u >= 0xD800u && u <= 0xDBFFu) {
+            if (i + 2u >= raw.size()) return false;
+            const uint32_t lo = (static_cast<uint32_t>(raw[i + 2u]) << 8u) | static_cast<uint32_t>(raw[i + 3u]);
+            if (lo < 0xDC00u || lo > 0xDFFFu) return false;
+            i += 2u;
+            const uint32_t cp = 0x10000u + (((u - 0xD800u) << 10u) | (lo - 0xDC00u));
+            if (!append_utf8_codepoint(out, cp)) return false;
+        } else if (u >= 0xDC00u && u <= 0xDFFFu) {
+            return false;
+        } else {
+            if (!append_utf8_codepoint(out, u)) return false;
+        }
+    }
+    return true;
+}
+
 // ============================================================================
 // 3. Composable `dsl::` Lexical Rules Over Polymorphic `Sink`
 // ============================================================================
 
 template <typename Sink>
-[[nodiscard]] VELORI_AINLINE bool scan_json_quoted(TextCursor& cur, Sink& sink, Error& err) {
-    const char* const start = cur.ptr();
-    const size_t start_raw_off = cur.raw_offset();
-    const char* resume = start;
-    uint64_t hi_acc = 0ULL;
-
-    if (cur.in_safe_zone()) [[likely]] {
-        for (size_t off = 0; off < 64u; off += 8u) {
-            const uint64_t w = velori::detail::load_u64_le(start + off);
-            const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
-            if (m == 0ULL) [[likely]] {
-                hi_acc |= w;
-                continue;
-            }
-            const size_t rel = static_cast<size_t>(std::countr_zero(m) >> 3);
-            const size_t hit = off + rel;
-            if (rel > 0u) hi_acc |= (w << ((8u - rel) * 8u));
-            const char ch = start[hit];
-            if (ch == '"') [[likely]] {
-                if (cur.validate_utf8() && (hi_acc & 0x8080808080808080ULL) != 0ULL) {
-                    const size_t ok_len = utf8::valid_up_to(std::string_view(start, hit));
-                    if (ok_len != hit) [[unlikely]] {
-                        err = Error{ErrorCode::InvalidUtf8, cur.bom_offset() + start_raw_off + ok_len,
-                                    "invalid UTF-8 in JSON string"};
-                        return false;
-                    }
-                }
-                cur.set_ptr(start + hit + 1u);
-                return sink.on_string(
-                    StringToken{std::string_view(start, hit), StringOrigin::InputBorrowed,
-                                cur.bom_offset() + start_raw_off},
-                    err);
-            }
-            if (static_cast<uint8_t>(ch) < 0x20u) [[unlikely]] {
-                err = Error{ErrorCode::InvalidSyntax, cur.bom_offset() + start_raw_off + hit,
-                            "unescaped ASCII control character inside JSON string"};
-                return false;
-            }
-            resume = start + hit;
-            goto wide_path;
-        }
-        resume = start + 64u;
-    }
-
-wide_path:
+[[nodiscard]] __attribute__((noinline)) bool scan_json_quoted_cold(
+    TextCursor& cur, Sink& sink, const char* start, const char* resume, size_t start_raw_off, bool prefix_hi, Error& err) {
     constexpr bool kNeedBytes = !requires(const Sink&) { typename Sink::is_validate_sink_tag; };
-    char stack_buf[1024];
-    std::string overflow_str;
+    std::string* direct_str = nullptr;
+    if constexpr (requires { sink.direct_string_ptr(); }) {
+        direct_str = sink.direct_string_ptr();
+    }
+    uint32_t dummy_aoff = 0;
     const char* out_data = nullptr;
     size_t out_len = 0;
     bool escaped = false;
@@ -519,14 +688,15 @@ wide_path:
     size_t eoff = 0;
     const ErrorCode ec = detail::scan_or_unescape_json_wide(
         start, resume, cur.end_ptr(), cur.validate_utf8(),
-        (hi_acc & 0x8080808080808080ULL) != 0ULL, kNeedBytes,
-        stack_buf, sizeof(stack_buf), overflow_str,
+        prefix_hi, kNeedBytes,
+        nullptr, direct_str, dummy_aoff,
         out_data, out_len, escaped, after_q, eoff, cur.base_ptr());
     if (ec != ErrorCode::Ok) [[unlikely]] {
         err = Error{ec, cur.bom_offset() + eoff, "invalid JSON string"};
         return false;
     }
     cur.set_ptr(after_q);
+    if (escaped && direct_str != nullptr) [[likely]] return true;
     return sink.on_string(
         StringToken{std::string_view(out_data, out_len),
                     escaped ? StringOrigin::ScratchUnescaped : StringOrigin::InputBorrowed,
@@ -535,7 +705,168 @@ wide_path:
 }
 
 template <typename Sink>
-[[nodiscard]] VELORI_AINLINE bool scan_json_number(TextCursor& cur, Sink& sink, Error& err) {
+[[nodiscard]] VELORI_AINLINE bool scan_json_quoted(TextCursor& cur, Sink& sink, Error& err) {
+    const char* const start = cur.ptr();
+    const size_t start_raw_off = cur.raw_offset();
+    const char* const safe_end = cur.safe_end_ptr();
+    const bool chk_u8 = cur.validate_utf8();
+    uint64_t hi_acc = 0ULL;
+
+    if (start < safe_end) [[likely]] {
+        if constexpr (requires { sink.direct_string_ptr(); }) {
+            if (std::string* dstr = sink.direct_string_ptr(); dstr != nullptr && dstr->size() >= 64u) {
+                char* const dst = dstr->data();
+                for (size_t off = 0; off < 64u; off += 8u) {
+                    const uint64_t w = velori::detail::load_u64_le(start + off);
+                    std::memcpy(dst + off, &w, 8u);
+                    const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
+                    if (m == 0ULL) [[likely]] {
+                        if (chk_u8) hi_acc |= w;
+                        continue;
+                    }
+                    const size_t in_w = static_cast<size_t>(std::countr_zero(m) >> 3);
+                    if (chk_u8 && in_w > 0u) hi_acc |= (w << ((8u - in_w) * 8u));
+                    const size_t hit = off + in_w;
+                    const char ch = start[hit];
+                    if (ch == '"') [[likely]] {
+                        if (chk_u8 && (hi_acc & 0x8080808080808080ULL) != 0ULL) {
+                            if (!simd::is_valid_utf8_l1(dst, hit)) [[unlikely]] {
+                                return scan_json_quoted_cold(cur, sink, start, start, start_raw_off, true, err);
+                            }
+                        }
+                        if (dstr->size() != hit) [[unlikely]] dstr->resize(hit);
+                        cur.set_ptr(start + hit + 1u);
+                        return true;
+                    }
+                    if (static_cast<uint8_t>(ch) < 0x20u) [[unlikely]] {
+                        err = Error{ErrorCode::InvalidSyntax, cur.bom_offset() + start_raw_off + hit,
+                                    "unescaped ASCII control character inside JSON string"};
+                        return false;
+                    }
+                    const uint8_t umode = !chk_u8 ? 0u : (((hi_acc & 0x8080808080808080ULL) != 0ULL) ? 2u : 1u);
+                    const char* after_q = nullptr;
+                    size_t eoff = 0;
+                    const ErrorCode ec = detail::unescape_json_to_string_wide(
+                        start, start + hit, cur.end_ptr(), umode, true, *dstr, after_q, eoff, cur.base_ptr());
+                    if (ec != ErrorCode::Ok) [[unlikely]] {
+                        err = Error{ec, cur.bom_offset() + eoff, "invalid JSON string"};
+                        return false;
+                    }
+                    cur.set_ptr(after_q);
+                    return true;
+                }
+                return scan_json_quoted_cold(cur, sink, start, start + 64u, start_raw_off, (hi_acc & 0x8080808080808080ULL) != 0ULL, err);
+            }
+        }
+        for (size_t off = 0; off < 64u; off += 8u) {
+            const uint64_t w = velori::detail::load_u64_le(start + off);
+            const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
+            if (m == 0ULL) [[likely]] {
+                if (chk_u8) hi_acc |= w;
+                continue;
+            }
+            const size_t in_w = static_cast<size_t>(std::countr_zero(m) >> 3);
+            if (chk_u8 && in_w > 0u) hi_acc |= (w << ((8u - in_w) * 8u));
+            const size_t hit = off + in_w;
+            const char ch = start[hit];
+            if (ch == '"') [[likely]] {
+                if (chk_u8 && (hi_acc & 0x8080808080808080ULL) != 0ULL) {
+                    if (!simd::is_valid_utf8_l1(start, hit)) [[unlikely]] {
+                        return scan_json_quoted_cold(cur, sink, start, start, start_raw_off, true, err);
+                    }
+                }
+                cur.set_ptr(start + hit + 1u);
+                if constexpr (requires { sink.on_borrowed_string(start, hit, size_t{}, err); }) {
+                    return sink.on_borrowed_string(start, hit, cur.bom_offset() + start_raw_off, err);
+                } else {
+                    return sink.on_string(
+                        StringToken{std::string_view(start, hit), StringOrigin::InputBorrowed,
+                                    cur.bom_offset() + start_raw_off}, err);
+                }
+            }
+            if (static_cast<uint8_t>(ch) < 0x20u) [[unlikely]] {
+                err = Error{ErrorCode::InvalidSyntax, cur.bom_offset() + start_raw_off + hit,
+                            "unescaped ASCII control character inside JSON string"};
+                return false;
+            }
+            if constexpr (requires { sink.direct_string_ptr(); }) {
+                if (std::string* dstr = sink.direct_string_ptr(); dstr != nullptr) [[likely]] {
+                    const bool p_hi = (hi_acc & 0x8080808080808080ULL) != 0ULL;
+                    if (dstr->size() < hit + 8u && chk_u8 && p_hi) {
+                        if (!simd::is_valid_utf8_l1(start, hit)) [[unlikely]] {
+                            return scan_json_quoted_cold(cur, sink, start, start, start_raw_off, true, err);
+                        }
+                    }
+                    const uint8_t umode = !chk_u8 ? 0u : (p_hi ? 2u : 1u);
+                    const char* after_q = nullptr;
+                    size_t eoff = 0;
+                    const ErrorCode ec = detail::unescape_json_to_string_wide(
+                        start, start + hit, cur.end_ptr(), umode, false, *dstr, after_q, eoff, cur.base_ptr());
+                    if (ec != ErrorCode::Ok) [[unlikely]] {
+                        err = Error{ec, cur.bom_offset() + eoff, "invalid JSON string"};
+                        return false;
+                    }
+                    cur.set_ptr(after_q);
+                    return true;
+                }
+            }
+            return scan_json_quoted_cold(cur, sink, start, start + hit, start_raw_off, (hi_acc & 0x8080808080808080ULL) != 0ULL, err);
+        }
+        return scan_json_quoted_cold(cur, sink, start, start + 64u, start_raw_off, (hi_acc & 0x8080808080808080ULL) != 0ULL, err);
+    }
+    return scan_json_quoted_cold(cur, sink, start, start, start_raw_off, false, err);
+}
+
+[[nodiscard]] VELORI_AINLINE bool scan_safe_f64_fast(const char*& __restrict p, double& out_val) noexcept {
+    const bool neg = (*p == '-');
+    const char* q = p + neg;
+    const uint8_t d0 = static_cast<uint8_t>(*q - '0');
+    if (d0 > 9u) [[unlikely]] return false;
+    uint64_t mant = d0;
+    ++q;
+    if (d0 == 0u) {
+        if (static_cast<uint8_t>(*q - '0') <= 9u) [[unlikely]] return false;
+    } else {
+        uint8_t d = static_cast<uint8_t>(*q - '0');
+        if (d <= 9u) {
+            mant = mant * 10ULL + d; ++q;
+            d = static_cast<uint8_t>(*q - '0');
+            if (d <= 9u) {
+                mant = mant * 10ULL + d; ++q;
+                d = static_cast<uint8_t>(*q - '0');
+                if (d <= 9u) {
+                    mant = mant * 10ULL + d; ++q;
+                    if (static_cast<uint8_t>(*q - '0') <= 9u) [[unlikely]] return false;
+                }
+            }
+        }
+    }
+    static constexpr double kClingerDiv8[9] = {
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8
+    };
+    size_t rf = 0u;
+    if (*q == '.') [[likely]] {
+        ++q;
+        const uint64_t wf = velori::detail::load_u64_le(q);
+        constexpr uint64_t kZero = 0x3030303030303030ULL;
+        constexpr uint64_t kNine = 0x3939393939393939ULL;
+        const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & 0x8080808080808080ULL;
+        if (nonf == 0ULL) [[unlikely]] return false;
+        rf = static_cast<size_t>(std::countr_zero(nonf) >> 3);
+        if (rf == 0u) [[unlikely]] return false;
+        mant = mant * num::detail::kPow10U64_8[rf] + num::detail::swar_parse_1_to_8_digits_le(wf, rf);
+        q += rf;
+    }
+    if ((*q | 0x20) == 'e' || !detail::kJsonStopLut[static_cast<uint8_t>(*q)]) [[unlikely]] return false;
+    // Clinger's Theorem: mant < 10^12 < 2^53 and 10^rf (rf <= 8 <= 22) are both 0-ULP exact in binary64!
+    const double d = static_cast<double>(mant) / kClingerDiv8[rf];
+    out_val = neg ? -d : d;
+    p = q;
+    return true;
+}
+
+template <typename Sink>
+[[nodiscard]] __attribute__((noinline)) bool scan_json_number_cold(TextCursor& cur, Sink& sink, Error& err) {
     using Target = typename Sink::target_type;
     const char* p = cur.ptr();
     const char* const start = p;
@@ -544,6 +875,23 @@ template <typename Sink>
     const size_t start_off = cur.offset();
 
     if constexpr (std::is_integral_v<Target> && !std::same_as<Target, bool> && !std::is_void_v<Target>) {
+        if constexpr (std::endian::native == std::endian::little && std::is_unsigned_v<Target>) {
+            if (p < safe_end && static_cast<uint8_t>(*p - '1') < 9u) [[likely]] {
+                const uint64_t wi = velori::detail::load_u64_le(p);
+                const uint64_t noni = (wi | (wi - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi)) & 0x8080808080808080ULL;
+                if (noni != 0ULL) [[likely]] {
+                    const size_t r = static_cast<size_t>(std::countr_zero(noni) >> 3);
+                    if (detail::kJsonStopLut[static_cast<uint8_t>(p[r])]) [[likely]] {
+                        const uint64_t v = num::detail::swar_parse_1_to_8_digits_le(wi, r);
+                        if (v <= static_cast<uint64_t>(std::numeric_limits<Target>::max())) [[likely]] {
+                            cur.set_ptr(p + r);
+                            return sink.on_u64(v, start_off, err);
+                        }
+                    }
+
+                }
+            }
+        }
         bool neg = false;
         if (*p == '-') {
             if constexpr (std::is_unsigned_v<Target>) {
@@ -642,6 +990,82 @@ template <typename Sink>
         }
     } else if constexpr ((std::same_as<Target, double> || std::same_as<Target, float>) &&
                          std::numeric_limits<Target>::is_iec559 && FLT_EVAL_METHOD == 0) {
+        if constexpr (std::endian::native == std::endian::little) {
+            if (p < safe_end) [[likely]] {
+                const bool neg = (*p == '-');
+                p += neg;
+                const uint8_t d0 = static_cast<uint8_t>(*p - '0');
+                if (d0 <= 9u) [[likely]] {
+                    constexpr uint64_t kZero = 0x3030303030303030ULL;
+                    constexpr uint64_t kNine = 0x3939393939393939ULL;
+                    constexpr uint64_t kHi   = 0x8080808080808080ULL;
+                    uint64_t mant = 0;
+                    int32_t exp10 = 0;
+                    if (d0 == 0u) {
+                        ++p;
+                        if (static_cast<uint8_t>(*p - '0') <= 9u) [[unlikely]] {
+                            err = Error{ErrorCode::InvalidNumber, start_off, "leading zero in JSON number"};
+                            return false;
+                        }
+                    } else {
+                        const uint64_t wi = velori::detail::load_u64_le(p);
+                        const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
+                        if (noni == 0ULL) [[unlikely]] { p = start; goto general_flt_entry; }
+                        const size_t ri = static_cast<size_t>(std::countr_zero(noni) >> 3);
+                        mant = num::detail::swar_parse_1_to_8_digits_le(wi, ri);
+                        p += ri;
+                    }
+                    if (*p == '.') [[likely]] {
+                        ++p;
+                        const uint64_t wf = velori::detail::load_u64_le(p);
+                        const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & kHi;
+                        if (nonf != 0ULL) [[likely]] {
+                            const size_t rf = static_cast<size_t>(std::countr_zero(nonf) >> 3);
+                            if (rf == 0u) [[unlikely]] {
+                                err = Error{ErrorCode::InvalidNumber, start_off, "missing digit after decimal point"};
+                                return false;
+                            }
+                            mant = mant * num::detail::kPow10U64_8[rf] +
+                                   num::detail::swar_parse_1_to_8_digits_le(wf, rf);
+                            exp10 = -static_cast<int32_t>(rf);
+                            p += rf;
+                        } else {
+                            p = start;
+                            goto general_flt_entry;
+                        }
+                    }
+                    if ((*p | 0x20) != 'e') [[likely]] {
+                        if (!detail::kJsonStopLut[static_cast<uint8_t>(*p)]) [[unlikely]] {
+                            err = Error{ErrorCode::InvalidNumber, start_off, "invalid trailing character in JSON number"};
+                            return false;
+                        }
+                        cur.set_ptr(p);
+                        static constexpr double kClingerPow10[9] = {
+                            1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8
+                        };
+                        double dval = 0.0;
+                        if ((mant >> 53) == 0ULL) [[likely]] {
+                            const double qd = static_cast<double>(mant) / kClingerPow10[-exp10];
+                            dval = neg ? -qd : qd;
+                        } else if (!num::detail::eisel_lemire_convert(mant, 0, exp10, neg, dval, false)) [[unlikely]] {
+                            if (!num::detail::fallback_parse_f64(start, static_cast<size_t>(p - start), dval)) {
+                                err = Error{ErrorCode::TypeMismatch, start_off, "floating-point overflow"};
+                                return false;
+                            }
+                        }
+                        if constexpr (std::same_as<Target, float>) {
+                            if (!std::isfinite(static_cast<float>(dval))) [[unlikely]] {
+                                err = Error{ErrorCode::TypeMismatch, start_off, "float overflow"};
+                                return false;
+                            }
+                        }
+                        return sink.on_f64(dval, start_off, err);
+                    }
+                    p = start;
+                }
+            }
+        }
+    general_flt_entry:
         const bool neg = (*p == '-');
         if (neg && ++p >= end) [[unlikely]] {
             err = Error{ErrorCode::InvalidNumber, start_off, "invalid JSON minus"};
@@ -660,20 +1084,14 @@ template <typename Sink>
                 err = Error{ErrorCode::InvalidNumber, start_off, "leading zero in JSON number"};
                 return false;
             }
-        } else if constexpr (std::endian::native == std::endian::little) {
-            if (p < safe_end) [[likely]] {
-                uint64_t w = 0;
-                std::memcpy(&w, p, 8u);
-                constexpr uint64_t kZero = 0x3030303030303030ULL;
-                constexpr uint64_t kNine = 0x3939393939393939ULL;
-                const uint64_t non = (w | (w - kZero) | (kNine - w)) & 0x8080808080808080ULL;
-                const size_t ri = (non == 0ULL) ? 8u : static_cast<size_t>(std::countr_zero(non) >> 3);
-                if (ri > 0u) {
-                    mant = mant * num::detail::kPow10U64_8[ri] + num::detail::swar_parse_1_to_8_digits_le(w, ri);
-                    digits += static_cast<int>(ri);
-                    p += ri;
-                }
-                if (ri == 8u) [[unlikely]] {
+        } else {
+            // Fast 1..3 extra integer digits (`-60`, `45`, `1234`) without SWAR setup overhead!
+            if (p < end && static_cast<uint8_t>(*p - '0') <= 9u) {
+                mant = mant * 10ULL + static_cast<uint8_t>(*p++ - '0');
+                ++digits;
+                if (p < end && static_cast<uint8_t>(*p - '0') <= 9u) {
+                    mant = mant * 10ULL + static_cast<uint8_t>(*p++ - '0');
+                    ++digits;
                     while (p < end) {
                         const uint8_t d = static_cast<uint8_t>(*p - '0');
                         if (d > 9u) break;
@@ -681,20 +1099,6 @@ template <typename Sink>
                         else goto slow_float_scan;
                     }
                 }
-            } else {
-                while (p < end) {
-                    const uint8_t d = static_cast<uint8_t>(*p - '0');
-                    if (d > 9u) break;
-                    if (digits < 19) [[likely]] { mant = mant * 10ULL + d; ++digits; ++p; }
-                    else goto slow_float_scan;
-                }
-            }
-        } else {
-            while (p < end) {
-                const uint8_t d = static_cast<uint8_t>(*p - '0');
-                if (d > 9u) break;
-                if (digits < 19) [[likely]] { mant = mant * 10ULL + d; ++digits; ++p; }
-                else goto slow_float_scan;
             }
         }
         {
@@ -893,6 +1297,93 @@ template <typename Sink>
         }
         cur.set_ptr(p);
         return sink.on_number(NumberToken{std::string_view(start, static_cast<size_t>(p - start)), start_off, kind}, err);
+    }
+}
+
+
+template <typename Sink>
+[[nodiscard]] VELORI_AINLINE bool scan_json_number(TextCursor& cur, Sink& sink, Error& err) {
+    using Target = typename Sink::target_type;
+    const char* p = cur.ptr();
+    const char* const safe_end = cur.safe_end_ptr();
+    const size_t start_off = cur.offset();
+
+    if constexpr (std::is_integral_v<Target> && !std::same_as<Target, bool> && !std::is_void_v<Target>) {
+        if constexpr (std::endian::native == std::endian::little) {
+            if (p < safe_end) [[likely]] {
+                if (*p == '0' && detail::kJsonStopLut[static_cast<uint8_t>(p[1])]) {
+                    cur.set_ptr(p + 1u);
+                    if constexpr (std::is_signed_v<Target>) return sink.on_i64(0, start_off, err);
+                    else return sink.on_u64(0ULL, start_off, err);
+                }
+                if constexpr (std::is_unsigned_v<Target>) {
+                    if (static_cast<uint8_t>(*p - '1') < 9u) [[likely]] {
+                        const uint64_t wi = velori::detail::load_u64_le(p);
+                        const uint64_t noni = (wi | (wi - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi)) & 0x8080808080808080ULL;
+                        if (noni != 0ULL) [[likely]] {
+                            const size_t r = static_cast<size_t>(std::countr_zero(noni) >> 3);
+                            if (detail::kJsonStopLut[static_cast<uint8_t>(p[r])]) [[likely]] {
+                                const uint64_t v = num::detail::swar_parse_1_to_8_digits_le(wi, r);
+                                if (v <= static_cast<uint64_t>(std::numeric_limits<Target>::max())) [[likely]] {
+                                    cur.set_ptr(p + r);
+                                    return sink.on_u64(v, start_off, err);
+                                }
+                            }
+                        } else if constexpr (sizeof(Target) == 8u) {
+                            const uint64_t wi2 = velori::detail::load_u64_le(p + 8u);
+                            const uint64_t noni2 = (wi2 | (wi2 - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi2)) & 0x8080808080808080ULL;
+                            if (noni2 != 0ULL) [[likely]] {
+                                const size_t r2 = static_cast<size_t>(std::countr_zero(noni2) >> 3);
+                                if (detail::kJsonStopLut[static_cast<uint8_t>(p[8u + r2])]) [[likely]] {
+                                    const uint64_t v = num::detail::swar_parse_1_to_8_digits_le(wi, 8u) * num::detail::kPow10U64_8[r2] +
+                                                       num::detail::swar_parse_1_to_8_digits_le(wi2, r2);
+                                    cur.set_ptr(p + 8u + r2);
+                                    return sink.on_u64(v, start_off, err);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    const uint32_t neg = (*p == '-') ? 1u : 0u;
+                    if (static_cast<uint8_t>(p[neg] - '1') < 9u) [[likely]] {
+                        const uint64_t wi = velori::detail::load_u64_le(p + neg);
+                        const uint64_t noni = (wi | (wi - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi)) & 0x8080808080808080ULL;
+                        if (noni != 0ULL) [[likely]] {
+                            const size_t r = static_cast<size_t>(std::countr_zero(noni) >> 3);
+                            if (detail::kJsonStopLut[static_cast<uint8_t>(p[neg + r])]) [[likely]] {
+                                const int64_t v = static_cast<int64_t>(num::detail::swar_parse_1_to_8_digits_le(wi, r));
+                                const int64_t sv = neg ? -v : v;
+                                if (sv >= static_cast<int64_t>(std::numeric_limits<Target>::min()) &&
+                                    sv <= static_cast<int64_t>(std::numeric_limits<Target>::max())) [[likely]] {
+                                    cur.set_ptr(p + neg + r);
+                                    return sink.on_i64(sv, start_off, err);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return scan_json_number_cold(cur, sink, err);
+    } else if constexpr ((std::same_as<Target, double> || std::same_as<Target, float>) &&
+                         std::numeric_limits<Target>::is_iec559 && FLT_EVAL_METHOD == 0) {
+        if constexpr (std::endian::native == std::endian::little) {
+            if (p < safe_end) [[likely]] {
+                double dval = 0.0;
+                if (scan_safe_f64_fast(p, dval)) [[likely]] {
+                    if constexpr (std::same_as<Target, float>) {
+                        if (!std::isfinite(static_cast<float>(dval))) [[unlikely]] {
+                            return scan_json_number_cold(cur, sink, err);
+                        }
+                    }
+                    cur.set_ptr(p);
+                    return sink.on_f64(dval, start_off, err);
+                }
+            }
+        }
+        return scan_json_number_cold(cur, sink, err);
+    } else {
+        return scan_json_number_cold(cur, sink, err);
     }
 }
 

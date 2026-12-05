@@ -23,9 +23,12 @@
 #include <source_location>
 #include <string>
 #include <string_view>
+#include <set>
+#include <span>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -82,6 +85,46 @@ struct Rename {
     constexpr bool operator==(const Rename&) const = default;
 };
 
+// First-class lossless semantic C++20 value wrappers shared across all dialects
+struct UndefinedVal {
+    constexpr bool operator==(const UndefinedVal&) const noexcept = default;
+};
+
+struct Decimal {
+    std::string digits{};
+    bool operator==(const Decimal&) const noexcept = default;
+};
+
+struct Symbol {
+    std::string name{};
+    bool operator==(const Symbol&) const noexcept = default;
+};
+
+struct Keyword {
+    std::string name{};
+    bool operator==(const Keyword&) const noexcept = default;
+};
+
+template <typename T>
+struct Tagged {
+    using value_type = T;
+    std::string tag{};
+    T value{};
+    bool operator==(const Tagged&) const = default;
+};
+
+template <typename ArgT = std::string, typename PropT = std::string>
+struct Record {
+    using arg_type = ArgT;
+    using prop_type = PropT;
+    std::string name{};
+    std::vector<ArgT> args{};
+    std::vector<std::pair<std::string, PropT>> props{};
+    std::vector<Record> children{};
+    bool has_block = false;
+    bool operator==(const Record&) const = default;
+};
+
 namespace reflect {
 
 template <typename T> struct is_attr : std::false_type {};
@@ -105,6 +148,31 @@ template <typename U, size_t N> requires (!std::same_as<std::remove_cv_t<U>, cha
 struct is_std_array<std::array<U, N>> : std::true_type {};
 template <typename T> inline constexpr bool is_std_array_v = is_std_array<std::remove_cvref_t<T>>::value;
 
+template <typename T> struct is_std_span : std::false_type {};
+template <typename U, size_t E> struct is_std_span<std::span<U, E>> : std::true_type {};
+template <typename T> inline constexpr bool is_std_span_v = is_std_span<std::remove_cvref_t<T>>::value;
+
+template <typename T> struct is_tuple_like : std::false_type {};
+template <typename... Ts> struct is_tuple_like<std::tuple<Ts...>> : std::true_type {};
+template <typename A, typename B> struct is_tuple_like<std::pair<A, B>> : std::true_type {};
+template <typename T> inline constexpr bool is_tuple_like_v = is_tuple_like<std::remove_cvref_t<T>>::value;
+
+template <typename T> struct is_tagged : std::false_type {};
+template <typename U> struct is_tagged<Tagged<U>> : std::true_type {};
+template <typename T> inline constexpr bool is_tagged_v = is_tagged<std::remove_cvref_t<T>>::value;
+
+template <typename T> struct is_record : std::false_type {};
+template <typename A, typename P> struct is_record<Record<A, P>> : std::true_type {};
+template <typename T> inline constexpr bool is_record_v = is_record<std::remove_cvref_t<T>>::value;
+
+template <typename T>
+inline constexpr bool is_semantic_wrapper_v =
+    std::same_as<std::remove_cvref_t<T>, UndefinedVal> ||
+    std::same_as<std::remove_cvref_t<T>, Decimal> ||
+    std::same_as<std::remove_cvref_t<T>, Symbol> ||
+    std::same_as<std::remove_cvref_t<T>, Keyword> ||
+    is_tagged_v<T> || is_record_v<T>;
+
 // A mutable, iterable sequence with append semantics, including proxy elements.
 template <typename T>
 concept SequenceContainerLike = requires(T& t, const T& ct, typename T::value_type value) {
@@ -116,6 +184,18 @@ concept SequenceContainerLike = requires(T& t, const T& ct, typename T::value_ty
 } && (!requires { typename T::key_type; })
   && (!std::is_convertible_v<const T&, std::string_view>);
 
+// Mathematical set container (`std::set`, `std::unordered_set`, `std::multiset`)
+template <typename T>
+concept SetContainerLike = requires(T& t, const T& ct, typename T::value_type value) {
+    typename T::key_type;
+    requires std::same_as<typename T::key_type, typename T::value_type>;
+    t.clear();
+    t.insert(std::move(value));
+    ct.begin();
+    ct.end();
+    ct.size();
+};
+
 // String-keyed associative containers, including flat hash maps.
 template <typename T>
 concept StringMapLike = requires(T& t, const T& ct, typename T::key_type key,
@@ -124,6 +204,20 @@ concept StringMapLike = requires(T& t, const T& ct, typename T::key_type key,
           || std::same_as<typename T::key_type, std::string_view>;
     t.clear();
     t[std::move(key)] = std::move(value);
+    ct.begin();
+    ct.end();
+    ct.size();
+};
+
+// String-keyed duplicate-key associative containers (`std::multimap`, `std::unordered_multimap`)
+template <typename T>
+concept StringMultiMapLike = requires(T& t, const T& ct, typename T::key_type key,
+                                      typename T::mapped_type value) {
+    requires std::same_as<typename T::key_type, std::string>
+          || std::same_as<typename T::key_type, std::string_view>;
+    requires (!StringMapLike<T>);
+    t.clear();
+    t.emplace(std::move(key), std::move(value));
     ct.begin();
     ct.end();
     ct.size();
@@ -303,9 +397,12 @@ template <typename T>
 concept ReflectableAggregate =
     std::is_aggregate_v<std::remove_cvref_t<T>> &&
     !std::is_array_v<std::remove_cvref_t<T>> &&
-    !is_std_array_v<T> &&
+    !is_std_array_v<T> && !is_std_span_v<T> && !is_tuple_like_v<T> &&
+    !is_semantic_wrapper_v<T> &&
     !is_attr_v<T> && !is_text_v<T> && !is_rename_v<T> &&
-    !is_optional_v<T> && !is_vector_v<T> && !is_string_map_v<T>;
+    !is_optional_v<T> && !is_vector_v<T> && !is_string_map_v<T> &&
+    !SetContainerLike<std::remove_cvref_t<T>> &&
+    !StringMultiMapLike<std::remove_cvref_t<T>>;
 
 template <ReflectableAggregate T>
 inline constexpr size_t field_count_v = detail::detect_arity<std::remove_cvref_t<T>>();
