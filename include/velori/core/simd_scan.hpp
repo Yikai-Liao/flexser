@@ -64,6 +64,22 @@ template <uint8_t CtrlLimit, uint8_t Stop0, uint8_t Stop1>
     return w | lt | e0 | e1;
 }
 
+// UTF-8-transparent 64-bit GPR SWAR detector: sets bit `8*k + 7` for the FIRST byte in `w`
+// equal to `QuoteChar`, `'\\'`, or `< 0x20`, and returns `0` for ALL printable ASCII and
+// ALL UTF-8 bytes (`0x80..0xFF`) without false positives or NEON->GPR transfer stalls!
+template <uint8_t QuoteChar = uint8_t('"')>
+[[nodiscard]] VELORI_AINLINE constexpr uint64_t quote_bs_ctrl_mask_u64(uint64_t w) noexcept {
+    constexpr uint64_t kOne = 0x0101010101010101ULL;
+    constexpr uint64_t k20  = 0x2020202020202020ULL;
+    constexpr uint64_t kHi  = 0x8080808080808080ULL;
+    const uint64_t xq = w ^ (kOne * QuoteChar);
+    const uint64_t xb = w ^ (kOne * uint8_t('\\'));
+    const uint64_t mq = (xq - kOne) & ~xq;
+    const uint64_t mb = (xb - kOne) & ~xb;
+    const uint64_t mc = (w - k20) & ~w;
+    return (mq | mb | mc) & kHi;
+}
+
 template <uint8_t CtrlLimit, uint8_t Stop0, uint8_t Stop1>
 [[nodiscard]] VELORI_AINLINE constexpr uint32_t special_or_hi_bits_u32(uint32_t w) noexcept {
     constexpr uint32_t kOne = 0x01010101u;

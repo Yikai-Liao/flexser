@@ -22,6 +22,7 @@
 #include "core/byte_sink.hpp"
 #include "core/dialect.hpp"
 #include "core/document.hpp"
+#include "core/dsl.hpp"
 #include "core/escape.hpp"
 #include "core/macros.hpp"
 #include "core/numbers.hpp"
@@ -91,7 +92,7 @@ namespace detail {
     if (fmt == Format::Auto) fmt = detect_format(src);
     switch (fmt) {
         case Format::Xml:     return xml::Parser{}.parse_into(doc, src);
-        case Format::Json:    return json::detail::parse_tls_into(doc, src);
+        case Format::Json:    return json::parse_into(doc, src);
         case Format::Toml:    return toml::parse_into(doc, src);
         case Format::Yaml:    return yaml::parse_into(doc, src);
         case Format::Ini:     return ini::parse_into(doc, src);

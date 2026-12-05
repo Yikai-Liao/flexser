@@ -202,6 +202,23 @@ template <typename Cursor, typename T>
         if (!decode_cursor(cur, inner, lifetime, err)) return false;
         out = std::move(inner);
         return true;
+    } else if constexpr (reflect::is_std_array_v<Clean>) {
+        if (!cur.check_sequence(err)) return false;
+        size_t idx = 0;
+        constexpr size_t N = std::tuple_size_v<Clean>;
+        const bool ok = cur.for_each_element(err, [&](auto& elem_cur) -> bool {
+            if (idx >= N) {
+                err = Error{ErrorCode::TypeMismatch, cur.offset(), "fixed std::array length exceeded"};
+                return false;
+            }
+            return decode_cursor(elem_cur, out[idx++], lifetime, err);
+        });
+        if (!ok) return false;
+        if (idx != N) {
+            err = Error{ErrorCode::TypeMismatch, cur.offset(), "fixed std::array length mismatch"};
+            return false;
+        }
+        return true;
     } else if constexpr (reflect::SequenceContainerLike<Clean>) {
         using ElemT = typename Clean::value_type;
         if (!cur.check_sequence(err)) return false;

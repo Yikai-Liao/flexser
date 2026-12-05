@@ -1,8 +1,11 @@
 // Copyright (c) 2026 Velori Contributors. SPDX-License-Identifier: MIT
 #include "../core/simd_hwy_internal.hpp"
+
+#include <velori/core/small_stack.hpp>
+#include <velori/core/utf8_dfa.hpp>
 #include <velori/formats/json.hpp>
 
-#include <bit>
+#include <cstdint>
 #include <cstring>
 
 namespace velori::json {
@@ -10,327 +13,462 @@ namespace detail {
 
 namespace {
 
-[[nodiscard]] VELORI_AINLINE uint32_t* unpack_bits_4way(
-    uint32_t* __restrict out, uint64_t bits, uint32_t base_idx) noexcept {
-    if (bits == 0) return out;
-    uint32_t* const next_out = out + static_cast<uint32_t>(std::popcount(bits));
-    while (bits != 0) {
-        out[0] = base_idx + static_cast<uint32_t>(std::countr_zero(bits)); bits &= bits - 1ULL;
-        out[1] = base_idx + static_cast<uint32_t>(std::countr_zero(bits)); bits &= bits - 1ULL;
-        out[2] = base_idx + static_cast<uint32_t>(std::countr_zero(bits)); bits &= bits - 1ULL;
-        out[3] = base_idx + static_cast<uint32_t>(std::countr_zero(bits)); bits &= bits - 1ULL;
-        out += 4;
-    }
-    return next_out;
-}
-
-HWY_BEFORE_NAMESPACE();
-
-[[nodiscard]] HWY_ATTR VELORI_AINLINE uint32_t* store_json_offsets(
-    uint32_t* __restrict out, uint64_t bits, uint32_t base) noexcept {
-#if HWY_ARCH_X86 && HWY_TARGET <= HWY_AVX3_DL
-    namespace hn = hwy::HWY_NAMESPACE;
-    const hn::FixedTag<uint8_t, 64> d8;
-    const hn::FixedTag<uint32_t, 16> d32;
-    const auto count = std::popcount(bits);
-    const auto offsets = hn::Compress(hn::Iota(d8, 0),
-        hn::LoadMaskBits(d8, reinterpret_cast<const uint8_t*>(&bits)));
-    const auto starts = hn::Set(d32, base);
-    hn::StoreU(hn::Add(starts, hn::PromoteTo(d32, hn::ExtractBlock<0>(offsets))), d32, out);
-    hn::StoreU(hn::Add(starts, hn::PromoteTo(d32, hn::ExtractBlock<1>(offsets))), d32, out + 16);
-    if (count > 32) {
-        hn::StoreU(hn::Add(starts, hn::PromoteTo(d32, hn::ExtractBlock<2>(offsets))), d32, out + 32);
-        hn::StoreU(hn::Add(starts, hn::PromoteTo(d32, hn::ExtractBlock<3>(offsets))), d32, out + 48);
-    }
-    return out + count;
-#else
-    return unpack_bits_4way(out, bits, base);
-#endif
-}
-
-[[nodiscard]] HWY_ATTR Stage1Result extract_json_tokens_hwy(
-    const char* buf, size_t len, uint32_t* __restrict out_start) noexcept {
-    namespace hn = hwy::HWY_NAMESPACE;
-    uint32_t* __restrict out = out_start;
-    uint64_t prev_in_q = 0, prev_esc = 0, prev_scalar = 0, any_bs = 0, ctrl_in_q = 0;
-    bool has_non_ascii = false;
-    size_t idx = 0;
-
-#if HWY_TARGET != HWY_SCALAR
-    const hn::CappedTag<uint8_t, 64> d;
-    const size_t N = hn::Lanes(d);
-    const auto v_dq   = hn::Set(d, uint8_t('"'));
-    const auto v_bs   = hn::Set(d, uint8_t('\\'));
-    const auto v_sp   = hn::Set(d, uint8_t(' '));
-    const auto v_ctrl = hn::Set(d, 0x20u);
-    const auto v_80   = hn::Set(d, 0x80u);
-    const auto v_0f   = hn::Set(d, 0x0Fu);
-    const auto v_zero = hn::Zero(d);
-    const auto lut_lo = hn::Dup128VecFromValues(d, 16,0,0,0,0,0,0,0,0,32, 33,2,4,40, 0,0);
-    const auto lut_hi = hn::Dup128VecFromValues(d, 32,0,20,1,0,10,0,10, 0,0,0,0,0,0,0,0);
-    auto v_any_bytes = v_zero;
-
-    auto classify_64 = [&](const uint8_t* ptr, uint64_t valid_mask) __attribute__((always_inline)) -> uint64_t {
-        uint64_t dq = 0, bs = 0, st = 0, ws = 0, ctrl = 0;
-        if constexpr (!HWY_HAVE_SCALABLE && hn::MaxLanes(d) == 16) {
-            const auto v0 = hn::LoadU(d, ptr + 0);
-            const auto v1 = hn::LoadU(d, ptr + 16);
-            const auto v2 = hn::LoadU(d, ptr + 32);
-            const auto v3 = hn::LoadU(d, ptr + 48);
-            v_any_bytes = hn::Or(v_any_bytes, hn::Or(hn::Or(v0, v1), hn::Or(v2, v3)));
-
-            dq = simd::mask_bits_4x16(d, hn::Eq(v0, v_dq), hn::Eq(v1, v_dq), hn::Eq(v2, v_dq), hn::Eq(v3, v_dq));
-
-            const auto m_bs0 = hn::Eq(v0, v_bs), m_bs1 = hn::Eq(v1, v_bs);
-            const auto m_bs2 = hn::Eq(v2, v_bs), m_bs3 = hn::Eq(v3, v_bs);
-            if (!hn::AllFalse(d, hn::Or(hn::Or(m_bs0, m_bs1), hn::Or(m_bs2, m_bs3)))) [[unlikely]] {
-                bs = simd::mask_bits_4x16(d, m_bs0, m_bs1, m_bs2, m_bs3);
-            }
-
-            const auto c0 = hn::And(hn::TableLookupBytes(lut_lo, hn::And(v0, v_0f)), hn::TableLookupBytes(lut_hi, hn::ShiftRight<4>(v0)));
-            const auto c1 = hn::And(hn::TableLookupBytes(lut_lo, hn::And(v1, v_0f)), hn::TableLookupBytes(lut_hi, hn::ShiftRight<4>(v1)));
-            const auto c2 = hn::And(hn::TableLookupBytes(lut_lo, hn::And(v2, v_0f)), hn::TableLookupBytes(lut_hi, hn::ShiftRight<4>(v2)));
-            const auto c3 = hn::And(hn::TableLookupBytes(lut_lo, hn::And(v3, v_0f)), hn::TableLookupBytes(lut_hi, hn::ShiftRight<4>(v3)));
-
-            st = simd::mask_bits_4x16(
-                d, hn::Ne(hn::And(c0, v_0f), v_zero), hn::Ne(hn::And(c1, v_0f), v_zero),
-                hn::Ne(hn::And(c2, v_0f), v_zero), hn::Ne(hn::And(c3, v_0f), v_zero));
-
-            const auto lt0 = hn::Lt(v0, v_ctrl), lt1 = hn::Lt(v1, v_ctrl);
-            const auto lt2 = hn::Lt(v2, v_ctrl), lt3 = hn::Lt(v3, v_ctrl);
-            if (hn::AllFalse(d, hn::Or(hn::Or(lt0, lt1), hn::Or(lt2, lt3)))) [[likely]] {
-                const auto sp0 = hn::Eq(v0, v_sp), sp1 = hn::Eq(v1, v_sp);
-                const auto sp2 = hn::Eq(v2, v_sp), sp3 = hn::Eq(v3, v_sp);
-                if (!hn::AllFalse(d, hn::Or(hn::Or(sp0, sp1), hn::Or(sp2, sp3)))) {
-                    ws = simd::mask_bits_4x16(d, sp0, sp1, sp2, sp3);
-                }
-            } else {
-                ws = simd::mask_bits_4x16(d, hn::Gt(c0, v_0f), hn::Gt(c1, v_0f), hn::Gt(c2, v_0f), hn::Gt(c3, v_0f));
-                if ((dq | prev_in_q) != 0) {
-                    ctrl = simd::mask_bits_4x16(d, lt0, lt1, lt2, lt3);
-                }
-            }
-        } else {
-            for (size_t off = 0; off < 64u; off += N) {
-                const auto v = hn::LoadU(d, ptr + off);
-                v_any_bytes = hn::Or(v_any_bytes, v);
-                dq |= simd::mask_bits_u64(d, hn::Eq(v, v_dq)) << off;
-                const auto m_bs = hn::Eq(v, v_bs);
-                if (!hn::AllFalse(d, m_bs)) [[unlikely]] bs |= simd::mask_bits_u64(d, m_bs) << off;
-                const auto c = hn::And(hn::TableLookupBytes(lut_lo, hn::And(v, v_0f)),
-                                       hn::TableLookupBytes(lut_hi, hn::ShiftRight<4>(v)));
-                st |= simd::mask_bits_u64(d, hn::Ne(hn::And(c, v_0f), v_zero)) << off;
-                ws |= simd::mask_bits_u64(d, hn::Gt(c, v_0f)) << off;
-                const auto m_lt = hn::Lt(v, v_ctrl);
-                if (!hn::AllFalse(d, m_lt)) ctrl |= simd::mask_bits_u64(d, m_lt) << off;
-            }
-        }
-        dq &= valid_mask;
-        bs &= valid_mask;
-        st &= valid_mask;
-        ctrl &= valid_mask;
-        any_bs |= bs;
-        const uint64_t udq = simd::unescaped_mask64(dq, bs, prev_esc);
-        const uint64_t inq = simd::prefix_xor_64(udq, prev_in_q);
-        ctrl_in_q |= (ctrl & (inq & ~udq));
-        const uint64_t scalar = valid_mask & ~(st | ws | inq | udq);
-        const uint64_t starts = scalar & ~((scalar << 1) | prev_scalar);
-        prev_scalar = scalar >> 63;
-        return udq | (st & ~inq) | starts;
-    };
-
-    for (; idx + 64u <= len; idx += 64u) {
-        const uint64_t bits = classify_64(reinterpret_cast<const uint8_t*>(buf + idx), ~uint64_t{0});
-        out = store_json_offsets(out, bits, static_cast<uint32_t>(idx));
-    }
-    if (idx < len) {
-        alignas(64) uint8_t tail[64]{};
-        const size_t rem = len - idx;
-        std::memcpy(tail, buf + idx, rem);
-        const uint64_t valid = (uint64_t{1} << rem) - 1u;
-        uint64_t bits = classify_64(tail, valid);
-        while (bits != 0) {
-            *out++ = static_cast<uint32_t>(idx) + static_cast<uint32_t>(std::countr_zero(bits));
-            bits &= bits - 1ULL;
-        }
-    }
-    has_non_ascii = !hn::AllTrue(d, hn::Lt(v_any_bytes, v_80));
-#else
-    for (; idx < len; idx += 64u) {
-        const size_t rem = (len - idx < 64u) ? (len - idx) : 64u;
-        const uint64_t valid_mask = (rem == 64u) ? ~uint64_t{0} : ((uint64_t{1} << rem) - 1u);
-        uint64_t dq = 0, bs = 0, st = 0, ws = 0, ctrl = 0;
-        for (size_t i = 0; i < rem; ++i) {
-            const auto b = static_cast<uint8_t>(buf[idx + i]);
-            const uint64_t bit = uint64_t{1} << i;
-            if (b == '"') dq |= bit;
-            else if (b == '\\') bs |= bit;
-            else if (b == '{' || b == '}' || b == '[' || b == ']' || b == ':' || b == ',') st |= bit;
-            if (is_json_whitespace(static_cast<char>(b))) ws |= bit;
-            if (b < 0x20u) ctrl |= bit;
-            if (b >= 0x80u) has_non_ascii = true;
-        }
-        any_bs |= bs;
-        const uint64_t udq = simd::unescaped_mask64(dq, bs, prev_esc);
-        const uint64_t inq = simd::prefix_xor_64_swar(udq, prev_in_q);
-        ctrl_in_q |= (ctrl & (inq & ~udq));
-        const uint64_t scalar = valid_mask & ~(st | ws | inq | udq);
-        const uint64_t starts = scalar & ~((scalar << 1) | prev_scalar);
-        prev_scalar = scalar >> 63;
-        uint64_t bits = udq | (st & ~inq) | starts;
-        while (bits != 0) {
-            *out++ = static_cast<uint32_t>(idx) + static_cast<uint32_t>(std::countr_zero(bits));
-            bits &= bits - 1ULL;
-        }
-    }
-#endif
-    out[0] = out[1] = static_cast<uint32_t>(len);
-    return Stage1Result{
-        static_cast<size_t>(out - out_start),
-        any_bs != 0,
-        prev_in_q != 0,
-        ctrl_in_q != 0,
-        has_non_ascii
-    };
-}
-
-HWY_AFTER_NAMESPACE();
-
-class JsonTapeWriter {
-public:
-    JsonTapeWriter(Document& doc, const JsonCursor& cursor, Error& err)
-        : tape_(doc, Format::Json, cursor.source().input.data(), cursor.source().input.size(),
-                (cursor.remaining() / 2u) + 8u),
-          out_(tape_.reserve_raw_batch((cursor.remaining() / 2u) + 8u)),
-          base_(tape_.nodes().data()),
-          source_(cursor.source()),
-          err_(err) {}
-
-    using Container = uint32_t;
-    struct Span { uint32_t offset = 0, size = 0; bool in_arena = false; };
-    using Key = Span;
-
-    [[nodiscard]] VELORI_AINLINE bool key(JsonString member, Key& key) { return resolve(member, key); }
-
-    [[nodiscard]] VELORI_AINLINE Container open(NodeKind kind, const Key& key, Container parent) {
-        const auto idx = static_cast<uint32_t>(out_ - base_);
-        uint32_t k_pack = key.size;
-        if (k_pack > TapeNode::kMaxFastKey) [[unlikely]] {
-            k_pack = TapeNode::kKeySentinel;
-            tape_.overflows().push_back(OverflowSpan{idx, key.size, 0u});
-        }
-        *out_++ = TapeNode::make_container(kind, parent, key.offset, k_pack, idx + 1u, key.in_arena);
-        return idx;
-    }
-
-    VELORI_AINLINE void close(Container child) noexcept {
-        base_[child].val_or_end = static_cast<uint32_t>(out_ - base_);
-    }
-
-    VELORI_AINLINE void finish() noexcept {
-        tape_.commit_raw_batch(out_);
-        tape_.finish();
-    }
-
-    [[nodiscard]] VELORI_AINLINE bool string(JsonString token, const Key& key, Container parent) {
-        Span value;
-        if (!resolve(token, value)) return false;
-        emit_raw_leaf(NodeKind::String, parent, key, value.offset, value.size, value.in_arena, false);
-        return true;
-    }
-
-    VELORI_AINLINE void scalar(NodeKind kind, uint32_t offset, std::string_view raw, const Key& key, Container parent) {
-        emit_raw_leaf(kind, parent, key, offset, static_cast<uint32_t>(raw.size()), false,
-                      kind == NodeKind::Bool && raw.front() == 't');
-    }
-
-private:
-    VELORI_AINLINE void emit_raw_leaf(
-        NodeKind kind, uint32_t parent, const Span& k,
-        uint32_t voff, uint32_t vlen, bool v_arena, bool bval) {
-        const auto idx = static_cast<uint32_t>(out_ - base_);
-        uint32_t k_pack = k.size;
-        uint32_t v_pack = vlen;
-        if (k_pack > TapeNode::kMaxFastKey || v_pack > TapeNode::kMaxFastVal) [[unlikely]] {
-            if (k_pack > TapeNode::kMaxFastKey) k_pack = TapeNode::kKeySentinel;
-            if (v_pack > TapeNode::kMaxFastVal) v_pack = TapeNode::kValSentinel;
-            tape_.overflows().push_back(OverflowSpan{idx, k.size, vlen});
-        }
-        *out_++ = TapeNode::make_fast_leaf(kind, parent, k.offset, k_pack, voff, v_pack, bval, k.in_arena, v_arena);
-    }
-
-    [[nodiscard]] VELORI_AINLINE bool resolve(JsonString token, Span& span) {
-        const auto size = token.close - token.open - 1u;
-        if (!source_.has_backslash) [[likely]] {
-            span = {token.open + 1u, size, false};
-            return true;
-        }
-        const char* raw_p = source_.input.data() + token.open + 1u;
-        const auto* first = static_cast<const char*>(std::memchr(raw_p, '\\', size));
-        if (!first) [[likely]] {
-            span = {token.open + 1u, size, false};
-            return true;
-        }
-        auto& arena = tape_.arena();
-        char* dest = arena.alloc_raw(size + 4u, span.offset);
-        size_t written = 0;
-        if (!escape::detail::unescape_backslash_from(raw_p, size, first, dest, written, true)) [[unlikely]] {
-            err_ = Error{ErrorCode::InvalidEscape, token.open, "invalid JSON string escape"};
-            return false;
-        }
-        arena.commit_used(span.offset, written);
-        span.size = static_cast<uint32_t>(written);
-        span.in_arena = true;
-        return true;
-    }
-
-    TapeBuilder tape_;
-    TapeNode* __restrict out_ = nullptr;
-    TapeNode* const base_ = nullptr;
-    const JsonSource source_;
-    Error& err_;
+struct UntypedFrame {
+    uint32_t container_idx = 0u;
+    char closer = '\0';
 };
 
-} // namespace
+struct RawSpan {
+    uint32_t off = 0u;
+    uint32_t len = 0u;
+    bool in_arena = false;
+};
 
-Stage1Result extract_json_tokens(
-    const char* buf, size_t len, uint32_t* __restrict out_start) noexcept {
-    return extract_json_tokens_hwy(buf, len, out_start);
-}
+template <bool BuildTape>
+[[nodiscard]] bool run_json_untyped_fast(
+    std::string_view input, size_t bom, uint32_t max_depth, bool validate_utf8,
+    TapeBuilder* __restrict tb, Error& err) {
+    const char* __restrict p = input.data();
+    const char* const base_in = p;
+    const char* const end_in = p + input.size();
+    const char* const safe_end = input.size() >= 64u ? (end_in - 64u) : base_in;
+    uint32_t depth_rem = max_depth;
 
-JsonScratch& tls_json_scratch() noexcept {
-    thread_local JsonScratch sc;
-    return sc;
-}
+    TapeNode* __restrict out = nullptr;
+    TapeNode* __restrict tape_base = nullptr;
+    StringArena* __restrict arena = nullptr;
+    PodBuffer<OverflowSpan>* __restrict overflows = nullptr;
+    if constexpr (BuildTape) {
+        out = tb->reserve_raw_batch((input.size() / 2u) + 8u);
+        tape_base = tb->nodes().data();
+        arena = &tb->arena();
+        overflows = &tb->overflows();
+    }
 
-Result<void> build_json_dom(
-    Document& doc, std::string_view input, ParseOptions opts, JsonScratch& scratch) {
-    return read_json_input(input, opts, scratch, [&](JsonCursor& cur, Error& err) {
-        JsonTapeWriter writer(doc, cur, err);
-        if (!walk_json_value(cur, writer, err)) return false;
-        if (cur.empty()) writer.finish();
+    char esc_stack[1024];
+    std::string esc_overflow;
+
+    // Pure GPR SWAR whitespace skipper (`0` NEON->GPR reduction stalls on indentation!)
+    auto skip_ws = [&]() __attribute__((always_inline)) {
+        if (p < end_in && static_cast<uint8_t>(*p) > 0x20u) [[likely]] return;
+        if (p < safe_end) {
+            if (!dsl::detail::is_json_ws(*p)) return;
+            ++p;
+            if (static_cast<uint8_t>(*p) > 0x20u) return;
+            while (p < safe_end && velori::detail::load_u64_le(p) == 0x2020202020202020ULL) {
+                p += 8u;
+            }
+            if (p < safe_end && velori::detail::load_u32_le(p) == 0x20202020u) {
+                p += 4u;
+            }
+            while (p < end_in && dsl::detail::is_json_ws(*p)) ++p;
+            return;
+        }
+        while (p < end_in && dsl::detail::is_json_ws(*p)) ++p;
+    };
+
+    // Pure GPR SWAR `< MaxInline` scanner + single-pass `scan_or_unescape_json_wide` escape hatch!
+    auto scan_string = [&]<size_t MaxInline>(RawSpan& span) __attribute__((always_inline)) -> bool {
+        const char* const s_start = p;
+        const auto raw_off = static_cast<uint32_t>(s_start - base_in);
+        const char* resume = s_start;
+        uint64_t hi_acc = 0ULL;
+
+        if (p < safe_end) [[likely]] {
+            for (size_t off = 0; off < MaxInline; off += 8u) {
+                const uint64_t w = velori::detail::load_u64_le(s_start + off);
+                const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
+                if (m == 0ULL) [[likely]] {
+                    hi_acc |= w;
+                    continue;
+                }
+                const size_t rel = static_cast<size_t>(std::countr_zero(m) >> 3);
+                const size_t hit = off + rel;
+                if (rel > 0u) hi_acc |= (w << ((8u - rel) * 8u));
+                const char ch = s_start[hit];
+                if (ch == '"') [[likely]] {
+                    if (validate_utf8 && (hi_acc & 0x8080808080808080ULL) != 0ULL) {
+                        const size_t ok_len = utf8::valid_up_to(std::string_view(s_start, hit));
+                        if (ok_len != hit) [[unlikely]] {
+                            err = Error{ErrorCode::InvalidUtf8, bom + raw_off + ok_len,
+                                        "invalid UTF-8 in JSON string"};
+                            return false;
+                        }
+                    }
+                    p = s_start + hit + 1u;
+                    if constexpr (BuildTape) {
+                        span = RawSpan{hit == 0u ? 0u : raw_off, static_cast<uint32_t>(hit), false};
+                    }
+                    return true;
+                }
+                if (static_cast<uint8_t>(ch) < 0x20u) [[unlikely]] {
+                    err = Error{ErrorCode::InvalidSyntax, bom + raw_off + hit,
+                                "unescaped ASCII control character inside JSON string"};
+                    return false;
+                }
+                resume = s_start + hit;
+                goto wide_str;
+            }
+            resume = s_start + MaxInline;
+        }
+
+    wide_str:
+        const char* out_data = nullptr;
+        size_t out_len = 0;
+        bool escaped = false;
+        const char* after_q = nullptr;
+        size_t eoff = 0;
+        const ErrorCode ec = dsl::detail::scan_or_unescape_json_wide(
+            s_start, resume, end_in, validate_utf8,
+            (hi_acc & 0x8080808080808080ULL) != 0ULL, BuildTape,
+            esc_stack, sizeof(esc_stack), esc_overflow,
+            out_data, out_len, escaped, after_q, eoff, base_in);
+        if (ec != ErrorCode::Ok) [[unlikely]] {
+            err = Error{ec, bom + eoff, "invalid JSON string"};
+            return false;
+        }
+        p = after_q;
+        if constexpr (BuildTape) {
+            if (!escaped) [[likely]] {
+                span = RawSpan{out_len == 0u ? 0u : raw_off, static_cast<uint32_t>(out_len), false};
+            } else {
+                const uint32_t aoff = arena->append(std::string_view(out_data, out_len));
+                span = RawSpan{aoff, static_cast<uint32_t>(out_len), true};
+            }
+        }
         return true;
-    });
+    };
+
+    auto scan_number_span = [&](uint32_t& out_off, uint32_t& out_len, NodeKind& out_kind)
+        __attribute__((always_inline)) -> bool {
+        const char* const n_start = p;
+        const auto raw_off = static_cast<uint32_t>(n_start - base_in);
+        if (*p == '-') {
+            if (++p >= end_in) [[unlikely]] {
+                err = Error{ErrorCode::InvalidNumber, bom + raw_off, "lone minus in JSON"};
+                return false;
+            }
+        }
+        const uint8_t d0 = static_cast<uint8_t>(*p - '0');
+        if (d0 > 9u) [[unlikely]] {
+            err = Error{ErrorCode::InvalidNumber, bom + raw_off, "expected digit in JSON number"};
+            return false;
+        }
+        ++p;
+        if (d0 == 0u) {
+            if (p < end_in && static_cast<uint8_t>(*p - '0') <= 9u) [[unlikely]] {
+                err = Error{ErrorCode::InvalidNumber, bom + raw_off, "leading zero in JSON number"};
+                return false;
+            }
+        } else if (p < safe_end) [[likely]] {
+            size_t r = num::detail::swar_digit_run8(p);
+            p += r;
+            if (r == 8u) [[unlikely]] {
+                while (p < safe_end) { r = num::detail::swar_digit_run8(p); p += r; if (r < 8u) break; }
+                while (p < end_in && static_cast<uint8_t>(*p - '0') <= 9u) ++p;
+            }
+        } else {
+            while (p < end_in && static_cast<uint8_t>(*p - '0') <= 9u) ++p;
+        }
+
+        NodeKind nkind = NodeKind::Int;
+        if (p < end_in && *p == '.') {
+            nkind = NodeKind::Float;
+            ++p;
+            if (p < safe_end) [[likely]] {
+                size_t rf = num::detail::swar_digit_run8(p);
+                if (rf == 0u) [[unlikely]] {
+                    err = Error{ErrorCode::InvalidNumber, bom + raw_off, "missing fraction digits"};
+                    return false;
+                }
+                p += rf;
+                if (rf == 8u) [[unlikely]] {
+                    while (p < safe_end) { rf = num::detail::swar_digit_run8(p); p += rf; if (rf < 8u) break; }
+                    while (p < end_in && static_cast<uint8_t>(*p - '0') <= 9u) ++p;
+                }
+            } else {
+                if (p >= end_in || static_cast<uint8_t>(*p - '0') > 9u) [[unlikely]] {
+                    err = Error{ErrorCode::InvalidNumber, bom + raw_off, "missing fraction digits"};
+                    return false;
+                }
+                do { ++p; } while (p < end_in && static_cast<uint8_t>(*p - '0') <= 9u);
+            }
+        }
+        if (p < end_in && (*p == 'e' || *p == 'E')) [[unlikely]] {
+            nkind = NodeKind::Float;
+            ++p;
+            if (p < end_in && (*p == '+' || *p == '-')) ++p;
+            if (p >= end_in || static_cast<uint8_t>(*p - '0') > 9u) {
+                err = Error{ErrorCode::InvalidNumber, bom + raw_off, "missing exponent digits"};
+                return false;
+            }
+            ++p;
+            while (p < end_in && static_cast<uint8_t>(*p - '0') <= 9u) ++p;
+        }
+        if (p < end_in && !dsl::detail::kJsonStopLut[static_cast<uint8_t>(*p)]) [[unlikely]] {
+            err = Error{ErrorCode::InvalidNumber, bom + raw_off, "invalid trailing character in JSON number"};
+            return false;
+        }
+        out_off = raw_off;
+        out_len = static_cast<uint32_t>(p - n_start);
+        out_kind = nkind;
+        return true;
+    };
+
+    auto emit_leaf = [&](NodeKind kind, uint32_t parent, const RawSpan& k,
+                         uint32_t voff, uint32_t vlen, bool varena, bool bflag) __attribute__((always_inline)) {
+        if constexpr (BuildTape) {
+            const auto idx = static_cast<uint32_t>(out - tape_base);
+            uint32_t kp = k.len;
+            uint32_t vp = vlen;
+            if (kp > TapeNode::kMaxFastKey || vp > TapeNode::kMaxFastVal) [[unlikely]] {
+                if (kp > TapeNode::kMaxFastKey) kp = TapeNode::kKeySentinel;
+                if (vp > TapeNode::kMaxFastVal) vp = TapeNode::kValSentinel;
+                overflows->push_back(OverflowSpan{idx, k.len, vlen});
+            }
+            *out++ = TapeNode::make_fast_leaf(kind, parent, k.off, kp, voff, vp, bflag, k.in_arena, varena);
+        }
+    };
+
+    velori::detail::SmallStack<UntypedFrame, 64> stack;
+    UntypedFrame frame{0u, '\0'};
+
+    for (;;) {
+        RawSpan key{};
+        if (frame.closer == '}') {
+            if (p >= end_in) [[unlikely]] {
+                err = Error{ErrorCode::UnexpectedEof, bom + static_cast<size_t>(p - base_in), "unexpected EOF"};
+                return false;
+            }
+            if (*p != '"') {
+                skip_ws();
+                if (p >= end_in || *p != '"') [[unlikely]] {
+                    err = Error{p >= end_in ? ErrorCode::UnexpectedEof : ErrorCode::InvalidSyntax,
+                                bom + static_cast<size_t>(p - base_in), "expected quoted key in JSON object"};
+                    return false;
+                }
+            }
+            ++p;
+            if (!scan_string.template operator()<32u>(key)) return false;
+            if (p < end_in && *p == ':') [[likely]] {
+                ++p;
+            } else {
+                skip_ws();
+                if (p >= end_in || *p != ':') [[unlikely]] {
+                    err = Error{p >= end_in ? ErrorCode::UnexpectedEof : ErrorCode::InvalidSyntax,
+                                bom + static_cast<size_t>(p - base_in), "expected ':' after JSON key"};
+                    return false;
+                }
+                ++p;
+            }
+        } else if (frame.closer == ']') {
+            // Fast inner array numeric run (`[-60.123456, 45.654321]` in `Float Geometry`!):
+            while (p < end_in) {
+                char ac = *p;
+                if (static_cast<uint8_t>(ac) <= 0x20u) {
+                    skip_ws();
+                    if (p >= end_in) break;
+                    ac = *p;
+                }
+                if (ac != '-' && static_cast<uint8_t>(ac - '0') > 9u) break;
+                uint32_t noff = 0, nlen = 0;
+                NodeKind nkind = NodeKind::Int;
+                if (!scan_number_span(noff, nlen, nkind)) return false;
+                if constexpr (BuildTape) {
+                    const auto idx = static_cast<uint32_t>(out - tape_base);
+                    uint32_t vp = nlen;
+                    if (vp > TapeNode::kMaxFastVal) [[unlikely]] {
+                        vp = TapeNode::kValSentinel;
+                        overflows->push_back(OverflowSpan{idx, 0u, nlen});
+                    }
+                    *out++ = TapeNode::make_fast_leaf(nkind, frame.container_idx, 0u, 0u, noff, vp, false, false, false);
+                }
+                if (p < end_in && *p == ',') [[likely]] {
+                    ++p;
+                    continue;
+                }
+                goto after_value;
+            }
+        }
+
+        {
+            if (p >= end_in) [[unlikely]] {
+                err = Error{ErrorCode::UnexpectedEof, bom + static_cast<size_t>(p - base_in), "unexpected EOF"};
+                return false;
+            }
+            char c = *p;
+            if (static_cast<uint8_t>(c) <= 0x20u) {
+                skip_ws();
+                if (p >= end_in) [[unlikely]] {
+                    err = Error{ErrorCode::UnexpectedEof, bom + static_cast<size_t>(p - base_in), "unexpected EOF"};
+                    return false;
+                }
+                c = *p;
+            }
+
+            switch (c) {
+                case '"': {
+                    ++p;
+                    RawSpan val{};
+                    if (!scan_string.template operator()<64u>(val)) return false;
+                    emit_leaf(NodeKind::String, frame.container_idx, key, val.off, val.len, val.in_arena, false);
+                    break;
+                }
+                case '{':
+                case '[': {
+                    if (depth_rem == 0u) [[unlikely]] {
+                        err = Error{ErrorCode::DepthLimitExceeded, bom + static_cast<size_t>(p - base_in),
+                                    "JSON nesting exceeds max_depth"};
+                        return false;
+                    }
+                    --depth_rem;
+                    ++p;
+                    const bool is_obj = (c == '{');
+                    const char child_closer = is_obj ? '}' : ']';
+                    uint32_t child_idx = 0u;
+                    if constexpr (BuildTape) {
+                        child_idx = static_cast<uint32_t>(out - tape_base);
+                        uint32_t kp = key.len;
+                        if (kp > TapeNode::kMaxFastKey) [[unlikely]] {
+                            kp = TapeNode::kKeySentinel;
+                            overflows->push_back(OverflowSpan{child_idx, key.len, 0u});
+                        }
+                        *out++ = TapeNode::make_container(
+                            is_obj ? NodeKind::Object : NodeKind::Array,
+                            frame.container_idx, key.off, kp, child_idx + 1u, key.in_arena);
+                    }
+                    if (p < end_in && *p == child_closer) {
+                        ++p;
+                        ++depth_rem;
+                        break;
+                    }
+                    skip_ws();
+                    if (p < end_in && *p == child_closer) {
+                        ++p;
+                        ++depth_rem;
+                        break;
+                    }
+                    stack.push_unchecked_within_cap(frame);
+                    frame = UntypedFrame{child_idx, child_closer};
+                    continue;
+                }
+                case 't': {
+                    const size_t off = static_cast<size_t>(p - base_in);
+                    const bool ok = (p < safe_end) ? (velori::detail::load_u32_le(p) == velori::detail::load_u32_le("true"))
+                                                   : (static_cast<size_t>(end_in - p) >= 4u && std::memcmp(p, "true", 4u) == 0);
+                    if (!ok || (p + 4u < end_in && !dsl::detail::kJsonStopLut[static_cast<uint8_t>(p[4])])) [[unlikely]] {
+                        err = Error{ErrorCode::InvalidSyntax, bom + off, "invalid JSON true literal"};
+                        return false;
+                    }
+                    p += 4u;
+                    emit_leaf(NodeKind::Bool, frame.container_idx, key, 0u, 0u, false, true);
+                    break;
+                }
+                case 'f': {
+                    const size_t off = static_cast<size_t>(p - base_in);
+                    const bool ok = (p < safe_end)
+                                        ? (velori::detail::load_u32_le(p) == velori::detail::load_u32_le("fals") && p[4] == 'e')
+                                        : (static_cast<size_t>(end_in - p) >= 5u && std::memcmp(p, "false", 5u) == 0);
+                    if (!ok || (p + 5u < end_in && !dsl::detail::kJsonStopLut[static_cast<uint8_t>(p[5])])) [[unlikely]] {
+                        err = Error{ErrorCode::InvalidSyntax, bom + off, "invalid JSON false literal"};
+                        return false;
+                    }
+                    p += 5u;
+                    emit_leaf(NodeKind::Bool, frame.container_idx, key, 0u, 0u, false, false);
+                    break;
+                }
+                case 'n': {
+                    const size_t off = static_cast<size_t>(p - base_in);
+                    const bool ok = (p < safe_end) ? (velori::detail::load_u32_le(p) == velori::detail::load_u32_le("null"))
+                                                   : (static_cast<size_t>(end_in - p) >= 4u && std::memcmp(p, "null", 4u) == 0);
+                    if (!ok || (p + 4u < end_in && !dsl::detail::kJsonStopLut[static_cast<uint8_t>(p[4])])) [[unlikely]] {
+                        err = Error{ErrorCode::InvalidSyntax, bom + off, "invalid JSON null literal"};
+                        return false;
+                    }
+                    p += 4u;
+                    emit_leaf(NodeKind::Null, frame.container_idx, key, 0u, 0u, false, false);
+                    break;
+                }
+                case '-':
+                case '0': case '1': case '2': case '3': case '4':
+                case '5': case '6': case '7': case '8': case '9': {
+                    uint32_t noff = 0, nlen = 0;
+                    NodeKind nkind = NodeKind::Int;
+                    if (!scan_number_span(noff, nlen, nkind)) return false;
+                    emit_leaf(nkind, frame.container_idx, key, noff, nlen, false, false);
+                    break;
+                }
+                default:
+                    err = Error{ErrorCode::InvalidSyntax, bom + static_cast<size_t>(p - base_in),
+                                "unexpected character in JSON value"};
+                    return false;
+            }
+        }
+
+    after_value:
+        while (frame.closer != '\0') {
+            if (p < end_in && *p == ',') [[likely]] {
+                ++p;
+                break;
+            }
+            if (p < end_in && *p == frame.closer) [[likely]] {
+                ++p;
+                ++depth_rem;
+                if constexpr (BuildTape) {
+                    tape_base[frame.container_idx].val_or_end = static_cast<uint32_t>(out - tape_base);
+                }
+                frame = stack.pop();
+                continue;
+            }
+            skip_ws();
+            if (p < end_in && *p == ',') {
+                ++p;
+                break;
+            }
+            if (p < end_in && *p == frame.closer) {
+                ++p;
+                ++depth_rem;
+                if constexpr (BuildTape) {
+                    tape_base[frame.container_idx].val_or_end = static_cast<uint32_t>(out - tape_base);
+                }
+                frame = stack.pop();
+                continue;
+            }
+            err = Error{p >= end_in ? ErrorCode::UnexpectedEof : ErrorCode::InvalidSyntax,
+                        bom + static_cast<size_t>(p - base_in),
+                        "expected ',' or closing delimiter in JSON container"};
+            return false;
+        }
+        if (frame.closer == '\0') {
+            skip_ws();
+            if (p != end_in) [[unlikely]] {
+                err = Error{ErrorCode::InvalidSyntax, bom + static_cast<size_t>(p - base_in),
+                            "trailing tokens after JSON root"};
+                return false;
+            }
+            if constexpr (BuildTape) {
+                tb->commit_raw_batch(out);
+                tb->finish();
+            }
+            return true;
+        }
+    }
 }
 
-Result<void> parse_tls_into(Document& doc, std::string_view input, ParseOptions opts) {
-    return with_json_scratch([&](JsonScratch& scratch) { return build_json_dom(doc, input, opts, scratch); });
-}
-
-void write_dom_node_json(velori::detail::ByteSink& sink, Node n) {
+void write_dom_node_general_json(velori::detail::ByteSink& sink, Node n) {
     if (!n || n.is_null()) { sink.put_raw("null", 4); return; }
     switch (n.kind()) {
-        case NodeKind::Bool:   sink.put_bool(n.as<bool>()); break;
+        case NodeKind::Bool: sink.put_bool(n.as<bool>()); break;
         case NodeKind::Int:
             if (n.format() == Format::Json) sink.put_sv(n.text());
             else if (const auto value = n.try_as<int64_t>()) sink.put_i64(*value);
             else if (const auto value = n.try_as<uint64_t>()) sink.put_u64(*value);
-            else sink.put_sv("null");
+            else sink.put_raw("null", 4);
             break;
         case NodeKind::Float:
             if (n.format() == Format::Json) sink.put_sv(n.text());
             else if (const auto value = n.try_as<double>()) sink.put_f64<num::FloatStyle::Shortest>(*value);
-            else sink.put_sv("null");
+            else sink.put_raw("null", 4);
             break;
         case NodeKind::Date:
         case NodeKind::Time:
@@ -338,14 +476,16 @@ void write_dom_node_json(velori::detail::ByteSink& sink, Node n) {
         case NodeKind::OffsetDateTime:
         case NodeKind::String:
         case NodeKind::Text:
-        case NodeKind::CData:  sink.put_double_quoted(n.text()); break;
+        case NodeKind::CData:
+            sink.put_double_quoted(n.text());
+            break;
         case NodeKind::Array: {
             sink.put_char('[');
             bool first = true;
             for (Node c = n.first_child(); c; c = c.next_sibling()) {
                 if (!first) sink.put_char(',');
                 first = false;
-                write_dom_node_json(sink, c);
+                write_dom_node_general_json(sink, c);
             }
             sink.put_char(']');
             break;
@@ -369,7 +509,7 @@ void write_dom_node_json(velori::detail::ByteSink& sink, Node n) {
                 first = false;
                 sink.put_double_quoted(c.name());
                 sink.put_char(':');
-                write_dom_node_json(sink, c);
+                write_dom_node_general_json(sink, c);
             }
             sink.put_char('}');
             break;
@@ -380,13 +520,270 @@ void write_dom_node_json(velori::detail::ByteSink& sink, Node n) {
     }
 }
 
-} // namespace detail
-
-Result<void> validate(std::string_view input, ParseOptions opts) {
-    return detail::with_json_scratch([&](detail::JsonScratch& scratch) {
-        return detail::read_json_input(input, opts, scratch, detail::skip_json_value);
-    });
+VELORI_AINLINE void copy_slice_fast(
+    char*& __restrict dst, const char* __restrict src, size_t n, const char* in_safe_end) noexcept {
+    if (n <= 16u && src <= in_safe_end) [[likely]] {
+        std::memcpy(dst, src, 16u);
+        dst += n;
+        return;
+    }
+    if (n <= 32u && src + 16u <= in_safe_end) [[likely]] {
+        std::memcpy(dst, src, 16u);
+        std::memcpy(dst + 16u, src + 16u, 16u);
+        dst += n;
+        return;
+    }
+    std::memcpy(dst, src, n);
+    dst += n;
 }
+
+} // namespace
+
+bool skip_json_subtree(dsl::TextCursor& cur, Error& err) noexcept {
+    velori::detail::SmallStack<char, 64> stack;
+    char closer = '\0';
+    for (;;) {
+        if (closer == '}') {
+            cur.skip_json_ws();
+            if (!cur.consume_if('"')) {
+                return cur.fail(err, cur.eof() ? ErrorCode::UnexpectedEof : ErrorCode::InvalidSyntax,
+                                "expected quoted key during JSON skip");
+            }
+            dialect::ValidateSink vs{};
+            if (!dsl::scan_json_quoted(cur, vs, err)) return false;
+            cur.skip_json_ws();
+            if (!cur.consume_if(':')) {
+                return cur.fail(err, cur.eof() ? ErrorCode::UnexpectedEof : ErrorCode::InvalidSyntax,
+                                "expected ':' during JSON skip");
+            }
+        }
+        cur.skip_json_ws();
+        if (cur.eof()) return cur.fail(err, ErrorCode::UnexpectedEof, "unexpected EOF during JSON skip");
+        const char c = cur.peek_unchecked();
+        if (c == '{' || c == '[') {
+            if (!cur.enter_depth(err)) return false;
+            cur.advance(1u);
+            const char cc = (c == '{') ? '}' : ']';
+            cur.skip_json_ws();
+            if (cur.consume_if(cc)) {
+                cur.leave_depth();
+            } else {
+                stack.push_unchecked_within_cap(closer);
+                closer = cc;
+                continue;
+            }
+        } else if (c == '"') {
+            cur.advance(1u);
+            dialect::ValidateSink vs{};
+            if (!dsl::scan_json_quoted(cur, vs, err)) return false;
+        } else if (c == 't') {
+            const size_t off = cur.offset();
+            if (!cur.match_advance<4u>("true") ||
+                (!cur.eof() && !dsl::detail::kJsonStopLut[static_cast<uint8_t>(cur.peek_unchecked())])) {
+                err = Error{ErrorCode::InvalidSyntax, off, "invalid JSON literal"};
+                return false;
+            }
+        } else if (c == 'f') {
+            const size_t off = cur.offset();
+            if (!cur.match_advance<5u>("false") ||
+                (!cur.eof() && !dsl::detail::kJsonStopLut[static_cast<uint8_t>(cur.peek_unchecked())])) {
+                err = Error{ErrorCode::InvalidSyntax, off, "invalid JSON literal"};
+                return false;
+            }
+        } else if (c == 'n') {
+            const size_t off = cur.offset();
+            if (!cur.match_advance<4u>("null") ||
+                (!cur.eof() && !dsl::detail::kJsonStopLut[static_cast<uint8_t>(cur.peek_unchecked())])) {
+                err = Error{ErrorCode::InvalidSyntax, off, "invalid JSON literal"};
+                return false;
+            }
+        } else if (c == '-' || static_cast<uint8_t>(c - '0') <= 9u) {
+            dialect::ValidateSink vs{};
+            if (!dsl::scan_json_number(cur, vs, err)) return false;
+        } else {
+            return cur.fail(err, ErrorCode::InvalidSyntax, "invalid token during JSON skip");
+        }
+
+        while (closer != '\0') {
+            cur.skip_json_ws();
+            if (cur.consume_if(',')) break;
+            if (cur.consume_if(closer)) {
+                cur.leave_depth();
+                closer = stack.pop();
+                continue;
+            }
+            return cur.fail(err, cur.eof() ? ErrorCode::UnexpectedEof : ErrorCode::InvalidSyntax,
+                            "expected ',' or closing delimiter during JSON skip");
+        }
+        if (closer == '\0') return true;
+    }
+}
+
+Result<void> validate_compiled(std::string_view raw_input, ParseOptions opts) noexcept {
+    Error err{};
+    if (!TapeBuilder::check_input_size(raw_input.size(), err)) return err;
+    std::string_view input = raw_input;
+    const size_t bom = velori::detail::strip_utf8_bom(input);
+    if (!run_json_untyped_fast<false>(input, bom, opts.max_depth, opts.validate_utf8, nullptr, err)) return err;
+    return {};
+}
+
+Result<void> parse_dom_compiled(Document& doc, std::string_view raw_input, ParseOptions opts) {
+    Error err{};
+    if (!TapeBuilder::check_input_size(raw_input.size(), err)) return err;
+    std::string_view input = raw_input;
+    const size_t bom = velori::detail::strip_utf8_bom(input);
+    TapeBuilder tb(doc, Format::Json, input.data(), input.size(), (input.size() / 2u) + 8u);
+    if (!run_json_untyped_fast<true>(input, bom, opts.max_depth, opts.validate_utf8, &tb, err)) return err;
+    return {};
+}
+
+void write_dom_linear_into(velori::detail::ByteSink& sink, const Document& doc) {
+    const core::TapeView tv{doc};
+    const size_t total = tv.count();
+    if (total <= 1u) {
+        sink.put_raw("null", 4u);
+        return;
+    }
+    if (tv.format() != Format::Json || tv.has_overflows()) [[unlikely]] {
+        write_dom_node_general_json(sink, doc.root());
+        return;
+    }
+
+    const TapeNode* __restrict const nodes = tv.raw_nodes();
+    const char* __restrict const in_base = tv.input_base();
+    const char* __restrict const in_end = tv.input_end();
+    const char* __restrict const in_safe_end = (in_end - in_base >= 16) ? (in_end - 16) : in_base;
+    const char* __restrict const arena_base = tv.arena_base();
+
+    sink.ensure(doc.raw_input().size() + 64u);
+    char* __restrict p = sink.raw_cursor();
+    char* __restrict pend = sink.raw_end();
+
+    struct DomWriteFrame {
+        uint32_t end_idx;
+        char closer;
+    };
+    velori::detail::SmallStack<DomWriteFrame, 64> stack;
+    DomWriteFrame frame{static_cast<uint32_t>(total), '\0'};
+    bool first_in_container = true;
+
+    auto ensure_room = [&](size_t need) __attribute__((always_inline)) {
+        if (static_cast<size_t>(pend - p) < need) [[unlikely]] {
+            sink.set_raw_cursor(p);
+            sink.ensure(need + 4096u);
+            p = sink.raw_cursor();
+            pend = sink.raw_end();
+        }
+    };
+
+    for (uint32_t idx = 1u; idx < total; ++idx) {
+        while (frame.closer != '\0' && idx == frame.end_idx) {
+            ensure_room(16u);
+            *p++ = frame.closer;
+            frame = stack.pop();
+            first_in_container = false;
+        }
+
+        const TapeNode& n = nodes[idx];
+        ensure_room(64u);
+
+        if (!first_in_container && frame.closer != '\0') {
+            *p++ = ',';
+        }
+
+        if (frame.closer == '}') {
+            const uint32_t klen = n.raw_key_len();
+            if (klen == 0u) [[unlikely]] {
+                p[0] = '"'; p[1] = '"'; p[2] = ':'; p += 3;
+            } else if (!n.has_key_in_arena()) [[likely]] {
+                ensure_room(klen + 8u);
+                const char* ksrc = in_base + n.key_or_len - 1u;
+                if (ksrc + klen + 2u < in_end && ksrc[klen + 2u] == ':') [[likely]] {
+                    copy_slice_fast(p, ksrc, klen + 3u, in_safe_end);
+                } else {
+                    copy_slice_fast(p, ksrc, klen + 2u, in_safe_end);
+                    *p++ = ':';
+                }
+            } else {
+                sink.set_raw_cursor(p);
+                sink.put_double_quoted(std::string_view(arena_base + n.key_or_len, klen));
+                sink.put_char(':');
+                p = sink.raw_cursor();
+                pend = sink.raw_end();
+            }
+        }
+
+        switch (n.kind()) {
+            case NodeKind::Object:
+            case NodeKind::Array: {
+                const bool is_obj = (n.kind() == NodeKind::Object);
+                const char opn = is_obj ? '{' : '[';
+                const char cls = is_obj ? '}' : ']';
+                if (n.val_or_end == idx + 1u) {
+                    p[0] = opn;
+                    p[1] = cls;
+                    p += 2;
+                    first_in_container = false;
+                } else {
+                    *p++ = opn;
+                    stack.push_unchecked_within_cap(frame);
+                    frame = DomWriteFrame{n.val_or_end, cls};
+                    first_in_container = true;
+                }
+                break;
+            }
+            case NodeKind::String: {
+                const uint32_t vlen = n.raw_val_len();
+                if (vlen == 0u) {
+                    p[0] = '"'; p[1] = '"'; p += 2;
+                } else if (!n.has_val_in_arena()) [[likely]] {
+                    ensure_room(vlen + 8u);
+                    copy_slice_fast(p, in_base + n.val_or_end - 1u, vlen + 2u, in_safe_end);
+                } else {
+                    sink.set_raw_cursor(p);
+                    sink.put_double_quoted(std::string_view(arena_base + n.val_or_end, vlen));
+                    p = sink.raw_cursor();
+                    pend = sink.raw_end();
+                }
+                first_in_container = false;
+                break;
+            }
+            case NodeKind::Int:
+            case NodeKind::Float: {
+                const uint32_t vlen = n.raw_val_len();
+                ensure_room(vlen + 8u);
+                if (!n.has_val_in_arena()) [[likely]] {
+                    copy_slice_fast(p, in_base + n.val_or_end, vlen, in_safe_end);
+                } else {
+                    std::memcpy(p, arena_base + n.val_or_end, vlen);
+                    p += vlen;
+                }
+                first_in_container = false;
+                break;
+            }
+            case NodeKind::Bool:
+                if (n.bool_val()) { std::memcpy(p, "true", 4u); p += 4; }
+                else              { std::memcpy(p, "false", 5u); p += 5; }
+                first_in_container = false;
+                break;
+            default:
+                std::memcpy(p, "null", 4u);
+                p += 4;
+                first_in_container = false;
+                break;
+        }
+    }
+
+    while (frame.closer != '\0') {
+        ensure_room(16u);
+        *p++ = frame.closer;
+        frame = stack.pop();
+    }
+    sink.set_raw_cursor(p);
+}
+
+} // namespace detail
 
 void write_escaped_json_string(std::string& out, std::string_view s) {
     velori::detail::ByteSink sink(s.size() + 16u);
@@ -394,9 +791,15 @@ void write_escaped_json_string(std::string& out, std::string_view s) {
     out.append(sink.view());
 }
 
+void write_string_into(const Document& doc, std::string& out) {
+    velori::detail::ByteSink sink(out, doc.raw_input().size() + 128u);
+    detail::write_dom_linear_into(sink, doc);
+    sink.finish_into_target();
+}
+
 std::string write_string(const Document& doc) {
-    velori::detail::ByteSink sink(doc.raw_input().size() + 64u);
-    detail::write_dom_node_json(sink, doc.root());
+    velori::detail::ByteSink sink(doc.raw_input().size() + 128u);
+    detail::write_dom_linear_into(sink, doc);
     return sink.to_string();
 }
 

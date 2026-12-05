@@ -201,6 +201,7 @@ public:
     [[nodiscard]] size_t size() const noexcept { return static_cast<size_t>(cur_ - buf_); }
     [[nodiscard]] std::string_view view() const noexcept { return std::string_view(buf_, size()); }
     [[nodiscard]] char* raw_cursor() noexcept { return cur_; }
+    [[nodiscard]] char* raw_end() noexcept { return end_; }
     void set_raw_cursor(char* p) noexcept { cur_ = p; }
 
     [[nodiscard]] std::string to_string() {

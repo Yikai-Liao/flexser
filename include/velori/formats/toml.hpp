@@ -2,7 +2,13 @@
 #pragma once
 
 // ============================================================================
-// formats/toml.hpp — Thin Public TOML 1.0 Header + Zero-Tree Direct Fast Path
+// formats/toml.hpp — Pure Target-Agnostic `TomlLineDialect` + Full TOML 1.0 Engine
+// ----------------------------------------------------------------------------
+// `TomlLineDialect` parses clean streaming TOML 1.0 documents directly over
+// `ScopedValueSink` (`ValidateSink`, `TapeValueSink`, `DirectSink<T>`) with
+// ZERO `Sink::target_type` branching. Documents using reopened dotted-key
+// merge graphs, multiline/escaped strings, or inline tables `{...}` delegate
+// cleanly to `CoreStagingTree` in `src/formats/toml.cpp`.
 // ============================================================================
 
 #include "../core/dialect.hpp"
@@ -12,6 +18,7 @@
 #include "cfg_common.hpp"
 #include "cfg_writers.hpp"
 
+#include <bit>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -48,70 +55,6 @@ namespace detail {
     return true;
 }
 
-template <typename Sink>
-[[nodiscard]] VELORI_AINLINE bool try_parse_toml_scalar_fast(
-    std::string_view val, size_t val_off, Sink& sink, Error& err) {
-    if (val.empty()) return false;
-    using Target = typename Sink::target_type;
-
-    if constexpr (std::same_as<Target, std::string_view> || std::same_as<Target, std::string>) {
-        const char q = val.front();
-        if ((q != '"' && q != '\'') || val.size() < 2u || val.back() != q) return false;
-        const std::string_view body = val.substr(1u, val.size() - 2u);
-        if (simd::find_byte_fast(body.data(), body.size(), q) != body.size()) [[unlikely]] return false;
-        return sink.on_string(dialect::StringToken{body, dialect::StringOrigin::InputBorrowed, val_off + 1u}, err);
-    } else if constexpr (std::same_as<Target, bool>) {
-        if (val.size() == 4u && velori::detail::load_u32_le(val.data()) == velori::detail::load_u32_le("true")) {
-            return sink.on_bool(true, val_off, err);
-        }
-        if (val == "false") return sink.on_bool(false, val_off, err);
-        return false;
-    } else if constexpr (std::is_integral_v<Target> && !std::is_void_v<Target>) {
-        int64_t iv = 0;
-        if (parse_fast_dec_i64(val, iv)) [[likely]] return sink.on_i64(iv, val_off, err);
-        if (const auto piv = num::parse_i64(val)) return sink.on_i64(*piv, val_off, err);
-        if (const auto puv = num::parse_u64(val)) return sink.on_u64(*puv, val_off, err);
-        return false;
-    } else {
-        if (val.front() == '"' || val.front() == '\'') {
-            const char q = val.front();
-            if (val.size() < 2u || val.back() != q) return false;
-            const std::string_view body = val.substr(1u, val.size() - 2u);
-            if (simd::find_byte_fast(body.data(), body.size(), q) != body.size()) return false;
-            return sink.on_string(dialect::StringToken{body, dialect::StringOrigin::InputBorrowed, val_off + 1u}, err);
-        }
-        if (val.front() == '[') {
-            if (val.back() != ']') return false;
-            std::string_view inner = num::trim_ascii(val.substr(1u, val.size() - 2u));
-            if (inner.find_first_of("[]{}\"'#") != std::string_view::npos) return false;
-            return sink.enter_array(0u, val_off, [&](auto& arr, Error& ae) -> bool {
-                if (inner.empty()) return true;
-                size_t p = 0;
-                while (p < inner.size()) {
-                    const size_t rel = simd::find_byte_fast(inner.data() + p, inner.size() - p, ',');
-                    const size_t comma = p + rel;
-                    std::string_view elem = num::trim_ascii(inner.substr(p, comma - p));
-                    p = comma + 1u;
-                    if (elem.empty()) continue;
-                    const size_t eoff = val_off + 1u + static_cast<size_t>(elem.data() - inner.data());
-                    if (!arr.next_element([&](auto& esink, Error& ee) {
-                            return try_parse_toml_scalar_fast(elem, eoff, esink, ee);
-                        }, ae)) return false;
-                }
-                return true;
-            }, err);
-        }
-        if (val == "true")  return sink.on_bool(true, val_off, err);
-        if (val == "false") return sink.on_bool(false, val_off, err);
-        int64_t fiv = 0;
-        if (parse_fast_dec_i64(val, fiv)) return sink.on_i64(fiv, val_off, err);
-        if (const auto iv = num::parse_i64(val)) return sink.on_i64(*iv, val_off, err);
-        if (const auto uv = num::parse_u64(val)) return sink.on_u64(*uv, val_off, err);
-        if (const auto dv = num::parse_f64(val)) return sink.on_f64(*dv, val_off, err);
-        return false;
-    }
-}
-
 [[nodiscard]] VELORI_AINLINE std::string_view strip_toml_comment(
     std::string_view raw_line, bool has_comments, bool has_quotes) noexcept {
     if (!has_comments) [[likely]] return num::trim_ascii(raw_line);
@@ -128,15 +71,76 @@ template <typename Sink>
     return num::trim_ascii(raw_line);
 }
 
-template <typename T>
-[[nodiscard]] bool try_read_toml_direct_fast(
-    std::string_view sv, size_t bom, T& out, bool validate_utf8, bool forbid_views,
-    core::FastKeyDedupTable& dedup, bool& touched_out, Result<void>& out_res) {
-    touched_out = false;
-    using CleanRoot = std::remove_cvref_t<decltype(serde::detail::unwrap_all(out))>;
-    if constexpr (!reflect::ReflectableAggregate<CleanRoot> && !reflect::StringMapLike<CleanRoot>) {
+} // namespace detail
+
+// Pure target-agnostic `TomlLineDialect` (zero `Sink::target_type` branching!)
+struct TomlLineDialect {
+    static constexpr Format kFormat = Format::Toml;
+    static constexpr bool allows_reopened_paths = true;
+
+    template <typename Sink>
+    [[nodiscard]] static VELORI_AINLINE bool parse_scalar(
+        std::string_view val, size_t val_off, Sink& sink, Error& err) {
+        if (val.empty()) return false;
+        const char c0 = val.front();
+
+        if (c0 == '"' || c0 == '\'') {
+            if (val.size() < 2u || val.back() != c0) return false;
+            const std::string_view body = val.substr(1u, val.size() - 2u);
+            if (simd::find_byte_fast(body.data(), body.size(), c0) != body.size()) [[unlikely]] return false;
+            return sink.on_string(dialect::StringToken{body, dialect::StringOrigin::InputBorrowed, val_off + 1u}, err);
+        }
+
+        if (c0 == '[') {
+            if (val.back() != ']') return false;
+            std::string_view inner = num::trim_ascii(val.substr(1u, val.size() - 2u));
+            if (inner.find_first_of("[]{}\"'#") != std::string_view::npos) return false;
+            return sink.enter_array(0u, val_off, [&](auto& arr, Error& ae) -> bool {
+                if (inner.empty()) return true;
+                size_t p = 0;
+                while (p < inner.size()) {
+                    const size_t rel = simd::find_byte_fast(inner.data() + p, inner.size() - p, ',');
+                    const size_t comma = p + rel;
+                    const std::string_view elem = num::trim_ascii(inner.substr(p, comma - p));
+                    p = comma + 1u;
+                    if (elem.empty()) continue;
+                    const size_t eoff = val_off + 1u + static_cast<size_t>(elem.data() - inner.data());
+                    if (!arr.next_element([&](auto& esink, Error& ee) {
+                            return parse_scalar(elem, eoff, esink, ee);
+                        }, ae)) return false;
+                }
+                return true;
+            }, err);
+        }
+
+        if (val.size() == 4u && velori::detail::load_u32_le(val.data()) == velori::detail::load_u32_le("true")) {
+            return sink.on_bool(true, val_off, err);
+        }
+        if (val == "false") return sink.on_bool(false, val_off, err);
+
+        int64_t fiv = 0;
+        if (detail::parse_fast_dec_i64(val, fiv)) [[likely]] {
+            return sink.on_i64(fiv, val_off, err);
+        }
+        if (val.find('_') == std::string_view::npos && val[0] != '+') {
+            const auto lkind = num::classify_strict_decimal(val.data(), val.size());
+            if (lkind != num::NumLexKind::Invalid) {
+                return sink.on_number(
+                    dialect::NumberToken{val, val_off, lkind == num::NumLexKind::Int ? NodeKind::Int : NodeKind::Float},
+                    err);
+            }
+        }
+        if (const auto iv = num::parse_i64(val)) return sink.on_i64(*iv, val_off, err);
+        if (const auto uv = num::parse_u64(val)) return sink.on_u64(*uv, val_off, err);
+        if (const auto dv = num::parse_f64(val)) return sink.on_f64(*dv, val_off, err);
         return false;
-    } else {
+    }
+
+    template <typename Sink>
+    [[nodiscard]] static bool try_parse_clean(
+        std::string_view sv, size_t bom, bool validate_utf8,
+        core::FastKeyDedupTable& dedup, Sink& root_sink, bool& touched_sink, Result<void>& out_res) {
+        touched_sink = false;
         const auto scan = simd::scan_config_text(sv, /*allow_brackets=*/true);
         if (!scan.clean_streaming) return false;
         if (validate_utf8 && scan.has_non_ascii) {
@@ -153,17 +157,16 @@ template <typename T>
         dedup.reset(std::max<size_t>(256u, std::bit_ceil((sv.size() / 32u) + 64u)));
         uint32_t next_scope = 1u;
 
-        touched_out = true;
-        dialect::DirectSink<T> root_sink(out, forbid_views);
+        touched_sink = true;
         Error err{};
 
         auto parse_kv_lines = [&](size_t& pos, uint32_t scope_id, auto& obj_scope) -> bool {
             uint64_t inline_kw[4];
-            uint8_t inline_cnt = (scope_id == 0u) ? 5u : 0u; // root scope always registers in `dedup` for `[sec]` checks
+            uint8_t inline_cnt = (scope_id == 0u) ? 5u : 0u;
             while (pos < sv.size()) {
                 const size_t line_start = pos;
                 const size_t rel = simd::find_byte_fast(sv.data() + pos, sv.size() - pos, '\n');
-                const std::string_view line = strip_toml_comment(sv.substr(pos, rel), has_comments, has_quotes);
+                const std::string_view line = detail::strip_toml_comment(sv.substr(pos, rel), has_comments, has_quotes);
                 if (line.empty()) {
                     pos = (line_start + rel < sv.size()) ? (line_start + rel + 1u) : sv.size();
                     continue;
@@ -176,7 +179,6 @@ template <typename T>
                 const std::string_view k = num::trim_ascii(line.substr(0, eq));
                 if (!simd::is_ident_fast(k)) return false;
 
-                // Stack-inline 4-slot 64-bit key dedup (`0` hash probes on `<=4`-field sections!)
                 if (inline_cnt < 4u && k.size() <= 7u && static_cast<size_t>(buf_end - k.data()) >= 8u) [[likely]] {
                     const uint64_t raw = velori::detail::load_u64_le(k.data()) & ((uint64_t{1} << (k.size() * 8u)) - 1ULL);
                     const uint64_t kw = (raw << 8) | static_cast<uint64_t>(k.size());
@@ -212,10 +214,10 @@ template <typename T>
                 const dialect::StringToken ktok{k, dialect::StringOrigin::InputBorrowed, koff};
                 const bool ok = obj_scope.on_key(
                     ktok,
-                    [&](auto& fsink, Error& fe) { return try_parse_toml_scalar_fast(v, voff, fsink, fe); },
+                    [&](auto& fsink, Error& fe) { return parse_scalar(v, voff, fsink, fe); },
                     [&](Error& se) {
                         dialect::ValidateSink vs{};
-                        return try_parse_toml_scalar_fast(v, voff, vs, se);
+                        return parse_scalar(v, voff, vs, se);
                     },
                     err);
                 if (!ok) return false;
@@ -229,7 +231,7 @@ template <typename T>
             while (pos < sv.size()) {
                 const size_t line_start = pos;
                 const size_t rel = simd::find_byte_fast(sv.data() + pos, sv.size() - pos, '\n');
-                const std::string_view line = strip_toml_comment(sv.substr(pos, rel), has_comments, has_quotes);
+                const std::string_view line = detail::strip_toml_comment(sv.substr(pos, rel), has_comments, has_quotes);
                 pos = (line_start + rel < sv.size()) ? (line_start + rel + 1u) : sv.size();
                 if (line.empty()) continue;
 
@@ -332,9 +334,7 @@ template <typename T>
         out_res = Result<void>{};
         return true;
     }
-}
-
-} // namespace detail
+};
 
 [[nodiscard]] Result<void> parse_into(Document& doc, std::string_view raw_input, bool validate_utf8 = true);
 
@@ -347,10 +347,12 @@ template <typename T>
     const size_t bom = velori::detail::strip_utf8_bom(sv);
 
     auto& scratch = core::CoreStagingTree::tls_scratch();
-    {
+    using CleanRoot = std::remove_cvref_t<decltype(serde::detail::unwrap_all(out))>;
+    if constexpr (reflect::ReflectableAggregate<CleanRoot> || reflect::StringMapLike<CleanRoot>) {
+        dialect::DirectSink<T> sink(out, forbid_views);
         bool touched = false;
         Result<void> fast_res{};
-        if (detail::try_read_toml_direct_fast(sv, bom, out, validate_utf8, forbid_views, scratch.fast_dedup, touched, fast_res)) {
+        if (TomlLineDialect::try_parse_clean(sv, bom, validate_utf8, scratch.fast_dedup, sink, touched, fast_res)) {
             scratch.trim_if_huge();
             return fast_res;
         }

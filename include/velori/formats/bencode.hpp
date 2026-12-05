@@ -4,12 +4,11 @@
 // ============================================================================
 // formats/bencode.hpp — Canonical BEP-0003 Bencode Dialect Over `core/dialect.hpp`
 // ----------------------------------------------------------------------------
-// Demonstrates Velori's Lexy-inspired dialect architecture: ~115 lines of pure
-// deterministic grammar (`BencodeDialect` + `BencodeEmitter`) automatically
-// provide:
+// Pure deterministic grammar (`BencodeDialect` + `BencodeEmitter`) inheriting:
 //   - Zero-allocation validator (`bencode::validate`)
 //   - 16B `Document` DOM parser (`bencode::parse`, `bencode::parse_into`)
-//   - Zero-Tape C++20 struct/container reflection (`from_bencode<T>`, `from_bencode_into`)
+//   - Zero-Tape C++20 struct/container reflection with compile-time sorted
+//     netstring key framing (`KeyLenMode::DecimalColon`)
 //   - Lexicographically sorted BEP-0003 writer (`to_bencode`, `bencode::write_string`)
 // ============================================================================
 
@@ -28,6 +27,7 @@ namespace velori::bencode {
 struct BencodeDialect {
     static constexpr Format kFormat = Format::Bencode;
     static constexpr bool allows_reopened_paths = false;
+    static constexpr core::KeyFrameSpec kKeySpec{"", "", '\0', nullptr, core::KeyLenMode::DecimalColon};
 
     [[nodiscard]] static bool skip_value(dialect::TextCursor& cur, Error& err) noexcept {
         dialect::ValidateSink sink{};
@@ -64,9 +64,37 @@ struct BencodeDialect {
             case 'd': {
                 if (!cur.enter_depth(err)) return false;
                 cur.advance(1u);
-                std::string_view prev_key{};
-                bool has_prev = false;
                 const bool ok = sink.enter_object(0u, val_off, [&](auto& obj, Error& e) -> bool {
+                    std::string_view prev_key{};
+                    bool has_prev = false;
+                    using ScopeT = std::remove_cvref_t<decltype(obj)>;
+                    if constexpr (ScopeT::kIsStructScope) {
+                        const auto st = obj.template try_parse_ordered_fields<kKeySpec, kKeySpec, /*SortedOrder=*/true>(
+                            [&]<size_t /*K*/, size_t I, auto ent, auto /*plain*/>(Error& ke) __attribute__((always_inline))
+                                -> dialect::OrderedFieldStep {
+                                if (cur.consume_if('e')) return dialect::OrderedFieldStep::EarlyEnd;
+                                if (cur.eof()) {
+                                    ke = Error{ErrorCode::UnexpectedEof, cur.offset(), "unclosed Bencode dict"};
+                                    return dialect::OrderedFieldStep::Error;
+                                }
+                                if constexpr (ent.len > 0u) {
+                                    if (cur.match_advance<ent.len>(ent.bytes.data())) [[likely]] {
+                                        prev_key = ScopeT::KeyMap::kNames[I];
+                                        has_prev = true;
+                                        return dialect::OrderedFieldStep::Matched;
+                                    }
+                                }
+                                return dialect::OrderedFieldStep::FallbackMidPair;
+                            },
+                            [&](auto& fsink, Error& fe) __attribute__((always_inline)) -> bool {
+                                return parse_value(cur, fsink, fe);
+                            },
+                            e);
+                        if (st == dialect::OrderedFieldStep::EarlyEnd) return true;
+                        if (st == dialect::OrderedFieldStep::Error) return false;
+                        if (st == dialect::OrderedFieldStep::Matched && cur.consume_if('e')) [[likely]] return true;
+                    }
+
                     while (!cur.consume_if('e')) {
                         if (cur.eof()) [[unlikely]] return cur.fail(e, ErrorCode::UnexpectedEof, "unclosed Bencode dict");
                         dialect::StringToken key{};
@@ -111,15 +139,13 @@ struct BencodeDialect {
 
 struct BencodeEmitter {
     static constexpr bool kNeedsExactContainerCount = false;
-    static constexpr bool kSortObjectKeys = true;          // BEP-0003 requires sorted dictionary keys
-    static constexpr bool kOmitNullOptionalFields = true;  // Bencode has no `null` primitive
+    static constexpr bool kSortObjectKeys = true;
+    static constexpr bool kOmitNullOptionalFields = true;
+    static constexpr bool kSkipLeadingCommaOnFirstKey = false;
+    static constexpr core::KeyFrameSpec kWriteKeySpec{"", "", '\0', nullptr, core::KeyLenMode::DecimalColon};
 
-    static void emit_null(velori::detail::ByteSink& sink) {
-        sink.put_2chars('0', ':');
-    }
-    static void emit_bool(velori::detail::ByteSink& sink, bool v) {
-        sink.put_raw(v ? "i1e" : "i0e", 3u);
-    }
+    static void emit_null(velori::detail::ByteSink& sink) { sink.put_2chars('0', ':'); }
+    static void emit_bool(velori::detail::ByteSink& sink, bool v) { sink.put_raw(v ? "i1e" : "i0e", 3u); }
     static void emit_i64(velori::detail::ByteSink& sink, int64_t v) {
         sink.put_char('i');
         sink.put_i64(v);
@@ -131,7 +157,6 @@ struct BencodeEmitter {
         sink.put_char('e');
     }
     static void emit_f64(velori::detail::ByteSink& sink, double v) {
-        // Bencode lacks IEEE floats; encode canonical shortest decimal byte-string
         char buf[40];
         char* end = num::format_f64_into<num::FloatStyle::Shortest, num::NonFiniteStyle::LowerInfNan>(buf, buf + 40, v);
         emit_string(sink, std::string_view(buf, static_cast<size_t>(end - buf)));

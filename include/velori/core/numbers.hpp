@@ -106,6 +106,27 @@ namespace detail {
     return ((sub | add) & 0x8080808080808080ULL) == 0;
 }
 
+[[nodiscard]] VELORI_AINLINE size_t swar_digit_run8(const char* p) noexcept {
+    uint64_t w = 0;
+    std::memcpy(&w, p, 8u);
+    constexpr uint64_t kZero = 0x3030303030303030ULL;
+    constexpr uint64_t kNine = 0x3939393939393939ULL;
+    const uint64_t non = (w | (w - kZero) | (kNine - w)) & 0x8080808080808080ULL;
+    return non == 0ULL ? 8u : static_cast<size_t>(std::countr_zero(non) >> 3);
+}
+
+// Branchless SWAR conversion of `1 <= r <= 8` leading ASCII digits in `raw_le` (little-endian).
+[[nodiscard]] VELORI_AINLINE uint64_t swar_parse_1_to_8_digits_le(uint64_t raw_le, size_t r) noexcept {
+    uint64_t v = (raw_le & 0x0F0F0F0F0F0F0F0FULL) << ((8u - r) * 8u);
+    v = ((v & 0x00FF00FF00FF00FFULL) * 10ULL) + ((v >> 8) & 0x00FF00FF00FF00FFULL);
+    v = ((v & 0x0000FFFF0000FFFFULL) * 100ULL) + ((v >> 16) & 0x0000FFFF0000FFFFULL);
+    return ((v & 0x00000000FFFFFFFFULL) * 10000ULL) + (v >> 32);
+}
+
+inline constexpr std::array<uint64_t, 9> kPow10U64_8 = {
+    1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL, 10000000ULL, 100000000ULL
+};
+
 struct U128 { uint64_t hi; uint64_t lo; };
 
 [[nodiscard]] constexpr U128 mul_u64_u64(uint64_t a, uint64_t b) noexcept {
@@ -138,20 +159,81 @@ template <typename T>
     return true;
 }
 
+struct SmallPow5Entry {
+    uint64_t hi;
+    int32_t exp2;
+};
+
+inline constexpr std::array<SmallPow5Entry, 22> kNegPow5_1_to_22 = []() consteval {
+    std::array<SmallPow5Entry, 22> tbl{};
+    uint64_t w2 = uint64_t{1} << 63, w1 = 0, w0 = 0;
+    int32_t e2 = 0;
+    for (int q = -1; q >= -22; --q) {
+        uint32_t limbs[6] = {
+            static_cast<uint32_t>(w2 >> 32), static_cast<uint32_t>(w2),
+            static_cast<uint32_t>(w1 >> 32), static_cast<uint32_t>(w1),
+            static_cast<uint32_t>(w0 >> 32), static_cast<uint32_t>(w0)
+        };
+        uint64_t rem = static_cast<uint64_t>(limbs[0]) >> 30;
+        uint32_t q_limbs[6]{};
+        for (int k = 0; k < 6; ++k) {
+            const uint32_t next_bits = (k + 1 < 6) ? (limbs[k + 1] >> 30) : 0u;
+            const uint64_t cur64 = (rem << 32) | ((limbs[k] << 2) | next_bits);
+            q_limbs[k] = static_cast<uint32_t>(cur64 / 5ULL);
+            rem = cur64 % 5ULL;
+        }
+        e2 -= 2;
+        w2 = (static_cast<uint64_t>(q_limbs[0]) << 32) | q_limbs[1];
+        w1 = (static_cast<uint64_t>(q_limbs[2]) << 32) | q_limbs[3];
+        w0 = (static_cast<uint64_t>(q_limbs[4]) << 32) | q_limbs[5];
+        if ((w2 >> 63) == 0) {
+            e2 -= 1;
+            w2 = (w2 << 1) | (w1 >> 63);
+            w1 = (w1 << 1) | (w0 >> 63);
+            w0 = (w0 << 1) | (((rem * 2ULL) >= 5ULL) ? 1ULL : 0ULL);
+        }
+        const uint64_t rounded = w2 + (w1 >> 63);
+        tbl[static_cast<size_t>(-1 - q)] =
+            (rounded == 0) ? SmallPow5Entry{uint64_t{1} << 63, e2 + 1} : SmallPow5Entry{rounded, e2};
+    }
+    return tbl;
+}();
+
+static_assert(kNegPow5_1_to_22[3].hi == 0xd1b71758e219652cULL);
+static_assert(kNegPow5_1_to_22[7].hi == 0xabcc77118461cefdULL);
+
 [[nodiscard]] VELORI_AINLINE bool eisel_lemire_convert(
     uint64_t mant, int /*digits*/, int32_t exp10, bool neg, double& out, bool truncated = false) noexcept {
     static constexpr double kExactPow10[23] = {
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
         1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
     };
-    if (!truncated && (mant >> 53) == 0) {
-        if (exp10 >= 0 && exp10 <= 22) {
+    if (!truncated) [[likely]] {
+        if (exp10 < 0 && exp10 >= -22) [[likely]] {
+            const int lz = std::countl_zero(mant);
+            const auto& p5 = kNegPow5_1_to_22[static_cast<size_t>(-1 - exp10)];
+            const U128 prod = mul_u64_u64(mant << lz, p5.hi);
+            const uint32_t top_bit = static_cast<uint32_t>(prod.hi >> 63);
+            const uint64_t z_hi = (top_bit == 0u) ? ((prod.hi << 1) | (prod.lo >> 63)) : prod.hi;
+            const uint64_t low11 = z_hi & 0x7FFULL;
+            if ((z_hi & 0x3FFULL) < 0x3FEULL && (low11 < 0x3FFULL || low11 > 0x401ULL)) [[likely]] {
+                int32_t biased_exp = (exp10 + p5.exp2 - lz + 63 + static_cast<int32_t>(top_bit)) + 1023;
+                uint64_t mant53 = (z_hi >> 11) + ((z_hi >> 10) & 1ULL);
+                if (mant53 >= (uint64_t{1} << 53)) { mant53 >>= 1; ++biased_exp; }
+                const uint64_t ieee_bits =
+                    (neg ? (uint64_t{1} << 63) : 0ULL) |
+                    (static_cast<uint64_t>(biased_exp) << 52) |
+                    (mant53 & ((uint64_t{1} << 52) - 1u));
+                out = std::bit_cast<double>(ieee_bits);
+                return true;
+            }
+            if ((mant >> 53) == 0) {
+                const double dval = static_cast<double>(mant) / kExactPow10[-exp10];
+                out = neg ? -dval : dval;
+                return true;
+            }
+        } else if (exp10 >= 0 && exp10 <= 22 && (mant >> 53) == 0) [[likely]] {
             const double dval = static_cast<double>(mant) * kExactPow10[exp10];
-            out = neg ? -dval : dval;
-            return true;
-        }
-        if (exp10 < 0 && exp10 >= -22) {
-            const double dval = static_cast<double>(mant) / kExactPow10[-exp10];
             out = neg ? -dval : dval;
             return true;
         }
@@ -159,19 +241,17 @@ template <typename T>
     return eisel_lemire_table_convert(mant, exp10, neg, out, truncated);
 }
 
-[[nodiscard]] VELORI_AINLINE bool matches_scaled_e_minus4(uint64_t scaled, double abs_v) noexcept {
-    // Exact 64-bit rounded significand & binary exponent for `5^-4` (`q = -4`)
-    constexpr uint64_t kP5Hi = 0xd1b71758e219652cULL;
-    constexpr int32_t kP5Exp2 = -10;
+template <int DecNegExp, uint64_t P5Hi, int32_t P5Exp2>
+[[nodiscard]] VELORI_AINLINE bool matches_scaled_pow10(uint64_t scaled, double abs_v, double div_pow10) noexcept {
     const int lz = std::countl_zero(scaled);
-    const U128 prod = mul_u64_u64(scaled << lz, kP5Hi);
+    const U128 prod = mul_u64_u64(scaled << lz, P5Hi);
     const uint32_t top_bit = static_cast<uint32_t>(prod.hi >> 63);
     const uint64_t z_hi = (top_bit == 0u) ? ((prod.hi << 1) | (prod.lo >> 63)) : prod.hi;
     const uint64_t low11 = z_hi & 0x7FFULL;
     if ((z_hi & 0x3FFULL) >= 0x3FEULL || (low11 >= 0x3FFULL && low11 <= 0x401ULL)) [[unlikely]] {
-        return static_cast<double>(scaled) / 10000.0 == abs_v;
+        return static_cast<double>(scaled) / div_pow10 == abs_v;
     }
-    int32_t biased_exp = (-4 + kP5Exp2 - lz + 63 + static_cast<int32_t>(top_bit)) + 1023;
+    int32_t biased_exp = (DecNegExp + P5Exp2 - lz + 63 + static_cast<int32_t>(top_bit)) + 1023;
     uint64_t mant53 = (z_hi >> 11) + ((z_hi >> 10) & 1ULL);
     if (mant53 >= (uint64_t{1} << 53)) {
         mant53 >>= 1;
@@ -179,6 +259,14 @@ template <typename T>
     }
     const uint64_t bits = (static_cast<uint64_t>(biased_exp) << 52) | (mant53 & ((uint64_t{1} << 52) - 1u));
     return bits == std::bit_cast<uint64_t>(abs_v);
+}
+
+[[nodiscard]] VELORI_AINLINE bool matches_scaled_e_minus4(uint64_t scaled, double abs_v) noexcept {
+    return matches_scaled_pow10<-4, 0xd1b71758e219652cULL, -10>(scaled, abs_v, 10000.0);
+}
+
+[[nodiscard]] VELORI_AINLINE bool matches_scaled_e_minus8(uint64_t scaled, double abs_v) noexcept {
+    return matches_scaled_pow10<-8, 0xabcc77118461cefdULL, -19>(scaled, abs_v, 100000000.0);
 }
 
 template <typename T>
@@ -532,26 +620,39 @@ VELORI_AINLINE char* format_f64_into(char* first, char* last, T v) noexcept {
     if constexpr (std::same_as<T, double>) {
         const bool neg = std::signbit(v);
         const double abs_v = neg ? -v : v;
-        if (abs_v >= 1e-3 && abs_v < 1e8) [[likely]] {
-            const uint64_t scaled = static_cast<uint64_t>(abs_v * 10000.0 + 0.5);
-            if (scaled != 0 && detail::matches_scaled_e_minus4(scaled, abs_v)) [[likely]] {
+        auto emit_4frac_trimmed = [&](char* out, uint32_t frac) noexcept -> char* {
+            const uint32_t hi2 = frac / 100u;
+            const uint32_t lo2 = frac - hi2 * 100u;
+            if (lo2 == 0u) {
+                if ((hi2 % 10u) == 0u) *out++ = static_cast<char>('0' + (hi2 / 10u));
+                else { std::memcpy(out, &kDigitPairs[static_cast<size_t>(hi2 * 2u)], 2u); out += 2; }
+            } else {
+                std::memcpy(out, &kDigitPairs[static_cast<size_t>(hi2 * 2u)], 2u);
+                out += 2;
+                if ((lo2 % 10u) == 0u) *out++ = static_cast<char>('0' + (lo2 / 10u));
+                else { std::memcpy(out, &kDigitPairs[static_cast<size_t>(lo2 * 2u)], 2u); out += 2; }
+            }
+            return out;
+        };
+        if (abs_v >= 1e-4 && abs_v < 1e7) [[likely]] {
+            const uint64_t scaled8 = static_cast<uint64_t>(abs_v * 100000000.0 + 0.5);
+            if (scaled8 != 0 && detail::matches_scaled_e_minus8(scaled8, abs_v)) [[likely]] {
                 char* out = first;
                 if (neg) *out++ = '-';
-                const uint64_t int_part = scaled / 10000ULL;
-                const uint32_t frac = static_cast<uint32_t>(scaled - int_part * 10000ULL);
+                const uint64_t int_part = scaled8 / 100000000ULL;
+                const uint32_t frac8 = static_cast<uint32_t>(scaled8 - int_part * 100000000ULL);
                 out = write_u64_radix100(out, int_part);
-                if (frac != 0u) {
+                if (frac8 != 0u) {
                     *out++ = '.';
-                    const uint32_t hi2 = frac / 100u;
-                    const uint32_t lo2 = frac - hi2 * 100u;
-                    if (lo2 == 0u) {
-                        if ((hi2 % 10u) == 0u) *out++ = static_cast<char>('0' + (hi2 / 10u));
-                        else { std::memcpy(out, &kDigitPairs[static_cast<size_t>(hi2 * 2u)], 2u); out += 2; }
+                    const uint32_t hi4 = frac8 / 10000u;
+                    const uint32_t lo4 = frac8 - hi4 * 10000u;
+                    if (lo4 == 0u) {
+                        out = emit_4frac_trimmed(out, hi4);
                     } else {
-                        std::memcpy(out, &kDigitPairs[static_cast<size_t>(hi2 * 2u)], 2u);
-                        out += 2;
-                        if ((lo2 % 10u) == 0u) *out++ = static_cast<char>('0' + (lo2 / 10u));
-                        else { std::memcpy(out, &kDigitPairs[static_cast<size_t>(lo2 * 2u)], 2u); out += 2; }
+                        const uint32_t h0 = hi4 / 100u, h1 = hi4 - h0 * 100u;
+                        std::memcpy(out, &kDigitPairs[static_cast<size_t>(h0 * 2u)], 2u);
+                        std::memcpy(out + 2, &kDigitPairs[static_cast<size_t>(h1 * 2u)], 2u);
+                        out = emit_4frac_trimmed(out + 4, lo4);
                     }
                 } else if constexpr (kForceDec) {
                     out[0] = '.'; out[1] = '0'; out += 2;

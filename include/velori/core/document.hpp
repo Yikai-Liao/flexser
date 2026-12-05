@@ -275,7 +275,10 @@ class DocumentStorage {
     [[nodiscard]] std::string_view leaf_value(uint32_t idx) const noexcept {
         const TapeNode& n = nodes_[idx];
         const uint32_t vlen = resolve_val_len(idx, n);
-        if (vlen == 0u) return {};
+        if (vlen == 0u) {
+            if (n.kind() == NodeKind::Bool) return n.bool_val() ? "true" : "false";
+            return {};
+        }
         const char* base = n.has_val_in_arena() ? arena_.base() : input_;
         return std::string_view(base + n.val_or_end, vlen);
     }
@@ -424,6 +427,15 @@ private:
     [[nodiscard]] std::string_view node_key(uint32_t idx) const noexcept {
         return storage_->node_key(idx);
     }
+    [[nodiscard]] std::string_view leaf_value(uint32_t idx) const noexcept {
+        return storage_->leaf_value(idx);
+    }
+    [[nodiscard]] const char* arena_base() const noexcept {
+        return storage_ ? storage_->arena_.base() : nullptr;
+    }
+    [[nodiscard]] bool has_overflows() const noexcept {
+        return storage_ && !storage_->overflow_.empty();
+    }
 
     std::unique_ptr<DocumentStorage> storage_;
     friend class Node;
@@ -434,10 +446,15 @@ private:
 namespace core {
 struct TapeView {
     const Document& doc;
+    [[nodiscard]] VELORI_AINLINE Format format() const noexcept { return doc.format(); }
+    [[nodiscard]] VELORI_AINLINE size_t count() const noexcept { return doc.node_count(); }
+    [[nodiscard]] VELORI_AINLINE bool has_overflows() const noexcept { return doc.has_overflows(); }
     [[nodiscard]] VELORI_AINLINE const TapeNode* raw_nodes() const noexcept { return doc.raw_nodes(); }
     [[nodiscard]] VELORI_AINLINE const char* input_base() const noexcept { return doc.input_base(); }
     [[nodiscard]] VELORI_AINLINE const char* input_end() const noexcept { return doc.input_end(); }
+    [[nodiscard]] VELORI_AINLINE const char* arena_base() const noexcept { return doc.arena_base(); }
     [[nodiscard]] VELORI_AINLINE std::string_view node_key(uint32_t idx) const noexcept { return doc.node_key(idx); }
+    [[nodiscard]] VELORI_AINLINE std::string_view leaf_value(uint32_t idx) const noexcept { return doc.leaf_value(idx); }
 };
 } // namespace core
 

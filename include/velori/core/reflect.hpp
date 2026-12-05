@@ -100,6 +100,11 @@ template <typename T> struct is_optional : std::false_type {};
 template <typename T> struct is_optional<std::optional<T>> : std::true_type {};
 template <typename T> inline constexpr bool is_optional_v = is_optional<std::remove_cvref_t<T>>::value;
 
+template <typename T> struct is_std_array : std::false_type {};
+template <typename U, size_t N> requires (!std::same_as<std::remove_cv_t<U>, char>)
+struct is_std_array<std::array<U, N>> : std::true_type {};
+template <typename T> inline constexpr bool is_std_array_v = is_std_array<std::remove_cvref_t<T>>::value;
+
 // A mutable, iterable sequence with append semantics, including proxy elements.
 template <typename T>
 concept SequenceContainerLike = requires(T& t, const T& ct, typename T::value_type value) {
@@ -298,6 +303,7 @@ template <typename T>
 concept ReflectableAggregate =
     std::is_aggregate_v<std::remove_cvref_t<T>> &&
     !std::is_array_v<std::remove_cvref_t<T>> &&
+    !is_std_array_v<T> &&
     !is_attr_v<T> && !is_text_v<T> && !is_rename_v<T> &&
     !is_optional_v<T> && !is_vector_v<T> && !is_string_map_v<T>;
 
