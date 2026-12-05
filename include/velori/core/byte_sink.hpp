@@ -2,25 +2,40 @@
 #pragma once
 
 // ============================================================================
-// core/byte_sink.hpp — Format-Agnostic `std::string`-Backed `ByteSink`
+// core/byte_sink.hpp — Format-Agnostic Text & Binary `ByteSink`
 // ----------------------------------------------------------------------------
-// Maintains 64 bytes of writable SIMD tail slack past `end_` so unmasked 16B/64B
-// vector stores execute safely without masked store penalties. Contains ZERO
-// format-specific methods; format encoders compose over `ensure`, `raw_cursor`,
-// and parameterized backslash/quote helpers.
+// Maintains 64 bytes of writable SIMD tail slack past `end_` and supports both
+// text primitives and big/little-endian binary primitives (`put_u8`, `put_be*`).
 // ============================================================================
 
 #include "macros.hpp"
 #include "numbers.hpp"
 #include "simd_scan.hpp"
 
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 
 namespace velori::detail {
+
+[[nodiscard]] constexpr uint16_t bswap16(uint16_t v) noexcept {
+    return static_cast<uint16_t>((v << 8) | (v >> 8));
+}
+[[nodiscard]] constexpr uint32_t bswap32(uint32_t v) noexcept {
+    return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
+           ((v & 0x00FF0000u) >> 8)  | ((v & 0xFF000000u) >> 24);
+}
+[[nodiscard]] constexpr uint64_t bswap64(uint64_t v) noexcept {
+    return ((v & 0x00000000000000FFULL) << 56) | ((v & 0x000000000000FF00ULL) << 40) |
+           ((v & 0x0000000000FF0000ULL) << 24) | ((v & 0x00000000FF000000ULL) << 8)  |
+           ((v & 0x000000FF00000000ULL) >> 8)  | ((v & 0x0000FF0000000000ULL) >> 24) |
+           ((v & 0x00FF000000000000ULL) >> 40) | ((v & 0xFF00000000000000ULL) >> 56);
+}
 
 class ByteSink {
 public:
@@ -60,6 +75,11 @@ public:
         *cur_++ = c;
     }
 
+    VELORI_AINLINE void put_u8(uint8_t b) {
+        ensure(1u);
+        *cur_++ = static_cast<char>(b);
+    }
+
     VELORI_AINLINE void put_2chars(char a, char b) {
         ensure(2u);
         cur_[0] = a;
@@ -67,11 +87,60 @@ public:
         cur_ += 2;
     }
 
+    VELORI_AINLINE void put_be16(uint16_t v) {
+        ensure(2u);
+        const uint16_t w = (std::endian::native == std::endian::little) ? bswap16(v) : v;
+        std::memcpy(cur_, &w, 2u);
+        cur_ += 2;
+    }
+
+    VELORI_AINLINE void put_be32(uint32_t v) {
+        ensure(4u);
+        const uint32_t w = (std::endian::native == std::endian::little) ? bswap32(v) : v;
+        std::memcpy(cur_, &w, 4u);
+        cur_ += 4;
+    }
+
+    VELORI_AINLINE void put_be64(uint64_t v) {
+        ensure(8u);
+        const uint64_t w = (std::endian::native == std::endian::little) ? bswap64(v) : v;
+        std::memcpy(cur_, &w, 8u);
+        cur_ += 8;
+    }
+
+    VELORI_AINLINE void put_tag_be16(uint8_t tag, uint16_t v) {
+        ensure(3u);
+        *cur_++ = static_cast<char>(tag);
+        const uint16_t w = (std::endian::native == std::endian::little) ? bswap16(v) : v;
+        std::memcpy(cur_, &w, 2u);
+        cur_ += 2;
+    }
+
+    VELORI_AINLINE void put_tag_be32(uint8_t tag, uint32_t v) {
+        ensure(5u);
+        *cur_++ = static_cast<char>(tag);
+        const uint32_t w = (std::endian::native == std::endian::little) ? bswap32(v) : v;
+        std::memcpy(cur_, &w, 4u);
+        cur_ += 4;
+    }
+
+    VELORI_AINLINE void put_tag_be64(uint8_t tag, uint64_t v) {
+        ensure(9u);
+        *cur_++ = static_cast<char>(tag);
+        const uint64_t w = (std::endian::native == std::endian::little) ? bswap64(v) : v;
+        std::memcpy(cur_, &w, 8u);
+        cur_ += 8;
+    }
+
     VELORI_AINLINE void put_raw(const char* p, size_t n) {
         if (n == 0) return;
         ensure(n);
         std::memcpy(cur_, p, n);
         cur_ += n;
+    }
+
+    VELORI_AINLINE void put_bytes(std::span<const std::byte> b) {
+        put_raw(reinterpret_cast<const char*>(b.data()), b.size());
     }
 
     VELORI_AINLINE void put_raw_unchecked(const char* p, size_t n) noexcept {
@@ -114,45 +183,12 @@ public:
         else   { std::memcpy(cur_, "false", 5); cur_ += 5; }
     }
 
-    // Generic C-style backslash-escaped body writer (`\"`, `\\`, `\b\f\n\r\t`, `\u00XX`).
-    inline void put_backslash_escaped(std::string_view sv) {
-        const char* p = sv.data();
-        const size_t len = sv.size();
-        size_t pos = 0;
-        while (pos < len) {
-            const size_t hit = simd::scan_escaped_prefix<false, 0x20u, uint8_t('"'), uint8_t('\\')>(
-                p + pos, len - pos, nullptr);
-            if (hit > 0) {
-                put_raw(p + pos, hit);
-                pos += hit;
-                if (pos >= len) break;
-            }
-            ensure(6u);
-            const auto uc = static_cast<uint8_t>(p[pos++]);
-            switch (uc) {
-                case '"':  cur_[0] = '\\'; cur_[1] = '"';  cur_ += 2; break;
-                case '\\': cur_[0] = '\\'; cur_[1] = '\\'; cur_ += 2; break;
-                case '\b': cur_[0] = '\\'; cur_[1] = 'b';  cur_ += 2; break;
-                case '\f': cur_[0] = '\\'; cur_[1] = 'f';  cur_ += 2; break;
-                case '\n': cur_[0] = '\\'; cur_[1] = 'n';  cur_ += 2; break;
-                case '\r': cur_[0] = '\\'; cur_[1] = 'r';  cur_ += 2; break;
-                case '\t': cur_[0] = '\\'; cur_[1] = 't';  cur_ += 2; break;
-                default: {
-                    static constexpr char kHex[] = "0123456789abcdef";
-                    cur_[0] = '\\'; cur_[1] = 'u'; cur_[2] = '0'; cur_[3] = '0';
-                    cur_[4] = kHex[uc >> 4]; cur_[5] = kHex[uc & 0x0Fu];
-                    cur_ += 6;
-                    break;
-                }
-            }
-        }
-    }
+    void put_backslash_escaped(std::string_view sv);
 
     VELORI_AINLINE void put_double_quoted(std::string_view sv) {
         ensure(sv.size() + 4u);
         *cur_++ = '"';
-        const size_t hit = simd::scan_escaped_prefix<true, 0x20u, uint8_t('"'), uint8_t('\\')>(
-            sv.data(), sv.size(), cur_);
+        const size_t hit = simd::copy_json_escaped_fast(sv.data(), sv.size(), cur_);
         cur_ += hit;
         if (hit == sv.size()) [[likely]] {
             *cur_++ = '"';
@@ -178,24 +214,13 @@ public:
     }
 
 private:
-    static std::string& recycled_buffer() {
-        thread_local std::string buffer;
-        return buffer;
-    }
+    static std::string& recycled_buffer();
+    void grow(size_t extra);
 
     void sync_ptrs(size_t used) noexcept {
         buf_ = owned_.data();
         cur_ = buf_ + used;
         end_ = buf_ + (owned_.size() - kSimdSlack);
-    }
-
-    void grow(size_t extra) {
-        const size_t used = size();
-        size_t next_cap = owned_.size() * 2u;
-        const size_t needed = used + extra + kSimdSlack + 64u;
-        if (next_cap < needed) next_cap = needed;
-        owned_.resize(next_cap);
-        sync_ptrs(used);
     }
 
     std::string owned_{};

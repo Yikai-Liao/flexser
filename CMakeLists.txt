@@ -23,20 +23,6 @@ if(NOT hwy_FOUND)
     set_property(DIRECTORY "${highway_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 endif()
 
-add_library(velori INTERFACE)
-add_library(velori::velori ALIAS velori)
-
-target_include_directories(velori INTERFACE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
-)
-target_compile_features(velori INTERFACE cxx_std_20)
-if(TARGET hwy::hwy)
-    target_link_libraries(velori INTERFACE hwy::hwy)
-else()
-    target_link_libraries(velori INTERFACE hwy)
-endif()
-
 function(velori_apply_native_arch target_name)
     if(VELORI_NATIVE_ARCH AND NOT CMAKE_CROSSCOMPILING AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -46,6 +32,29 @@ function(velori_apply_native_arch target_name)
         endif()
     endif()
 endfunction()
+
+add_library(velori STATIC
+    src/core/core_runtime.cpp
+    src/formats/json.cpp
+    src/formats/toml.cpp
+    src/formats/yaml.cpp
+    src/formats/config.cpp
+    src/xml/xml.cpp
+    src/xml/xpath.cpp
+)
+add_library(velori::velori ALIAS velori)
+
+target_include_directories(velori PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+target_compile_features(velori PUBLIC cxx_std_20)
+if(TARGET hwy::hwy)
+    target_link_libraries(velori PRIVATE hwy::hwy)
+else()
+    target_link_libraries(velori PRIVATE hwy)
+endif()
+velori_apply_native_arch(velori)
 
 if(VELORI_BUILD_TESTS)
     enable_testing()
@@ -80,7 +89,12 @@ if(VELORI_BUILD_TESTS)
     endif()
     add_test(NAME velori_v1_regressions COMMAND velori_v1_regressions)
 
-    foreach(test_target IN ITEMS velori_tests velori_redteam_regressions velori_certification)
+    add_executable(velori_dialect_tests tests/test_dialects_binary_arrow.cpp)
+    target_link_libraries(velori_dialect_tests PRIVATE velori::velori)
+    velori_apply_native_arch(velori_dialect_tests)
+    add_test(NAME velori_dialect_tests COMMAND velori_dialect_tests)
+
+    foreach(test_target IN ITEMS velori_tests velori_redteam_regressions velori_certification velori_dialect_tests)
         if(MSVC)
             target_compile_options(${test_target} PRIVATE /UNDEBUG)
         else()

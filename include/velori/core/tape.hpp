@@ -3,12 +3,6 @@
 
 // ============================================================================
 // core/tape.hpp — Single Authoritative 16-Byte Flat Tape (`TapeNode`)
-// ----------------------------------------------------------------------------
-// Encapsulates all bitfield layout rules privately inside `TapeNode` and
-// `TapeBuilder` so format parsers, query engines, and writers never hand-roll shifts.
-// Sealed-tape invariant: all escaped text and escaped element attributes are
-// materialized once during parsing into `StringArena`, so `Document` is 100%
-// immutable and thread-safe on `const` reads with zero `const_cast` or `mutable`.
 // ============================================================================
 
 #include "arena.hpp"
@@ -30,6 +24,9 @@ enum class Format : uint8_t {
     Yaml,
     Ini,
     Env,
+    Bencode,
+    MsgPack,
+    Arrow,
 };
 
 enum class NodeKind : uint8_t {
@@ -61,14 +58,14 @@ class Document;
 class TapeBuilder;
 
 struct alignas(16) TapeNode {
-    uint32_t key_or_len; // Key offset in input (or `StringArena` if `has_key_in_arena()`)
-    uint32_t meta;       // Encapsulated bitfield: kind, flags, 10-bit key_len, 14-bit val_or_attr_len
-    uint32_t val_or_end; // Container: post-order `subtree_end` index; Leaf: value offset (or `arena_attrs_off` if `has_arena_attrs()`!)
-    uint32_t parent;     // Parent node index (`0xFFFFFFFF` for sentinel root)
+    uint32_t key_or_len;
+    uint32_t meta;
+    uint32_t val_or_end;
+    uint32_t parent;
 
     static constexpr uint32_t kNullIdx    = 0xFFFFFFFFu;
-    static constexpr uint32_t kMaxFastKey  = 0x3FEu;  // 1022 (`0x3FF` = overflow marker)
-    static constexpr uint32_t kMaxFastVal  = 0x3FFEu; // 16382 (`0x3FFF` = overflow marker)
+    static constexpr uint32_t kMaxFastKey  = 0x3FEu;
+    static constexpr uint32_t kMaxFastVal  = 0x3FFEu;
     static constexpr uint32_t kKeySentinel = 0x3FFu;
     static constexpr uint32_t kValSentinel = 0x3FFFu;
 
@@ -83,10 +80,6 @@ struct alignas(16) TapeNode {
     [[nodiscard]] VELORI_AINLINE bool bool_val() const noexcept { return (meta & kAttrsOrBoolFlag) != 0; }
     [[nodiscard]] VELORI_AINLINE bool has_key_in_arena() const noexcept { return (meta & kKeyArenaFlag) != 0; }
     [[nodiscard]] VELORI_AINLINE bool has_val_in_arena() const noexcept { return (meta & kValArenaFlag) != 0; }
-    // For `NodeKind::Element`: when `has_arena_attrs()` is true, `key_or_len` still points to the
-    // element tag name in source input, while `kValArenaFlag` indicates that pre-unescaped binary
-    // attribute records live in `StringArena` starting at byte offset `arena_attrs_offset` stored
-    // in `OverflowSpan::val_len` (since `val_or_end` holds `subtree_end`)!
     [[nodiscard]] VELORI_AINLINE bool has_arena_attrs() const noexcept {
         return kind() == NodeKind::Element && (meta & kValArenaFlag) != 0;
     }
@@ -108,7 +101,6 @@ struct alignas(16) TapeNode {
         return expected_len <= kMaxFastKey && raw_key_len() == static_cast<uint32_t>(expected_len);
     }
 
-    // Named zero-overhead factory methods (only called by `TapeBuilder` & fast parsers)
     [[nodiscard]] VELORI_AINLINE static TapeNode make_container(
         NodeKind k, uint32_t parent_idx, uint32_t key_off, uint32_t packed_kl,
         uint32_t provisional_end, bool key_arena = false, bool has_attrs = false,
@@ -152,9 +144,6 @@ private:
 
 static_assert(sizeof(TapeNode) == 16, "TapeNode must be strictly 16 bytes");
 
-// Helper functions to pack/read pre-unescaped element attributes in `StringArena`
-// Format in `StringArena`: `[uint32_t count]` followed by `count` entries of:
-//   `[uint32_t name_len][uint32_t val_len][name bytes][unescaped val bytes]`
 namespace detail {
 
 struct ArenaAttrRecord {

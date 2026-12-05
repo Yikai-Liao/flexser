@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <unordered_map>
 
 namespace {
 
@@ -25,6 +26,35 @@ struct Job {
 };
 
 struct Payload { std::vector<Job> jobs; };
+
+struct NodeEndpoint {
+    std::string_view host;
+    int port = 0;
+};
+
+struct TomlCluster {
+    std::unordered_map<std::string_view, NodeEndpoint> nodes;
+};
+
+struct YamlService {
+    std::string_view name;
+    int port = 0;
+    bool ready = false;
+};
+
+struct YamlServices {
+    std::vector<YamlService> services;
+};
+
+struct BencodeItem {
+    int64_t id;
+    std::string_view name;
+    int64_t size;
+};
+
+struct BencodeCatalog {
+    std::vector<BencodeItem> items;
+};
 
 volatile size_t observable = 0;
 
@@ -60,6 +90,7 @@ int main(int argc, char** argv) {
 
     std::string svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 600\">\n";
     Payload payload;
+    BencodeCatalog ben_cat;
     std::string toml, flat_yaml, block_yaml = "services:\n";
     for (uint32_t i = 0; i < 4000; ++i) {
         const auto id = std::to_string(i);
@@ -67,6 +98,7 @@ int main(int argc, char** argv) {
                "\" fill=\"none\" stroke=\"#36455c\" stroke-width=\"2\" opacity=\"0.85\" "
                "d=\"M10 15 C 32 17, 12 88, 120 55 S 250 30, 260 40 Z\"/>\n";
         payload.jobs.push_back({i, "gateway-canary", 0.125 + i, (i & 1) == 0});
+        ben_cat.items.push_back({static_cast<int64_t>(i), "gateway-canary", 262144 + static_cast<int64_t>(i)});
         if (i < 256) flat_yaml += "node_" + id + ": ready\n";
         if (i < 1200) {
             toml += "[nodes.node_" + id + "]\nhost = \"10.0.24.11\"\nport = 8443\n";
@@ -75,6 +107,16 @@ int main(int argc, char** argv) {
     }
     svg += "</svg>\n";
     const std::string json = velori::to_json(payload);
+    const std::string msgpack_wire = velori::to_msgpack(payload);
+    const std::string bencode_wire = velori::to_bencode(ben_cat);
+
+    // Compute exact Arrow columnar wire bytes (`id` u32 + `name` offsets/utf8 + `score` f64 + `active` bitmask)
+    velori::arrow::ScopedArrowSchema arrow_schema;
+    velori::arrow::ScopedArrowArray arrow_array;
+    velori::to_arrow(payload.jobs, arrow_schema.get(), arrow_array.get());
+    const size_t arrow_bytes =
+        payload.jobs.size() * (sizeof(uint32_t) + sizeof(int32_t) + 14u + sizeof(double)) +
+        ((payload.jobs.size() + 7u) / 8u);
 
     velori::Document document;
     velori::xml::Parser xml_parser;
@@ -82,6 +124,10 @@ int main(int argc, char** argv) {
     velori::toml::Parser toml_parser;
     velori::yaml::Parser yaml_parser;
     Payload typed;
+    TomlCluster toml_typed;
+    YamlServices yaml_typed;
+    BencodeCatalog ben_typed;
+    std::vector<Job> arrow_rows;
     std::string output;
 
     measure("SVG paths", "Velori strict DOM", svg.size(), iterations, [&] {
@@ -127,6 +173,10 @@ int main(int argc, char** argv) {
         require(bool(toml_parser.parse_into(document, toml)));
         return document.node_count();
     });
+    measure("TOML tables", "Velori typed", toml.size(), iterations, [&] {
+        require(bool(velori::from_toml_into(toml, toml_typed)));
+        return toml_typed.nodes.size();
+    });
 #ifdef VELORI_BENCH_PEERS
     measure("TOML tables", "toml++ DOM", toml.size(), iterations, [&] {
         const auto doc = toml::parse(toml);
@@ -140,6 +190,42 @@ int main(int argc, char** argv) {
     measure("YAML sequence", "Velori DOM", block_yaml.size(), iterations, [&] {
         require(bool(yaml_parser.parse_into(document, block_yaml)));
         return document.node_count();
+    });
+    measure("YAML sequence", "Velori typed", block_yaml.size(), iterations, [&] {
+        require(bool(velori::from_yaml_into(block_yaml, yaml_typed)));
+        return yaml_typed.services.size();
+    });
+    measure("Bencode catalog", "Velori typed", bencode_wire.size(), iterations, [&] {
+        require(bool(velori::from_bencode_into(bencode_wire, ben_typed)));
+        return ben_typed.items.size();
+    });
+    measure("Bencode catalog", "Velori output", bencode_wire.size(), iterations, [&] {
+        velori::to_bencode_into(ben_cat, output);
+        return output.size();
+    });
+    measure("MsgPack records", "Velori typed", msgpack_wire.size(), iterations, [&] {
+        require(bool(velori::from_msgpack_into(msgpack_wire, typed)));
+        return typed.jobs.size();
+    });
+    measure("MsgPack records", "Velori output", msgpack_wire.size(), iterations, [&] {
+        velori::to_msgpack_into(payload, output);
+        return output.size();
+    });
+    measure("Arrow columnar", "Velori zero-copy view", arrow_bytes, iterations, [&] {
+        auto view = velori::arrow::import_view_from_c<Job>(arrow_schema.ref(), arrow_array.ref());
+        require(bool(view));
+        const auto ids = view->column_span<0>();
+        return static_cast<size_t>(ids.front() + ids.back() + view->string_at<1>(2000).size());
+    });
+    measure("Arrow columnar", "Velori AoS materialize", arrow_bytes, iterations, [&] {
+        require(bool(velori::from_arrow_into(arrow_schema.ref(), arrow_array.ref(), arrow_rows)));
+        return arrow_rows.size();
+    });
+    measure("Arrow columnar", "Velori SoA export", arrow_bytes, iterations, [&] {
+        velori::arrow::ScopedArrowSchema s;
+        velori::arrow::ScopedArrowArray a;
+        velori::to_arrow(payload.jobs, s.get(), a.get());
+        return static_cast<size_t>(a.ref().length);
     });
 
     return 0;

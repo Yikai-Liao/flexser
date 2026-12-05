@@ -87,8 +87,7 @@ VELORI_AINLINE void write_flat_field_unchecked(
     } else {
         const std::string_view sv(v);
         *p++ = '"';
-        const size_t hit = simd::scan_escaped_prefix<true, 0x20u, uint8_t('"'), uint8_t('\\')>(
-            sv.data(), sv.size(), p);
+        const size_t hit = simd::copy_json_escaped_fast(sv.data(), sv.size(), p);
         p += hit;
         if (hit == sv.size()) [[likely]] {
             *p++ = '"';
@@ -201,7 +200,6 @@ void write_json_val(velori::detail::ByteSink& sink, const T& raw_val) {
                     } else {
                         copy_compile_time_literal<ent.len>(p, ent.bytes.data());
                     }
-                    // If a prior field had escapes and grew `sink`, ensure `bound` still holds!
                     write_flat_field_unchecked(sink, p, std::get<I>(refs));
                     if (I + 1u < N) {
                         sink.set_raw_cursor(p);
@@ -224,67 +222,6 @@ void write_json_val(velori::detail::ByteSink& sink, const T& raw_val) {
     }
 }
 
-inline void write_dom_node_json(velori::detail::ByteSink& sink, Node n) {
-    if (!n || n.is_null()) { sink.put_raw("null", 4); return; }
-    switch (n.kind()) {
-        case NodeKind::Bool:   sink.put_bool(n.as<bool>()); break;
-        case NodeKind::Int:
-            if (n.format() == Format::Json) sink.put_sv(n.text());
-            else if (const auto value = n.try_as<int64_t>()) sink.put_i64(*value);
-            else if (const auto value = n.try_as<uint64_t>()) sink.put_u64(*value);
-            else sink.put_sv("null");
-            break;
-        case NodeKind::Float:
-            if (n.format() == Format::Json) sink.put_sv(n.text());
-            else if (const auto value = n.try_as<double>()) sink.put_f64<num::FloatStyle::Shortest>(*value);
-            else sink.put_sv("null");
-            break;
-        case NodeKind::Date:
-        case NodeKind::Time:
-        case NodeKind::LocalDateTime:
-        case NodeKind::OffsetDateTime:
-        case NodeKind::String:
-        case NodeKind::Text:
-        case NodeKind::CData:  sink.put_double_quoted(n.text()); break;
-        case NodeKind::Array: {
-            sink.put_char('[');
-            bool first = true;
-            for (Node c = n.first_child(); c; c = c.next_sibling()) {
-                if (!first) sink.put_char(',');
-                first = false;
-                write_dom_node_json(sink, c);
-            }
-            sink.put_char(']');
-            break;
-        }
-        case NodeKind::Object:
-        case NodeKind::Element: {
-            sink.put_char('{');
-            bool first = true;
-            if (n.has_attrs()) {
-                for (Attribute a : n.attributes()) {
-                    if (!first) sink.put_char(',');
-                    first = false;
-                    sink.put_double_quoted(a.name());
-                    sink.put_char(':');
-                    sink.put_double_quoted(a.value());
-                }
-            }
-            for (Node c = n.first_child(); c; c = c.next_sibling()) {
-                if (n.is_element() && c.name().empty()) continue;
-                if (!first) sink.put_char(',');
-                first = false;
-                sink.put_double_quoted(c.name());
-                sink.put_char(':');
-                write_dom_node_json(sink, c);
-            }
-            sink.put_char('}');
-            break;
-        }
-        default:
-            sink.put_raw("null", 4);
-            break;
-    }
-}
+void write_dom_node_json(velori::detail::ByteSink& sink, Node n);
 
 } // namespace velori::json::detail

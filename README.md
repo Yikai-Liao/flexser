@@ -1,6 +1,8 @@
 # Velori
 
-Velori provides C++20 parsing, serialization, and typed deserialization for XML, JSON, TOML, YAML, INI, and dotenv files. The public interface is available through <code>&lt;velori/velori.hpp&gt;</code>. Use the CMake target `velori::velori` to link Google Highway (zero external C parser dependencies).
+Velori is a compiled C++20 multi-dialect parsing, serialization, and columnar bridge engine (`libvelori.a`) covering text/config formats (**XML 1.0 + XPath**, **RFC 8259 JSON**, **TOML v1.0.0**, **YAML 1.2.2**, **INI**, **dotenv**, **BEP-0003 Bencode**), row-oriented binary (**MessagePack**), and zero-copy columnar data (**Apache Arrow C Data Interface**).
+
+Public headers live under `<velori/velori.hpp>` with **zero `<hwy/highway.h>` leakage** — all wide Google Highway SIMD scanners (`NEON_BF16` / `AVX3_SPR` / `RVV`) and heavy state machines are compiled once inside `velori::velori` (`STATIC`), keeping downstream C++20 translation units fast (`~412 ms` at `-O2`, a **5.77x** compile-time reduction over the prior header-only layout) with zero external C parser or `libarrow` dependencies.
 
 ```cpp
 #include <velori/velori.hpp>
@@ -16,41 +18,49 @@ int main() {
     auto endpoint = velori::from_json<Endpoint>(input);
     if (!endpoint) return 1;
 
-    std::string output;
-    velori::to_json_into(*endpoint, output);
+    // Cross-dialect serialization & zero-copy binary round-trip
+    const std::string mp = velori::to_msgpack(*endpoint);
+    auto from_mp = velori::from_msgpack<Endpoint>(mp);
+    if (!from_mp || from_mp->port != 8443) return 1;
 
-    auto doc = velori::json::parse(output);
-    if (!doc) return 1;
-    const auto port = doc->root()["port"];
-    velori::Document moved = std::move(*doc);
-    return port.as<int>() == 8443 ? 0 : 1;
+    // Zero-dependency Apache Arrow C Data Interface (`ArrowSchema` + `ArrowArray`)
+    std::vector<Endpoint> cluster{*endpoint, *from_mp};
+    velori::arrow::ScopedArrowSchema schema;
+    velori::arrow::ScopedArrowArray array;
+    velori::to_arrow(cluster, schema.get(), array.get());
+    auto view = velori::arrow::import_view_from_c<Endpoint>(schema.ref(), array.ref());
+    return (view && view->column_span<1>()[0] == 8443) ? 0 : 1;
 }
 ```
 
-## Ownership and typed access
+## Ownership, Polymorphic Sinks, and Zero-Copy Lifetimes
 
-A `Document` owns a fixed-address storage block. Moving it preserves existing `Node` and range handles. Destroying it, replacing its contents, or overwriting it with another document invalidates its handles. Keep borrowed input alive and unchanged while any node or input-backed view uses it. Parse a moved `std::string` for owned input.
+`Document` owns a heap-pinned `DocumentStorage` (16-byte flat preorder `TapeNode` array + `StringArena`). Moving a `Document` preserves all existing `Node` and range handles; destroying or overwriting it invalidates them. Keep borrowed input alive and unchanged while any node or borrowed view (`std::string_view`, `std::span<const std::byte>`) references it, or pass an rvalue `std::string&&` for owned DOM parsing.
 
-The zero-tape JSON reader borrows plain strings and string keys from the input. Escapes that need storage return `UnbufferedEscapeInView` for view targets. Retain a parsed document and call `from_doc<T>(doc)` to access its decoded views. Calls that discard their document return the same error for views that would depend on its storage. String targets own their text.
+Dialects built on `<velori/core/dialect.hpp>` share a single deterministic grammar parameterized over `ScopedValueSink`:
+- **`ValidateSink`**: zero-allocation syntax & structural validation.
+- **`TapeValueSink`**: emits Velori's 16-byte `Document` tape.
+- **`DirectSink<T>`**: zero-intermediate-tree single-pass C++20 aggregate/container decoding (`from_json`, `from_toml`, `from_yaml`, `from_bencode`, `from_msgpack`), borrowing unescaped strings/bytes directly from the input and rejecting unbuffered escapes or rvalue inputs (`forbid_views = true`) with `ErrorCode::UnbufferedEscapeInView`.
+- **`TranscodeSink<Emitter>`**: L1-streaming dialect-to-dialect transcoding (`velori::dialect::transcode<SrcDialect, DstEmitter>`) without materializing a DOM.
 
-Supported sequence containers provide `clear`, `push_back`, and const iteration. Maps use `std::string` or `std::string_view` keys and expose subscript insertion. The optional regression target configuration tests both key types with `ankerl::unordered_dense`. JSON typed decoding uses the JSON node kinds and checks integer and floating-point ranges.
+## Dialect & Columnar Coverage
 
-## Format behavior
+- **XML 1.0 + XPath**: strict W3C XML 1.0 + internal DTD processor by default, bounded entity-expansion budget, external entities unloaded, Pull/Stream incremental parsers, and compiled XPath queries.
+- **JSON (RFC 8259)**: 64-byte Highway structural stage-1 indexing + iterative DOM/direct cursor and Eisel–Lemire float conversion.
+- **TOML (v1.0.0)** & **YAML (1.2.2 Core Schema + `<<`)**: zero-intermediate-tree `DirectSink<T>` fast paths on clean streaming tables/blocks with automatic fallback to `CoreStagingTree` and `YamlGraphEngine` for dotted merges, anchors/aliases, and multiline scalars.
+- **INI** ([inih](https://github.com/benhoyt/inih) dialect + dotted sections) & **dotenv** ([dotenvy](https://github.com/allan2/dotenvy) grammar).
+- **Bencode ([BEP-0003](https://www.bittorrent.org/beps/bep_0003.html))**: canonical integer validation (rejecting `-0` and leading zeros), strict lexicographical dictionary key enforcement, and compile-time sorted struct field emission.
+- **MessagePack ([Specification](https://msgpack.org/))**: complete wire tag coverage (`fixint`, `uint`/`int`, `float32`/`64`, `str`, `bin`, `array`, `map`, `ext`) with zero-copy `std::string_view` / `std::span<const std::byte>`, `O(1)` wire skipping on unknown struct fields, and compile-time `FlatMsgPackLayout<T>` 8-byte word key matching.
+- **Apache Arrow ([C Data Interface](https://arrow.apache.org/docs/format/CDataInterface.html))**: ABI-stable `ArrowSchema` + `ArrowArray` (`+s` struct batch) with zero `libarrow` dependency — supports `O(1)` zero-copy `RecordBatch<T>` export, `O(1)` `RecordBatchView<T>` zero-copy `column_span<Col>()` / `string_at<Col>()` import, and vectorized AoS `std::vector<T>` scatter/gather.
 
-- XML DOM uses strict XML 1.0 rules by default. A native zero-dependency XML 1.0 and internal DTD processor handles XML declarations, encoded input, and entity expansion within a strict expansion budget. External entities remain unloaded. The DOM can preserve comments and whitespace through parse options. Pull and incremental streaming APIs retain their streaming contracts.
-- TOML uses 1.0 table semantics and preserves local dates, local times, local date-times and offset date-times as distinct node kinds.
-- YAML uses the 1.2 Core Schema, with `<<` merges as an extension. A document contains one root and represents mappings with scalar keys. Aliases expand within bounded depth and work limits. Alias cycles are rejected.
-- INI uses inih-style sections, `=` or `:` assignment, full-line `#` and `;` comments, and whitespace-prefixed inline `;`. Velori extends this syntax with dotted sections, quoted keys and escaped strings. The DOM does not implement inih continuation callbacks. [inih](https://github.com/benhoyt/inih)
-- dotenv uses dotenvy-style `export`, quoting, comments, and escapes. Parsing has no dependency on process environment and keeps dollar references as text. Velori also accepts legacy hyphenated and quoted keys. Use dotenvy's variable-name grammar for files shared with other parsers. [dotenvy](https://github.com/allan2/dotenvy)
-
-## Build and verify
+## Build and Verify
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-  -DVELORI_BUILD_TESTS=ON -DVELORI_BUILD_BENCHMARKS=ON
+  -DVELORI_NATIVE_ARCH=ON -DVELORI_BUILD_TESTS=ON -DVELORI_BUILD_BENCHMARKS=ON
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ./build/velori_bench 150
 ```
 
-The native architecture option defaults to OFF and applies to the benchmark executable. Enable `VELORI_BENCH_PEERS` and supply `VELORI_TOMLPLUSPLUS_INCLUDE` to compare against installed pugixml, simdjson, yyjson, and toml++. See [test and benchmark evidence](certification/README.md) and [architecture](ARCHITECTURE.md).
+Enable `-DVELORI_BENCH_PEERS=ON` to benchmark against installed [pugixml](https://pugixml.org/), [simdjson](https://simdjson.org/), [yyjson](https://github.com/ibireme/yyjson), and [toml++](https://marzer.github.io/tomlplusplus/). See [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries and internal design.

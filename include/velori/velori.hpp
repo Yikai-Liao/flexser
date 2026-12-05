@@ -2,26 +2,25 @@
 #pragma once
 
 // ============================================================================
-// Velori: Unified Cross-Platform C++20 + Google Highway Markup & Serde Engine
+// Velori: Compiled C++20 + Private Highway Multi-Dialect & Columnar Serde Engine
 // ----------------------------------------------------------------------------
 // Portable across macOS, Windows, and Linux on x86_64/x86, ARM64/ARMv7 (NEON/SVE),
 // RISC-V (`RV64GC` Scalar & `RV64GCV` RVV 1.0), and WebAssembly.
 //
-// Unified Four-Layer Deep Architecture (`velori::core`):
-//   - L0 Lexical & Scalar Core : `simd_scan.hpp` (`BitsFromMask`, `prefix_xor64`,
-//                                8B SWAR), `numbers.hpp` (`fdiv`-free Eisel-Lemire
-//                                + Radix-100), `escape.hpp` & `utf8_dfa.hpp`
-//   - L1 Staging & Merge Graph : `staging.hpp` (`GenerationKeyTable` O(1) reset +
-//                                `CoreStagingTree` unchecked `TapeNode*` emitter)
-//   - L2 Pull-Cursor Serde     : `serde.hpp` (`ValueCursor` single authority for
-//                                C++20 reflection across DOM & direct cursors)
-//   - L3 Pre-Formatted Writers : `struct_writer.hpp` (`PreFormattedKeys<T, Spec>`)
-//                                & Zero-Dependency Native Format Dialects
+// Architecture Highlights:
+//   - Zero `<hwy/highway.h>` leakage in public headers (`libvelori` STATIC core)
+//   - Lexy-inspired `velori::dialect` + `ScopedValueSink` polymorphic bindings
+//   - Text & Config Dialects : XML 1.0 (+XPath), RFC 8259 JSON, TOML 1.0,
+//                              YAML 1.2.2, INI, `.env`, BEP-0003 Bencode
+//   - Binary Row Dialect     : Zero-Copy MessagePack (`msgpack.hpp`)
+//   - Columnar Binary Bridge : Zero-Dependency Apache Arrow C Data Interface
+//                              (`ArrowSchema` + `ArrowArray`, `arrow.hpp`)
 // ============================================================================
 
 #include "core/arena.hpp"
 #include "core/attribute.hpp"
 #include "core/byte_sink.hpp"
+#include "core/dialect.hpp"
 #include "core/document.hpp"
 #include "core/escape.hpp"
 #include "core/macros.hpp"
@@ -41,9 +40,12 @@
 #include "xml/writer.hpp"
 #include "xml/xpath.hpp"
 
+#include "formats/arrow.hpp"
+#include "formats/bencode.hpp"
 #include "formats/cfg_common.hpp"
 #include "formats/config_formats.hpp"
 #include "formats/json.hpp"
+#include "formats/msgpack.hpp"
 
 namespace velori {
 
@@ -88,12 +90,14 @@ namespace detail {
 [[nodiscard]] inline Result<void> parse_document(Document& doc, std::string_view src, Format fmt) {
     if (fmt == Format::Auto) fmt = detect_format(src);
     switch (fmt) {
-        case Format::Xml:  return xml::Parser{}.parse_into(doc, src);
-        case Format::Json: return json::detail::parse_tls_into(doc, src);
-        case Format::Toml: return toml::parse_into(doc, src);
-        case Format::Yaml: return yaml::parse_into(doc, src);
-        case Format::Ini:  return ini::parse_into(doc, src);
-        case Format::Env:  return env::parse_into(doc, src);
+        case Format::Xml:     return xml::Parser{}.parse_into(doc, src);
+        case Format::Json:    return json::detail::parse_tls_into(doc, src);
+        case Format::Toml:    return toml::parse_into(doc, src);
+        case Format::Yaml:    return yaml::parse_into(doc, src);
+        case Format::Ini:     return ini::parse_into(doc, src);
+        case Format::Env:     return env::parse_into(doc, src);
+        case Format::Bencode: return bencode::parse_into(doc, src);
+        case Format::MsgPack: return msgpack::parse_into(doc, src);
         default: return Error{ErrorCode::InvalidSyntax, 0, "unsupported format"};
     }
 }
@@ -102,12 +106,14 @@ template <typename T>
 [[nodiscard]] Result<T> read_direct_any(std::string_view src, Format fmt, bool forbid_views) {
     if (fmt == Format::Auto) fmt = detect_format(src);
     switch (fmt) {
-        case Format::Xml:  return xml::read_direct<T>(src, {}, forbid_views);
-        case Format::Json: return json::read_direct<T>(src, {}, forbid_views);
-        case Format::Toml: return toml::read_direct<T>(src, true, forbid_views);
-        case Format::Yaml: return yaml::read_direct<T>(src, true, forbid_views);
-        case Format::Ini:  return ini::read_direct<T>(src, true, forbid_views);
-        case Format::Env:  return env::read_direct<T>(src, true, forbid_views);
+        case Format::Xml:     return xml::read_direct<T>(src, {}, forbid_views);
+        case Format::Json:    return json::read_direct<T>(src, {}, forbid_views);
+        case Format::Toml:    return toml::read_direct<T>(src, true, forbid_views);
+        case Format::Yaml:    return yaml::read_direct<T>(src, true, forbid_views);
+        case Format::Ini:     return ini::read_direct<T>(src, true, forbid_views);
+        case Format::Env:     return env::read_direct<T>(src, true, forbid_views);
+        case Format::Bencode: return bencode::read_direct<T>(src, forbid_views);
+        case Format::MsgPack: return msgpack::read_direct<T>(src, forbid_views);
         default: return Error{ErrorCode::InvalidSyntax, 0, "unsupported format"};
     }
 }
@@ -145,7 +151,7 @@ template <typename T>
 }
 
 // ============================================================================
-// Unified Zero-Tape Direct Deserialization Across ALL 6 Formats!
+// Unified Direct Deserialization Across Text, Binary & Columnar Formats
 // ============================================================================
 
 template <typename T>
@@ -209,12 +215,41 @@ template <typename T>
 }
 
 template <typename T>
+[[nodiscard]] Result<T> from_bencode(std::string_view src) {
+    return bencode::read_direct<T>(src, false);
+}
+
+template <typename T>
+[[nodiscard]] Result<void> from_bencode_into(std::string_view src, T& out) {
+    return bencode::read_direct_into<T>(src, out, false);
+}
+
+template <typename T>
+[[nodiscard]] Result<T> from_msgpack(std::string_view src) {
+    return msgpack::read_direct<T>(src, false);
+}
+
+template <typename T>
+[[nodiscard]] Result<T> from_msgpack(std::span<const std::byte> src) {
+    return msgpack::read_direct<T>(src, false);
+}
+
+template <typename T>
+[[nodiscard]] Result<void> from_msgpack_into(std::string_view src, T& out) {
+    return msgpack::read_direct_into<T>(src, out, false);
+}
+
+template <typename T>
+[[nodiscard]] Result<void> from_msgpack_into(std::span<const std::byte> src, T& out) {
+    return msgpack::read_direct_into<T>(src, out, false);
+}
+
+template <typename T>
 [[nodiscard]] Result<T> from_str(std::string_view src, Format fmt = Format::Auto) {
     return detail::read_direct_any<T>(src, fmt, false);
 }
 
-// Rvalue `std::string&&` overloads: also use Zero-Tape Direct Serde while
-// strictly rejecting every non-empty `std::string_view` (`UnbufferedEscapeInView`)!
+// Rvalue `std::string&&` overloads (`forbid_views = true`)
 template <typename T, typename S>
     requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
 [[nodiscard]] Result<T> from_str(S&& src, Format fmt = Format::Auto) {
@@ -257,6 +292,22 @@ template <typename T, typename S>
     return env::read_direct<T>(std::string_view(src), validate_utf8, true);
 }
 
+template <typename T, typename S>
+    requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
+[[nodiscard]] Result<T> from_bencode(S&& src) {
+    return bencode::read_direct<T>(std::string_view(src), true);
+}
+
+template <typename T, typename S>
+    requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
+[[nodiscard]] Result<T> from_msgpack(S&& src) {
+    return msgpack::read_direct<T>(std::string_view(src), true);
+}
+
+// ============================================================================
+// Unified Serialization & Apache Arrow Columnar Bridge
+// ============================================================================
+
 template <typename T>
 [[nodiscard]] std::string to_xml(const T& val, std::string_view root_tag = "root") {
     return xml::to_string(val, root_tag);
@@ -290,6 +341,57 @@ template <typename T>
 template <typename T>
 [[nodiscard]] std::string to_env(const T& val) {
     return env::to_string(val);
+}
+
+template <typename T>
+[[nodiscard]] std::string to_bencode(const T& val) {
+    return bencode::to_string(val);
+}
+
+template <typename T>
+void to_bencode_into(const T& val, std::string& out) {
+    bencode::to_string_into(val, out);
+}
+
+template <typename T>
+[[nodiscard]] std::string to_msgpack(const T& val) {
+    return msgpack::to_bytes(val);
+}
+
+template <typename T>
+void to_msgpack_into(const T& val, std::string& out) {
+    msgpack::to_bytes_into(val, out);
+}
+
+template <reflect::ReflectableAggregate StructT>
+[[nodiscard]] arrow::RecordBatch<StructT> to_arrow(std::span<const StructT> rows) {
+    return arrow::RecordBatch<StructT>::from_rows(rows);
+}
+
+template <reflect::ReflectableAggregate StructT>
+[[nodiscard]] arrow::RecordBatch<StructT> to_arrow(const std::vector<StructT>& rows) {
+    return arrow::RecordBatch<StructT>::from_rows(std::span<const StructT>(rows));
+}
+
+template <reflect::ReflectableAggregate StructT>
+void to_arrow(std::span<const StructT> rows, ArrowSchema* out_schema, ArrowArray* out_array) {
+    arrow::to_c_batch<StructT>(rows, out_schema, out_array);
+}
+
+template <reflect::ReflectableAggregate StructT>
+void to_arrow(const std::vector<StructT>& rows, ArrowSchema* out_schema, ArrowArray* out_array) {
+    arrow::to_c_batch<StructT>(std::span<const StructT>(rows), out_schema, out_array);
+}
+
+template <reflect::ReflectableAggregate StructT>
+[[nodiscard]] Result<std::vector<StructT>> from_arrow(const ArrowSchema& schema, const ArrowArray& array) {
+    return arrow::from_c_batch<StructT>(schema, array);
+}
+
+template <reflect::ReflectableAggregate StructT>
+[[nodiscard]] Result<void> from_arrow_into(
+    const ArrowSchema& schema, const ArrowArray& array, std::vector<StructT>& out) {
+    return arrow::from_c_batch_into<StructT>(schema, array, out);
 }
 
 } // namespace velori

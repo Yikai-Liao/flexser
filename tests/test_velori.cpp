@@ -499,7 +499,7 @@ static void test_xpath_axes_and_error_codes() {
 int main() {
     test_xpath_axes_and_error_codes();
     std::printf("Running Velori Unified Engine Test Suite (HWY_TARGET=%s)...\n",
-                hwy::TargetName(HWY_TARGET));
+                velori::simd_target());
     test_utf8_superscalar_dfa();
     test_xml_layers_and_xpath();
     test_multi_format_shared_engine();

@@ -9,7 +9,6 @@
 #include "../core/document.hpp"
 #include "../core/reflect.hpp"
 #include "../core/serde.hpp"
-#include "../core/simd_scan.hpp"
 #include "../core/small_stack.hpp"
 
 #include <cstddef>
@@ -26,147 +25,12 @@ struct WriteOptions {
 };
 
 namespace detail {
-
-inline void put_xml_escaped(velori::detail::ByteSink& sink, std::string_view s, bool escape_quotes) {
-    const char* p = s.data();
-    size_t rem = s.size();
-    while (rem > 0) {
-        const size_t safe = escape_quotes
-                                ? simd::find_byte4(p, rem, '&', '<', '>', '"')
-                                : simd::find_byte4(p, rem, '&', '<', '>', '&');
-        if (safe > 0) {
-            sink.put_raw(p, safe);
-            p += safe;
-            rem -= safe;
-            if (rem == 0) return;
-        }
-        switch (*p++) {
-            case '&': sink.put_raw("&amp;", 5);  break;
-            case '<': sink.put_raw("&lt;", 4);   break;
-            case '>': sink.put_raw("&gt;", 4);   break;
-            case '"': sink.put_raw("&quot;", 6); break;
-            default: break;
-        }
-        --rem;
-    }
-}
-
-struct WriterAccess {
-    static void write_node(velori::detail::ByteSink& sink, Node n, const WriteOptions& opts, size_t depth) {
-        if (!n) return;
-        const NodeKind k = n.kind();
-        if (opts.pretty && depth > 0 && (k == NodeKind::Element || k == NodeKind::Comment || k == NodeKind::PI)) {
-            sink.put_spaces(depth * opts.indent_spaces);
-        }
-
-        switch (k) {
-            case NodeKind::Element: {
-                const std::string_view tag = n.name();
-                sink.put_char('<');
-                sink.put_sv(tag);
-                if (n.has_attrs()) {
-                    for (Attribute a : n.attributes()) {
-                        sink.put_char(' ');
-                        sink.put_sv(a.name());
-                        sink.put_2chars('=', '"');
-                        put_xml_escaped(sink, a.value(), true);
-                        sink.put_char('"');
-                    }
-                }
-                Node fc = n.first_child();
-                if (!fc) {
-                    sink.put_2chars('/', '>');
-                    if (opts.pretty) sink.put_char('\n');
-                    return;
-                }
-                sink.put_char('>');
-                const bool single_inline_text =
-                    !fc.next_sibling() && (fc.kind() == NodeKind::Text || fc.kind() == NodeKind::CData);
-                if (opts.pretty && !single_inline_text) sink.put_char('\n');
-
-                for (Node c = fc; c; c = c.next_sibling()) {
-                    write_node(sink, c, opts, single_inline_text ? 0 : (depth + 1));
-                }
-
-                if (opts.pretty && !single_inline_text) sink.put_spaces(depth * opts.indent_spaces);
-                sink.put_2chars('<', '/');
-                sink.put_sv(tag);
-                sink.put_char('>');
-                if (opts.pretty) sink.put_char('\n');
-                break;
-            }
-            case NodeKind::Text:
-                put_xml_escaped(sink, n.text(), false);
-                break;
-            case NodeKind::CData:
-                sink.put_raw("<![CDATA[", 9);
-                sink.put_sv(n.text());
-                sink.put_raw("]]>", 3);
-                break;
-            case NodeKind::Comment:
-                sink.put_raw("<!--", 4);
-                sink.put_sv(n.text());
-                sink.put_raw("-->", 3);
-                if (opts.pretty) sink.put_char('\n');
-                break;
-            case NodeKind::PI:
-                sink.put_2chars('<', '?');
-                sink.put_sv(n.name());
-                if (!n.text().empty()) {
-                    sink.put_char(' ');
-                    sink.put_sv(n.text());
-                }
-                sink.put_2chars('?', '>');
-                if (opts.pretty) sink.put_char('\n');
-                break;
-            default: {
-                const std::string_view key = n.name().empty() ? std::string_view("item") : n.name();
-                sink.put_char('<');
-                sink.put_sv(key);
-                if (n.is_null()) {
-                    sink.put_2chars('/', '>');
-                } else if (n.is_container()) {
-                    sink.put_char('>');
-                    for (Node c = n.first_child(); c; c = c.next_sibling()) {
-                        write_node(sink, c, opts, depth + 1);
-                    }
-                    sink.put_2chars('<', '/');
-                    sink.put_sv(key);
-                    sink.put_char('>');
-                } else {
-                    sink.put_char('>');
-                    put_xml_escaped(sink, n.text(), false);
-                    sink.put_2chars('<', '/');
-                    sink.put_sv(key);
-                    sink.put_char('>');
-                }
-                if (opts.pretty) sink.put_char('\n');
-                break;
-            }
-        }
-    }
-};
-
+void put_xml_escaped(velori::detail::ByteSink& sink, std::string_view s, bool escape_quotes);
 } // namespace detail
 
-inline void write_escaped_xml(std::string& out, std::string_view s) {
-    velori::detail::ByteSink sink(s.size() + 32u);
-    detail::put_xml_escaped(sink, s, true);
-    out.append(sink.view());
-}
-
-[[nodiscard]] inline std::string write_string(const Document& doc, WriteOptions opts = {}) {
-    velori::detail::ByteSink sink(doc.raw_input().size() + 128u);
-    if (opts.xml_declaration) sink.put_sv("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    for (Node c = doc.virtual_root().first_child(); c; c = c.next_sibling()) {
-        detail::WriterAccess::write_node(sink, c, opts, 0);
-    }
-    return sink.to_string();
-}
-
-inline void write_into(const Document& doc, std::string& out, WriteOptions opts = {}) {
-    out = write_string(doc, opts);
-}
+void write_escaped_xml(std::string& out, std::string_view s);
+[[nodiscard]] std::string write_string(const Document& doc, WriteOptions opts = {});
+void write_into(const Document& doc, std::string& out, WriteOptions opts = {});
 
 class Writer {
 public:

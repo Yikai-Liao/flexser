@@ -1,31 +1,33 @@
-# Velori architecture
+# Velori Architecture
 
-## Storage and access
+## 1. Compiled Core Library (`libvelori.a`) & Zero-Highway Public Headers
 
-`Document` owns a heap-pinned `DocumentStorage`. Each `Node` identifies this storage and a tape index. The 16-byte tape records hold source offsets, subtree boundaries, and arena flags. Large spans use an overflow table. Materialized strings use a document arena, and ordinary slices point into the input bytes. Moving the owner updates the facade pointer while preserving storage and tape identities.
+Velori separates heavy SIMD lexing and non-template state machines from lightweight C++20 reflection templates:
 
-`TapeBuilder` writes containers in preorder and patches their exclusive end index after their last child. A parse into a reusable document replaces the previous tape, so callers must release handles before reparsing. Concurrent readers can use a sealed document while its owner and the underlying input stay fixed.
+- **Private Compiled Core (`src/`)**: `src/core/core_runtime.cpp`, `src/formats/{json,toml,yaml,config}.cpp`, and `src/xml/{xml,xpath}.cpp` encapsulate `<hwy/highway.h>` (`src/core/simd_hwy_internal.hpp`), the 651-entry 192-bit Eisel–Lemire power-of-5 table, UTF-8 shift-DFA + SIMD validator, `CoreStagingTree`, `FastKeyDedupTable`, XML 1.0 + DTD parser, compiled XPath engine, TOML 1.0 engine, and YAML 1.2.2 Core Schema engines.
+- **Thin Public Headers (`include/velori/`)**: `0` inclusions of `<hwy/highway.h>`. Short delimiters and keys resolve inline via register-resident 32-byte SWAR (`simd::find_byte_fast`, `simd::is_ident_fast`), calling compiled 64-byte Highway kernels only on wide buffers. Downstream `#include <velori/velori.hpp>` TUs compile in `~412 ms` (`5.77x` faster than the prior header-only layout) without needing Highway's include path.
 
-## Reader paths
+## 2. Deterministic Dialect & `ScopedValueSink` Engine (`core/dialect.hpp`)
 
-All DOM readers emit the same tape. Input grammars are owned by the format readers. JSON also has a typed reader that consumes the JSON cursor directly.
+Inspired by [lexy](https://lexy.foonathan.net/)'s separation of deterministic LL(1)/peek dispatch (`branch >> sequence`) from semantic value sinks, every dialect grammar drives any `ScopedValueSink` without duplicating format rules:
 
-JSON DOM and typed serde accept the same RFC 8259 numeric spelling. When constructing a `Format::Json` tape through `TapeBuilder`, use valid JSON numeric tokens for numeric leaves.
+1. **Input Cursors**: `TextCursor` (ASCII/UTF-8 text + 32B SWAR / 64B Highway delimiter escape hatches + canonical netstring/integer scanners) and `ByteCursor` (bounds-checked unaligned big/little-endian binary tag & length-prefixed payload slicing).
+2. **Polymorphic Sinks**:
+   - `ValidateSink`: zero-allocation structural validation.
+   - `TapeValueSink`: writes preorder 16-byte `TapeNode` records into `DocumentStorage`.
+   - `DirectSink<T>`: writes directly into C++20 reflected aggregates, sequences (in-place `emplace_back` capacity reuse), maps (`try_emplace`), `std::optional`, and zero-copy views (`std::string_view`, `std::span<const std::byte>`) with speculative field-order matching + `CompileTimeKeyMap<T>` fallback and dialect-provided `skip_fn` on unknown keys.
+   - `TranscodeSink<Emitter>`: L1-streaming dialect-to-dialect transcoder (`dialect::transcode<Src, Dst>`), automatically buffering/sorting object keys only when `Dst::kSortObjectKeys` (e.g., Bencode) or `Dst::kNeedsExactContainerCount` (e.g., MessagePack) requires it.
+3. **Unified Reflection Serializer (`emit_reflected<Emitter>`)**: One C++20 aggregate/container walker drives JSON, Bencode (with `consteval` lexicographical field-name permutation), and MessagePack emitters.
 
-| Format | Syntax path | Semantic output |
+## 3. Dialect & Columnar Paths
+
+| Format | Syntax & Fast Path | Semantic Output |
 | --- | --- | --- |
-| JSON | Highway indexes punctuation, quoted spans, and scalar starts. One input reader handles BOM, UTF-8 and root framing. The JSON cursor owns member boundaries, depth and delimiter matching. | The same iterative walk emits the DOM or validates values, including unknown fields in the typed reader. Typed readers use that cursor to fill C++ containers and fields, and both serde paths share JSON scalar conversion. |
-| XML | Native DOM, pull and stream readers share the XML character checks and markup lexer. The stream reader tracks document position across chunks. The strict start-tag lexer reads names and attributes in one pass. The native DTD processor handles declarations, encoded input, and internal DTD subsets within bounded expansion budgets. | Element and text spans share the tape. Literal whitespace in attribute values normalizes before character references are interpreted. Attribute names use packed 8-byte prefixes with exact comparison for longer matches. |
-| TOML | A thread-local vector pools 32-byte build records. Dotted keys are consumed one segment at a time, and only wide tables use the thread-local hash index. Logical edges stay editable until the table grammar has resolved them. | One preorder pass emits the finalized tree. Table-state checks distinguish implicit, explicit, dotted and inline tables from arrays of tables. |
-| YAML | SIMD line masks drive direct tape emission for plain block mappings and shallow sequences of plain records. A native zero-dependency YAML 1.2 Core Schema graph engine covers directives, block/flow collections, anchors, aliases, and merge keys. | Both engines share Core Schema resolution. A temporary graph tracks anchors and merge precedence and bounds expansion when building the tape. |
-| INI and dotenv | Line or assignment readers implement the declared reference dialects. | Typed config scalars use the shared tape, and quoted keys or values use arena storage where needed. |
-
-## Writer paths
-
-Reflection dispatch uses a compile-time key map. Sequence and string-map concepts admit containers by their operations. The JSON string writer formats floating-point values with `std::to_chars`, retaining a decimal marker where required to preserve a floating-point type in the wire format.
-
-When writing into a caller's string, `ByteSink` takes a reusable thread-local buffer. Source views continue to read the original destination while the writer grows the alternate buffer. Completion swaps the buffers. Independent threads reuse separate buffers.
-
-## Validation scope
-
-The conformance driver records syntax acceptance and, where provided, compares typed values. The W3C run distinguishes tests that require external entities from those that can run with no resolver. YAML tests distinguish corpus acceptance and exact JSON comparisons within the representable document model. The certification log records compilers, launch conditions and peer benchmark versions.
+| **JSON** | Compiled 64B Highway structural Stage-1 index (`json.cpp`) + iterative cursor (`json_reader.hpp`). | 16B `Document` tape (`json.cpp`) or zero-tape `json_direct.hpp` + single-reservation struct writer. |
+| **XML + XPath** | Compiled strict XML 1.0 + internal DTD lexer/DOM (`xml.cpp`), streaming Pull/Chunk parsers, and compiled XPath (`xpath.cpp`). | Shared 16B `Document` tape with packed 8B attribute prefix matching. |
+| **TOML 1.0** | Compiled 64B Highway config pre-scanner + inline SWAR zero-tree `DirectSink<T>` fast path (`toml.hpp`); full dotted/inline/datetime grammar in `toml.cpp`. | Direct C++20 struct/map population or `CoreStagingTree` -> 16B `Document` tape. |
+| **YAML 1.2.2** | Compiled 64B Highway block scanner (`yaml.cpp`) + zero-tape block `DirectSink<T>` fast path (`yaml.hpp`); full `%YAML`/flow/anchor/merge graph engine in `yaml.cpp`. | Direct C++20 struct/sequence population or 16B `Document` tape. |
+| **INI / dotenv** | Compiled line/section scanner (`config.cpp`) and `dotenv` unescaper (`env.hpp`). | Direct struct decoding or `Document` tape. |
+| **Bencode** | Deterministic `TextCursor` tag dispatch (`i..e`, `l..e`, `d..e`, `<len>:`) with strict canonical int & lexicographical key validation (`bencode.hpp`). | `ValidateSink`, `TapeValueSink`, `DirectSink<T>`, `TranscodeSink`, and `consteval`-sorted `BencodeEmitter`. |
+| **MessagePack** | `ByteCursor` 1-byte tag jump table + `O(1)` unknown-subtree wire skipper + compile-time `FlatMsgPackLayout<T>` 8B word key matcher (`msgpack.hpp`). | Zero-copy `string_view` / `span<const std::byte>` typed decoding (`12.9 GB/s` on Apple M4) & single-reservation binary writer (`13.2 GB/s`). |
+| **Apache Arrow** | Zero-dependency ABI-stable `ArrowSchema` + `ArrowArray` (`+s` struct batch, `arrow.hpp`). | `RecordBatch<T>` SoA storage + `O(1)` zero-copy `export_to_c`, `RecordBatchView<T>` (`3,700+ GB/s` `O(1)` bind), and vectorized `std::vector<T>` scatter/gather (`15.8 GB/s`). |

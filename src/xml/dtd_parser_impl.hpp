@@ -6,10 +6,10 @@
 //                      Encoding Normalizer (Replaces External Expat)
 // ============================================================================
 
-#include "../core/document.hpp"
-#include "../core/escape.hpp"
-#include "../core/result.hpp"
-#include "../core/utf8_dfa.hpp"
+#include <velori/core/document.hpp>
+#include <velori/core/escape.hpp>
+#include <velori/core/result.hpp>
+#include <velori/core/utf8_dfa.hpp>
 
 #include <algorithm>
 #include <cstddef>

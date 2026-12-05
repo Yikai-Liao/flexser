@@ -10,11 +10,12 @@
 // directly to `TapeBuilder` (DOM) or `StagingValueCursor` (`from_toml<T>`).
 // ============================================================================
 
-#include "../core/document.hpp"
-#include "../core/escape.hpp"
-#include "../core/numbers.hpp"
-#include "../core/simd_scan.hpp"
-#include "../core/staging.hpp"
+#include <velori/core/document.hpp>
+#include <velori/core/escape.hpp>
+#include <velori/core/numbers.hpp>
+#include <velori/core/simd_scan.hpp>
+#include <velori/core/small_stack.hpp>
+#include <velori/core/staging.hpp>
 
 #include <array>
 #include <bit>

@@ -15,13 +15,13 @@
 //      `<<` merge precedence.
 // ============================================================================
 
-#include "../core/document.hpp"
-#include "../core/escape.hpp"
-#include "../core/numbers.hpp"
-#include "../core/simd_scan.hpp"
-#include "../core/small_stack.hpp"
-#include "../core/staging.hpp"
-#include "../core/utf8_dfa.hpp"
+#include <velori/core/document.hpp>
+#include <velori/core/escape.hpp>
+#include <velori/core/numbers.hpp>
+#include "../core/simd_hwy_internal.hpp"
+#include <velori/core/small_stack.hpp>
+#include <velori/core/staging.hpp>
+#include <velori/core/utf8_dfa.hpp>
 
 #include <algorithm>
 #include <array>

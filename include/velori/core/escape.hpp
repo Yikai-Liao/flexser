@@ -3,12 +3,6 @@
 
 // ============================================================================
 // core/escape.hpp — Format-Agnostic UTF-8 Scalar & Escape Decoding Primitives
-// ----------------------------------------------------------------------------
-// Provides validated Unicode scalar encoding (`append_u32_utf8_checked`), hex
-// parsing (`hex_nibble`, `parse_fixed_hex`), UTF-16 `\uXXXX` surrogate-pair
-// decoding, and parameterized backslash / character-reference unescapers.
-// Contains ZERO format-specific policy names; format grammars supply their own
-// legality predicates or escape tables at the edge.
 // ============================================================================
 
 #include "macros.hpp"
@@ -55,36 +49,6 @@ inline constexpr std::array<int8_t, 256> kHexNibbleLut = []() consteval {
     return t;
 }();
 
-[[nodiscard]] VELORI_AINLINE bool parse_fixed_hex(const char* p, size_t digits, uint32_t& out) noexcept {
-    uint32_t acc = 0;
-    for (size_t k = 0; k < digits; ++k) {
-        const int8_t d = kHexNibbleLut[static_cast<uint8_t>(p[k])];
-        if (d < 0) return false;
-        acc = (acc << 4) | static_cast<uint32_t>(d);
-    }
-    out = acc;
-    return true;
-}
-
-// Decodes `\uXXXX` (including UTF-16 surrogate pairs `\uD8xx\uDCxx`) starting after `\u` at `src + i`.
-[[nodiscard]] inline bool decode_u16_escape(
-    const char* src, size_t len, size_t& i, char*& out) noexcept {
-    uint32_t u1 = 0;
-    if (i + 4u > len || !parse_fixed_hex(src + i, 4u, u1)) return false;
-    i += 4u;
-    if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
-        uint32_t u2 = 0;
-        if (i + 6u > len || src[i] != '\\' || src[i + 1u] != 'u' ||
-            !parse_fixed_hex(src + i + 2u, 4u, u2) || u2 < 0xDC00u || u2 > 0xDFFFu) {
-            return false;
-        }
-        i += 6u;
-        return append_u32_utf8_checked(out, 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u)));
-    }
-    return append_u32_utf8_checked(out, u1);
-}
-
-// Standard C/RFC-style 1-byte backslash escape table (`\" \\ \/ \b \f \n \r \t`).
 inline constexpr std::array<char, 256> kStandardBackslashLut = []() consteval {
     std::array<char, 256> t{};
     t[static_cast<uint8_t>('"')]  = '"';
@@ -98,45 +62,20 @@ inline constexpr std::array<char, 256> kStandardBackslashLut = []() consteval {
     return t;
 }();
 
-[[nodiscard]] inline bool unescape_backslash_from(
-    const char* src, size_t len, const char* first, char* dst,
-    size_t& out_len, bool strict_standard) noexcept {
-    char* out = dst;
-    size_t i = 0;
-    for (const char* found = first; found != nullptr;
-         found = i == len ? nullptr : static_cast<const char*>(std::memchr(src + i, '\\', len - i))) {
-        const size_t bs_pos = static_cast<size_t>(found - src);
-        if (bs_pos > i) {
-            std::memcpy(out, src + i, bs_pos - i);
-            out += (bs_pos - i);
-        }
-        i = bs_pos + 1u;
-        if (i >= len) return false;
-        const auto esc = static_cast<uint8_t>(src[i++]);
-        const char simple = kStandardBackslashLut[esc];
-        if (simple != 0) {
-            *out++ = simple;
-        } else if (esc == 'u') {
-            if (!decode_u16_escape(src, len, i, out)) return false;
-        } else if (!strict_standard && esc == 'U') {
-            uint32_t cp = 0;
-            if (i + 8u > len || !parse_fixed_hex(src + i, 8u, cp) || !append_u32_utf8_checked(out, cp)) return false;
-            i += 8u;
-        } else if (!strict_standard && esc == '0') {
-            *out++ = '\0';
-        } else if (!strict_standard) {
-            *out++ = static_cast<char>(esc);
-        } else {
-            return false;
-        }
+[[nodiscard]] VELORI_AINLINE bool parse_fixed_hex(const char* p, size_t digits, uint32_t& out) noexcept {
+    uint32_t acc = 0;
+    for (size_t k = 0; k < digits; ++k) {
+        const int8_t d = kHexNibbleLut[static_cast<uint8_t>(p[k])];
+        if (d < 0) return false;
+        acc = (acc << 4) | static_cast<uint32_t>(d);
     }
-    if (i < len) {
-        std::memcpy(out, src + i, len - i);
-        out += len - i;
-    }
-    out_len = static_cast<size_t>(out - dst);
+    out = acc;
     return true;
 }
+
+[[nodiscard]] bool decode_u16_escape(const char* src, size_t len, size_t& i, char*& out) noexcept;
+[[nodiscard]] bool unescape_backslash_from(
+    const char* src, size_t len, const char* first, char* dst, size_t& out_len, bool strict_standard) noexcept;
 
 } // namespace detail
 
@@ -144,21 +83,7 @@ inline constexpr std::array<char, 256> kStandardBackslashLut = []() consteval {
     return detail::kHexNibbleLut[static_cast<uint8_t>(c)];
 }
 
-[[nodiscard]] inline bool validate_backslash_escapes(const char* src, size_t len) noexcept {
-    size_t i = 0;
-    while (i < len) {
-        const auto* bs = static_cast<const char*>(std::memchr(src + i, '\\', len - i));
-        if (!bs) return true;
-        i = static_cast<size_t>(bs - src) + 1u;
-        if (i == len) return false;
-        const auto code = static_cast<uint8_t>(src[i++]);
-        if (detail::kStandardBackslashLut[code] != 0) continue;
-        char bytes[4];
-        char* out = bytes;
-        if (code != 'u' || !detail::decode_u16_escape(src, len, i, out)) return false;
-    }
-    return true;
-}
+[[nodiscard]] bool validate_backslash_escapes(const char* src, size_t len) noexcept;
 
 [[nodiscard]] inline bool unescape_backslash_into(
     const char* src, size_t len, char* dst, size_t& out_len, bool strict_standard = true) noexcept {
@@ -167,7 +92,6 @@ inline constexpr std::array<char, 256> kStandardBackslashLut = []() consteval {
     return detail::unescape_backslash_from(src, len, first, dst, out_len, strict_standard);
 }
 
-// Generic `&#...;` / `&#x...;` numeric character reference decoder parameterized by `ValidCpPred`.
 template <auto ValidCpPred>
 [[nodiscard]] inline bool decode_numeric_char_ref(
     const char* src, size_t len, size_t& i, char*& out, bool strict) noexcept {

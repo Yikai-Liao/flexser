@@ -3,10 +3,6 @@
 
 // ============================================================================
 // xml/stream.hpp — Chunk-Size-Invariant Incremental XML `StreamReader`
-// ----------------------------------------------------------------------------
-// Reuses `xml::detail` scanners (`find_end2`, `find_end3`, `skip_doctype`,
-// `find_tag_gt`) so chunk boundary detection shares a single lexical authority
-// with `xml::parse` and `PullParser` across arbitrary `1B .. 64KiB+` network reads.
 // ============================================================================
 
 #include "parser.hpp"
@@ -39,7 +35,7 @@ public:
         }
 
         if (carry_.empty()) {
-            const size_t safe_end = find_complete_prefix(chunk);
+            const size_t safe_end = detail::find_complete_xml_prefix(chunk);
             if (safe_end > 0) {
                 auto r = emit_slice(chunk.substr(0, safe_end), on_event);
                 if (!r) return r;
@@ -79,7 +75,7 @@ public:
 private:
     template <typename Handler>
     [[nodiscard]] Result<void> drain_buffer(std::string& buf, bool is_final, Handler&& on_event) {
-        const size_t safe_end = is_final ? buf.size() : find_complete_prefix(buf);
+        const size_t safe_end = is_final ? buf.size() : detail::find_complete_xml_prefix(buf);
         if (safe_end == 0) return Result<void>{};
         auto r = emit_slice(std::string_view(buf.data(), safe_end), on_event);
         if (!r) return r;
@@ -88,63 +84,10 @@ private:
         return Result<void>{};
     }
 
-    // Emit complete markup and text spans. Text before the next '<' is held as one event.
-    [[nodiscard]] static size_t find_complete_prefix(std::string_view sv) noexcept {
-        const char* const p = sv.data();
-        const size_t n = sv.size();
-        size_t pos = 0;
-        size_t last_safe = 0;
-
-        while (pos < n) {
-            if (p[pos] != '<') {
-                const size_t rel = simd::find_byte(p + pos, n - pos, '<');
-                const size_t text_end = pos + rel;
-                if (text_end < n) {
-                    last_safe = text_end;
-                    pos = text_end;
-                } else {
-                    // Hold incomplete inter-tag text until its closing `<` arrives (or `finish()`),
-                    // guaranteeing exact chunk-size-invariant event isomorphism across 1B..64KiB chunks!
-                    break;
-                }
-            }
-
-            // `p[pos] == '<'`
-            if (pos + 1u >= n) break;
-            const char c1 = p[pos + 1u];
-            size_t next = std::string_view::npos;
-            if (c1 == '!') {
-                if (pos + 4u <= n && p[pos + 2u] == '-' && p[pos + 3u] == '-') {
-                    next = detail::find_end3(p, n, pos + 4u, '-', '-', '>');
-                } else if (pos + 9u <= n && std::memcmp(p + pos + 2u, "[CDATA[", 7) == 0) {
-                    next = detail::find_end3(p, n, pos + 9u, ']', ']', '>');
-                } else if (pos + 9u <= n && (std::memcmp(p + pos + 2u, "DOCTYPE", 7) == 0 ||
-                                             std::memcmp(p + pos + 2u, "doctype", 7) == 0)) {
-                    next = detail::skip_doctype(p, n, pos + 9u);
-                } else if (n - pos < 9u) {
-                    break; // Wait for more bytes to disambiguate `<!`
-                } else {
-                    return pos + 2u; // Let `emit_slice` report syntax error
-                }
-            } else if (c1 == '?') {
-                next = detail::find_end2(p, n, pos + 2u, '?', '>');
-            } else {
-                bool dummy = false;
-                next = detail::find_tag_gt(p, n, pos + 1u, dummy);
-                if (next != std::string_view::npos) ++next;
-            }
-
-            if (next == std::string_view::npos) break;
-            pos = next;
-            last_safe = pos;
-        }
-        return last_safe;
-    }
-
     template <typename Handler>
     [[nodiscard]] Result<void> emit_slice(std::string_view slice, Handler& on_event) {
         ParseOptions slice_opts = opts_;
-        slice_opts.check_tag_balance = false; // Cross-chunk tag stack is maintained by `StreamReader::open_tags_`!
+        slice_opts.check_tag_balance = false;
         const auto part = std::exchange(at_document_start_, false)
             ? PullParser::InputPart::FirstFragment : PullParser::InputPart::LaterFragment;
         PullParser pp(slice, slice_opts, part);

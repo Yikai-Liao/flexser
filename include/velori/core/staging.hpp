@@ -3,13 +3,6 @@
 
 // ============================================================================
 // core/staging.hpp — `GenerationKeyTable`, `CoreStagingTree` & `StagingValueCursor`
-// ----------------------------------------------------------------------------
-// Shared by formats whose sections/keys or anchors can reopen out-of-order:
-//   - `GenerationKeyTable`: O(1) `gen_` counter reset (zero `memset`) + 2-load
-//     64-bit mixing across arbitrary key lengths.
-//   - `CoreStagingTree`: 32B flat node arena with unchecked raw `TapeNode*`
-//     batch DOM materialization (`emit_tape`) AND zero-Tape `StagingValueCursor`
-//     plugging directly into `serde::detail::decode_cursor`.
 // ============================================================================
 
 #include "arena.hpp"
@@ -28,46 +21,17 @@
 
 namespace velori::core {
 
-// Ultra-fast 16-byte O(1)-reset key deduplication table for streaming parsers.
-// Keys `<= 8` bytes are stored inline inside `word` (`0` side allocations, `0` pointer
-// chases, 100% exact match). Keys `> 8` bytes store a 64-bit SplitMix64 fingerprint
-// (guaranteed zero false negatives; any match delegates to the full fallback engine).
 class FastKeyDedupTable {
 public:
     struct alignas(16) Slot {
         uint64_t word = 0;
         uint32_t gen = 0;
-        uint32_t meta = 0; // bit 31: is_long; bits 4..30: scope_id; bits 0..3: len (0..8)
+        uint32_t meta = 0;
     };
     static_assert(sizeof(Slot) == 16);
 
-    void reset(size_t min_pow2 = 256) {
-        const size_t cap = std::bit_ceil(min_pow2 < 64u ? 64u : min_pow2);
-        count_ = 0;
-        if (slots_.size() < cap) {
-            slots_.assign(cap, Slot{});
-            mask_ = cap - 1u;
-            max_load_ = cap >> 1;
-            shift_ = 64u - static_cast<uint32_t>(std::countr_zero(cap));
-            gen_ = 1u;
-            return;
-        }
-        if (++gen_ == 0u) [[unlikely]] {
-            for (auto& s : slots_) s.gen = 0u;
-            gen_ = 1u;
-        }
-    }
-
-    void release_if_huge(size_t max_slots = 262144u) noexcept {
-        if (slots_.capacity() > max_slots) {
-            std::vector<Slot>().swap(slots_);
-            mask_ = 0;
-            max_load_ = 0;
-            shift_ = 64u;
-            gen_ = 1u;
-            count_ = 0;
-        }
-    }
+    void reset(size_t min_pow2 = 256);
+    void release_if_huge(size_t max_slots = 262144u) noexcept;
 
     [[nodiscard]] VELORI_AINLINE bool insert_unique(
         uint32_t scope_id, const char* kptr, size_t klen, const char* buf_end) {
@@ -132,27 +96,7 @@ public:
     }
 
 private:
-    void grow() {
-        const size_t old_n = slots_.size();
-        const uint32_t old_gen = gen_;
-        std::vector<Slot> old_slots = std::move(slots_);
-        const size_t new_n = old_n * 2u;
-        slots_.assign(new_n, Slot{});
-        mask_ = new_n - 1u;
-        max_load_ = new_n >> 1;
-        shift_ = 64u - static_cast<uint32_t>(std::countr_zero(new_n));
-        gen_ = 1u;
-        count_ = 0;
-        const size_t mask = new_n - 1u;
-        for (size_t i = 0; i < old_n; ++i) {
-            const Slot& s = old_slots[i];
-            if (s.gen != old_gen) continue;
-            size_t idx = static_cast<size_t>(((s.word ^ (s.word >> 32) ^ s.meta) * 0x9E3779B97F4A7C15ULL) >> shift_);
-            while (slots_[idx].gen == gen_) idx = (idx + 1u) & mask;
-            slots_[idx] = Slot{s.word, gen_, s.meta};
-            ++count_;
-        }
-    }
+    void grow();
 
     std::vector<Slot> slots_;
     size_t mask_ = 0;
@@ -172,27 +116,8 @@ public:
     };
     static_assert(sizeof(Slot) == 16);
 
-    void reset(size_t min_pow2 = 256) {
-        const size_t cap = std::bit_ceil(min_pow2 < 64u ? 64u : min_pow2);
-        count_ = 0;
-        if (slots_.size() < cap) {
-            slots_.assign(cap, Slot{});
-            gen_ = 1u;
-            return;
-        }
-        if (++gen_ == 0u) [[unlikely]] {
-            for (auto& s : slots_) s.gen = 0u;
-            gen_ = 1u;
-        }
-    }
-
-    void release_if_huge(size_t max_slots = 262144u) noexcept {
-        if (slots_.capacity() > max_slots) {
-            std::vector<Slot>().swap(slots_);
-            gen_ = 1u;
-            count_ = 0;
-        }
-    }
+    void reset(size_t min_pow2 = 256);
+    void release_if_huge(size_t max_slots = 262144u) noexcept;
 
     [[nodiscard]] static VELORI_AINLINE uint64_t hash_key(uint32_t scope, std::string_view k) noexcept {
         const size_t n = k.size();
@@ -322,22 +247,10 @@ public:
         }
     };
 
-    static Scratch& tls_scratch() noexcept {
-        thread_local Scratch sc;
-        return sc;
-    }
+    static Scratch& tls_scratch() noexcept;
 
     CoreStagingTree(std::string_view src, StringArena& arena, Scratch& scratch,
-                    NodeKind root_kind = NodeKind::Object, uint8_t root_state = 0)
-        : src_(src), arena_(arena), nodes_(scratch.nodes), keys_(scratch.keys) {
-        nodes_.clear();
-        nodes_.reserve((src.size() / 24u) + 32u);
-        keys_.reset(std::max<size_t>(256u, std::bit_ceil((src.size() / 40u) + 64u)));
-        StagingNode root{};
-        root.kind = root_kind;
-        root.state = root_state;
-        (void)nodes_.push_back(root);
-    }
+                    NodeKind root_kind = NodeKind::Object, uint8_t root_state = 0);
 
     [[nodiscard]] PodBuffer<StagingNode>& nodes() noexcept { return nodes_; }
     [[nodiscard]] const PodBuffer<StagingNode>& nodes() const noexcept { return nodes_; }
@@ -410,23 +323,7 @@ public:
     }
 
     void register_indexed_child(uint32_t parent_id, uint32_t child_id,
-                                size_t hint_slot = kUnprobed, uint64_t hint_hash = 0) {
-        auto key_fn = [this](uint32_t id) { return key_at(id); };
-        StagingNode& p = nodes_[parent_id];
-        if (p.small_width == kIndexedWidth) {
-            const uint64_t h = (hint_slot != kUnprobed) ? hint_hash : GenerationKeyTable::hash_key(parent_id, key_at(child_id));
-            const size_t slot = (hint_slot != kUnprobed) ? hint_slot : keys_.find_slot(parent_id, key_at(child_id), h, key_fn);
-            keys_.insert_at(slot, parent_id, child_id, h, key_fn);
-            return;
-        }
-        if (++p.small_width < kIndexedWidth) return;
-        for (uint32_t item = p.first; item != 0u; item = nodes_[item].next) {
-            const std::string_view k = key_at(item);
-            const uint64_t h = GenerationKeyTable::hash_key(parent_id, k);
-            const size_t s = keys_.find_slot(parent_id, k, h, key_fn);
-            keys_.insert_at(s, parent_id, item, h, key_fn);
-        }
-    }
+                                size_t hint_slot = kUnprobed, uint64_t hint_hash = 0);
 
     [[nodiscard]] VELORI_AINLINE uint32_t append_child(
         uint32_t parent_id, StagingToken key, NodeKind kind, uint8_t state = 0) {
@@ -437,65 +334,11 @@ public:
         return id;
     }
 
-    // Single-allocation unchecked `TapeNode*` preorder materialization (`0` capacity branches!).
-    void emit_tape(TapeBuilder& tape, uint32_t root_id = 0u) const {
-        TapeNode* const base_out = tape.nodes().data();
-        TapeNode* out = tape.reserve_raw_batch(nodes_.size() + 2u);
-        TapeNode* const new_base = tape.nodes().data();
-        (void)base_out;
-        emit_node_raw(tape, new_base, out, root_id, 0u);
-        tape.commit_raw_batch(out);
-        tape.finish();
-    }
+    void emit_tape(TapeBuilder& tape, uint32_t root_id = 0u) const;
 
 private:
     void emit_node_raw(TapeBuilder& tape, TapeNode* __restrict tape_base,
-                       TapeNode*& __restrict out, uint32_t id, uint32_t parent_tape_idx) const {
-        const StagingNode* const sbase = nodes_.data();
-        const StagingNode& n = sbase[id];
-        const auto cur_idx = static_cast<uint32_t>(out - tape_base);
-        uint32_t k_pack = n.key_size;
-        if (k_pack > TapeNode::kMaxFastKey) [[unlikely]] {
-            k_pack = TapeNode::kKeySentinel;
-            tape.overflows().push_back(OverflowSpan{cur_idx, n.key_size, n.value_size});
-        }
-        if (n.kind == NodeKind::Object || n.kind == NodeKind::Array) {
-            *out++ = TapeNode::make_container(n.kind, parent_tape_idx, n.key, k_pack, cur_idx + 1u, n.key_in_arena());
-            for (uint32_t c = n.first; c != 0u; c = sbase[c].next) {
-                const StagingNode& cn = sbase[c];
-                if (cn.kind == NodeKind::Object || cn.kind == NodeKind::Array) {
-                    emit_node_raw(tape, tape_base, out, c, cur_idx);
-                } else {
-                    const auto leaf_idx = static_cast<uint32_t>(out - tape_base);
-                    uint32_t ck = cn.key_size;
-                    uint32_t cv = cn.value_size;
-                    if (ck > TapeNode::kMaxFastKey || cv > TapeNode::kMaxFastVal) [[unlikely]] {
-                        if (ck > TapeNode::kMaxFastKey) ck = TapeNode::kKeySentinel;
-                        if (cv > TapeNode::kMaxFastVal) cv = TapeNode::kValSentinel;
-                        tape.overflows().push_back(OverflowSpan{leaf_idx, cn.key_size, cn.value_size});
-                    }
-                    const bool bval = (cn.kind == NodeKind::Bool) && cn.value_size > 0u &&
-                                      (val_at(c)[0] == 't' || val_at(c)[0] == 'T' ||
-                                       val_at(c)[0] == '1' || val_at(c)[0] == 'y' || val_at(c)[0] == 'o');
-                    *out++ = TapeNode::make_fast_leaf(
-                        cn.kind, cur_idx, cn.key, ck, cn.value, cv, bval, cn.key_in_arena(), cn.value_in_arena());
-                }
-            }
-            tape_base[cur_idx].val_or_end = static_cast<uint32_t>(out - tape_base);
-        } else {
-            uint32_t v_pack = n.value_size;
-            if (v_pack > TapeNode::kMaxFastVal) [[unlikely]] {
-                if (k_pack != TapeNode::kKeySentinel) {
-                    tape.overflows().push_back(OverflowSpan{cur_idx, n.key_size, n.value_size});
-                }
-                v_pack = TapeNode::kValSentinel;
-            }
-            const bool bval = (n.kind == NodeKind::Bool) && n.value_size > 0u &&
-                              (val_at(id)[0] == 't' || val_at(id)[0] == 'T');
-            *out++ = TapeNode::make_fast_leaf(
-                n.kind, parent_tape_idx, n.key, k_pack, n.value, v_pack, bval, n.key_in_arena(), n.value_in_arena());
-        }
-    }
+                       TapeNode*& __restrict out, uint32_t id, uint32_t parent_tape_idx) const;
 
     std::string_view src_;
     StringArena& arena_;
@@ -503,7 +346,6 @@ private:
     GenerationKeyTable& keys_;
 };
 
-// Zero-Tape `ValueCursor` adapter over `CoreStagingTree` (`from_toml<T>`, `from_ini<T>`).
 class StagingValueCursor {
 public:
     static constexpr bool kHasAttributes = false;
