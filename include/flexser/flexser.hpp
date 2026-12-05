@@ -43,10 +43,18 @@
 
 #include "formats/arrow.hpp"
 #include "formats/bencode.hpp"
-#include "formats/cfg_common.hpp"
-#include "formats/config_formats.hpp"
+#include "formats/env.hpp"
+#include "formats/ini.hpp"
+#include "formats/toml.hpp"
+#include "formats/yaml.hpp"
+#include "formats/csv.hpp"
+#include "formats/deb822.hpp"
+#include "formats/gitconfig.hpp"
+#include "formats/hjson.hpp"
 #include "formats/json.hpp"
+#include "formats/json5.hpp"
 #include "formats/msgpack.hpp"
+#include "formats/properties.hpp"
 
 namespace flexser {
 
@@ -98,7 +106,13 @@ namespace detail {
         case Format::Ini:     return ini::parse_into(doc, src);
         case Format::Env:     return env::parse_into(doc, src);
         case Format::Bencode: return bencode::parse_into(doc, src);
-        case Format::MsgPack: return msgpack::parse_into(doc, src);
+        case Format::MsgPack:    return msgpack::parse_into(doc, src);
+        case Format::Json5:      return json5::parse_into(doc, src);
+        case Format::Hjson:      return hjson::parse_into(doc, src);
+        case Format::Csv:        return csv::parse_into(doc, src);
+        case Format::Properties: return properties::parse_into(doc, src);
+        case Format::GitConfig:  return gitconfig::parse_into(doc, src);
+        case Format::Deb822:     return deb822::parse_into(doc, src);
         default: return Error{ErrorCode::InvalidSyntax, 0, "unsupported format"};
     }
 }
@@ -114,7 +128,13 @@ template <typename T>
         case Format::Ini:     return ini::read_direct<T>(src, true, forbid_views);
         case Format::Env:     return env::read_direct<T>(src, true, forbid_views);
         case Format::Bencode: return bencode::read_direct<T>(src, forbid_views);
-        case Format::MsgPack: return msgpack::read_direct<T>(src, forbid_views);
+        case Format::MsgPack:    return msgpack::read_direct<T>(src, forbid_views);
+        case Format::Json5:      return json5::read_direct<T>(src, {}, forbid_views);
+        case Format::Hjson:      return hjson::read_direct<T>(src, {}, forbid_views);
+        case Format::Csv:        return csv::read_direct<T>(src, {}, forbid_views);
+        case Format::Properties: return properties::read_direct<T>(src, true, forbid_views);
+        case Format::GitConfig:  return gitconfig::read_direct<T>(src, true, forbid_views);
+        case Format::Deb822:     return deb822::read_direct<T>(src, true, forbid_views);
         default: return Error{ErrorCode::InvalidSyntax, 0, "unsupported format"};
     }
 }
@@ -394,5 +414,92 @@ template <reflect::ReflectableAggregate StructT>
     const ArrowSchema& schema, const ArrowArray& array, std::vector<StructT>& out) {
     return arrow::from_c_batch_into<StructT>(schema, array, out);
 }
+
+
+template <typename T>
+[[nodiscard]] Result<T> from_json5(std::string_view src, json5::ParseOptions opts = {}) {
+    return json5::read_direct<T>(src, opts, false);
+}
+template <typename T>
+[[nodiscard]] Result<void> from_json5_into(std::string_view src, T& out, json5::ParseOptions opts = {}) {
+    return json5::read_direct_into<T>(src, out, opts, false);
+}
+template <typename T, typename S>
+    requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
+[[nodiscard]] Result<T> from_json5(S&& src, json5::ParseOptions opts = {}) {
+    return json5::read_direct<T>(std::string_view(src), opts, true);
+}
+template <typename T>
+[[nodiscard]] std::string to_json5(const T& val) { return json5::to_string(val); }
+
+template <typename T>
+[[nodiscard]] Result<T> from_hjson(std::string_view src, hjson::ParseOptions opts = {}) {
+    return hjson::read_direct<T>(src, opts, false);
+}
+template <typename T>
+[[nodiscard]] Result<void> from_hjson_into(std::string_view src, T& out, hjson::ParseOptions opts = {}) {
+    return hjson::read_direct_into<T>(src, out, opts, false);
+}
+template <typename T, typename S>
+    requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
+[[nodiscard]] Result<T> from_hjson(S&& src, hjson::ParseOptions opts = {}) {
+    return hjson::read_direct<T>(std::string_view(src), opts, true);
+}
+template <typename T>
+[[nodiscard]] std::string to_hjson(const T& val) { return hjson::to_string(val); }
+
+template <typename T>
+[[nodiscard]] Result<T> from_csv(std::string_view src, csv::ParseOptions opts = {}) {
+    return csv::read_direct<T>(src, opts, false);
+}
+template <typename T>
+[[nodiscard]] Result<void> from_csv_into(std::string_view src, T& out, csv::ParseOptions opts = {}) {
+    return csv::read_direct_into<T>(src, out, opts, false);
+}
+template <typename T, typename S>
+    requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
+[[nodiscard]] Result<T> from_csv(S&& src, csv::ParseOptions opts = {}) {
+    return csv::read_direct<T>(std::string_view(src), opts, true);
+}
+template <reflect::ReflectableAggregate RowT>
+[[nodiscard]] std::string to_csv(const std::vector<RowT>& rows, char delimiter = ',') {
+    return csv::to_string(rows, delimiter);
+}
+
+template <typename T>
+[[nodiscard]] Result<T> from_properties(std::string_view src, bool validate_utf8 = true) {
+    return properties::read_direct<T>(src, validate_utf8, false);
+}
+template <typename T, typename S>
+    requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
+[[nodiscard]] Result<T> from_properties(S&& src, bool validate_utf8 = true) {
+    return properties::read_direct<T>(std::string_view(src), validate_utf8, true);
+}
+template <typename T>
+[[nodiscard]] std::string to_properties(const T& val) { return properties::to_string(val); }
+
+template <typename T>
+[[nodiscard]] Result<T> from_gitconfig(std::string_view src, bool validate_utf8 = true) {
+    return gitconfig::read_direct<T>(src, validate_utf8, false);
+}
+template <typename T, typename S>
+    requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
+[[nodiscard]] Result<T> from_gitconfig(S&& src, bool validate_utf8 = true) {
+    return gitconfig::read_direct<T>(std::string_view(src), validate_utf8, true);
+}
+template <typename T>
+[[nodiscard]] std::string to_gitconfig(const T& val) { return gitconfig::to_string(val); }
+
+template <typename T>
+[[nodiscard]] Result<T> from_deb822(std::string_view src, bool validate_utf8 = true) {
+    return deb822::read_direct<T>(src, validate_utf8, false);
+}
+template <typename T, typename S>
+    requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
+[[nodiscard]] Result<T> from_deb822(S&& src, bool validate_utf8 = true) {
+    return deb822::read_direct<T>(std::string_view(src), validate_utf8, true);
+}
+template <typename T>
+[[nodiscard]] std::string to_deb822(const T& val) { return deb822::to_string(val); }
 
 } // namespace flexser

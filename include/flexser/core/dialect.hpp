@@ -27,6 +27,7 @@
 #include "result.hpp"
 #include "serde.hpp"
 #include "simd_scan.hpp"
+#include "small_stack.hpp"
 #include "struct_writer.hpp"
 
 #include <algorithm>
@@ -145,12 +146,6 @@ struct ValidateSink {
     [[nodiscard]] constexpr bool on_ref(uint32_t, size_t, Error&) noexcept { return true; }
     [[nodiscard]] constexpr uint32_t next_node_index() const noexcept { return 0u; }
 
-    template <typename UnescapeFn>
-    [[nodiscard]] FLEXSER_AINLINE bool on_escaped_string(
-        size_t /*open_off*/, size_t /*max_len*/, UnescapeFn&& unescape_fn, Error& err) {
-        size_t dummy = 0;
-        return unescape_fn(nullptr, dummy, err);
-    }
 
     template <typename BodyFn>
     [[nodiscard]] FLEXSER_AINLINE bool enter_array(size_t, size_t, BodyFn&& body, Error& err) noexcept {
@@ -297,17 +292,6 @@ public:
             return parse_val(field, err);
         }
 
-        template <typename UnescapeFn, typename ValueFn>
-        [[nodiscard]] FLEXSER_AINLINE bool on_escaped_key(
-            size_t /*open_off*/, size_t max_len, UnescapeFn&& unescape_fn, ValueFn&& parse_val, Error& err) {
-            uint32_t koff = 0;
-            char* dst = st.tb.arena().alloc_raw(max_len + 16u, koff);
-            size_t written = 0;
-            if (!unescape_fn(dst, written, err)) return false;
-            st.tb.arena().commit_used(koff, written);
-            TapeValueSink field(st, obj_idx, koff, static_cast<uint32_t>(written), true);
-            return parse_val(field, err);
-        }
     };
 
     [[nodiscard]] FLEXSER_AINLINE bool on_null(size_t, Error&) {
@@ -368,18 +352,6 @@ public:
         return true;
     }
 
-    template <typename UnescapeFn>
-    [[nodiscard]] FLEXSER_AINLINE bool on_escaped_string(
-        size_t /*open_off*/, size_t max_len, UnescapeFn&& unescape_fn, Error& err) {
-        uint32_t voff = 0;
-        char* dst = st_.tb.arena().alloc_raw(max_len + 16u, voff);
-        size_t written = 0;
-        if (!unescape_fn(dst, written, err)) return false;
-        st_.tb.arena().commit_used(voff, written);
-        st_.emit_leaf_raw(NodeKind::String, parent_, koff_, klen_, karena_,
-                          voff, static_cast<uint32_t>(written), true, false);
-        return true;
-    }
 
     struct RecordScope {
         TapeBatchState& st;
@@ -816,38 +788,6 @@ public:
         }
     }
 
-    template <typename UnescapeFn>
-    [[nodiscard]] FLEXSER_AINLINE bool on_escaped_string(
-        size_t open_off, size_t max_len, UnescapeFn&& unescape_fn, Error& err) {
-        if constexpr (reflect::is_optional_v<Clean>) {
-            if (!out_.has_value()) out_.emplace();
-            DirectSink<typename Clean::value_type> sub(*out_, forbid_views_);
-            return sub.on_escaped_string(open_off, max_len, std::forward<UnescapeFn>(unescape_fn), err);
-        } else if constexpr (std::same_as<Clean, std::string>) {
-            out_.resize(max_len + 16u);
-            size_t written = 0;
-            if (!unescape_fn(out_.data(), written, err)) return false;
-            out_.resize(written);
-            return true;
-        } else if constexpr (std::same_as<Clean, std::string_view> || reflect::is_byte_span_v<Clean>) {
-            size_t dummy = 0;
-            if (!unescape_fn(nullptr, dummy, err)) return false;
-            err = Error{ErrorCode::UnbufferedEscapeInView, open_off + 1u,
-                        "escaped string_view requires a retained Document"};
-            return false;
-        } else if constexpr (reflect::is_byte_vector_v<Clean>) {
-            out_.resize(max_len + 16u);
-            size_t written = 0;
-            if (!unescape_fn(reinterpret_cast<char*>(out_.data()), written, err)) return false;
-            out_.resize(written);
-            return true;
-        } else {
-            size_t dummy = 0;
-            if (!unescape_fn(nullptr, dummy, err)) return false;
-            err = Error{ErrorCode::TypeMismatch, open_off, "expected string target"};
-            return false;
-        }
-    }
 
     [[nodiscard]] FLEXSER_AINLINE bool on_bytes(const BytesToken& tok, Error& err) {
         if constexpr (reflect::is_optional_v<Clean>) {
@@ -1327,13 +1267,6 @@ private:
             return fallback.on_key(key, std::forward<ValueFn>(parse_val), std::forward<SkipFn>(skip_fn), e);
         }
 
-        template <typename UnescapeFn, typename ValueFn>
-        [[nodiscard]] bool on_escaped_key(
-            size_t open_off, size_t max_len, UnescapeFn&& unescape_fn, ValueFn&& parse_val, Error& e) {
-            if (!matched_sole) { map.clear(); matched_sole = true; }
-            MapScope<MapT, false> fallback{map, forbid_views};
-            return fallback.on_escaped_key(open_off, max_len, std::forward<UnescapeFn>(unescape_fn), std::forward<ValueFn>(parse_val), e);
-        }
     };
 
     template <typename MapT>
@@ -1368,12 +1301,6 @@ private:
             return parse_val(val_sink, e);
         }
 
-        template <typename UnescapeFn, typename ValueFn>
-        [[nodiscard]] bool on_escaped_key(
-            size_t open_off, size_t max_len, UnescapeFn&& unescape_fn, ValueFn&& parse_val, Error& e) {
-            MapScope<MapT, true> fallback{map, forbid_views};
-            return fallback.on_escaped_key(open_off, max_len, std::forward<UnescapeFn>(unescape_fn), std::forward<ValueFn>(parse_val), e);
-        }
     };
 
     template <typename MapT, bool Merge>
@@ -1414,31 +1341,11 @@ private:
             }
         }
 
-        template <typename UnescapeFn, typename ValueFn>
-        [[nodiscard]] bool on_escaped_key(
-            size_t open_off, size_t max_len, UnescapeFn&& unescape_fn, ValueFn&& parse_val, Error& e) {
-            using KeyT = typename MapT::key_type;
-            if constexpr (std::same_as<KeyT, std::string_view>) {
-                size_t dummy = 0;
-                if (!unescape_fn(nullptr, dummy, e)) return false;
-                e = Error{ErrorCode::UnbufferedEscapeInView, open_off + 1u,
-                          "escaped map key string_view requires a retained Document"};
-                return false;
-            } else {
-                std::string kstr(max_len + 16u, '\0');
-                size_t written = 0;
-                if (!unescape_fn(kstr.data(), written, e)) return false;
-                kstr.resize(written);
-                auto& slot = map[std::move(kstr)];
-                if constexpr (!Merge) slot = typename MapT::mapped_type{};
-                DirectSink<typename MapT::mapped_type> val_sink(slot, forbid_views);
-                return parse_val(val_sink, e);
-            }
-        }
     };
 
     template <typename AggT, bool Merge>
     struct StructScope {
+        using struct_type = AggT;
         static constexpr bool kIsStructScope = true;
         static constexpr size_t N = reflect::field_count_v<AggT>;
         static constexpr uint64_t kAllMask =
@@ -1533,28 +1440,6 @@ private:
             });
         }
 
-        template <typename UnescapeFn, typename ValueFn, typename SkipFn>
-        [[nodiscard]] bool on_escaped_key(
-            size_t /*open_off*/, size_t max_len, UnescapeFn&& unescape_fn,
-            ValueFn&& parse_val, SkipFn&& skip_val, Error& e) {
-            char stack_buf[128];
-            std::string heap_buf;
-            char* dst = stack_buf;
-            if (max_len + 16u > sizeof(stack_buf)) {
-                heap_buf.resize(max_len + 16u);
-                dst = heap_buf.data();
-            }
-            size_t written = 0;
-            if (!unescape_fn(dst, written, e)) return false;
-            ordered = false;
-            const int fidx = KeyMap::lookup(std::string_view(dst, written), false);
-            if (fidx < 0) return skip_val(e);
-            if (static_cast<unsigned>(fidx) < 64u) seen_mask |= (uint64_t{1} << static_cast<unsigned>(fidx));
-            return reflect::dispatch_field(obj, fidx, [&](auto& fref, auto) {
-                DirectSink<std::remove_reference_t<decltype(fref)>> fsink(fref, forbid_views);
-                return parse_val(fsink, e);
-            });
-        }
 
         FLEXSER_AINLINE void finalize_omitted_fields() {
             if constexpr (!Merge && N > 0u && N <= 64u) {
@@ -1594,6 +1479,176 @@ private:
     Clean& out_;
     bool forbid_views_ = false;
 };
+
+
+// ============================================================================
+// 1.5 Optimistic Type-Prior Struct & Contiguous Sequence Engine (`dialect::fast`)
+// ----------------------------------------------------------------------------
+// Shared by all dialects that declare `KeyFrameSpec` (`BraceDialect`, `MsgPackDialect`,
+// `BencodeDialect`). Uses static C++20 field types as an optimistic prior with
+// single-instruction 8B wire-key guards, in-place `std::string`/`std::vector`
+// capacity reuse, and a 3-strike mismatch budget that disables speculation on
+// heterogeneous or reordered inputs without repeated rollback overhead.
+// ============================================================================
+namespace fast {
+
+inline constexpr uint32_t kMaxSpeculationMisses = 3u;
+
+template <typename F, int Depth = 0>
+consteval bool can_decode_field() noexcept {
+    using Clean = std::remove_cvref_t<F>;
+    using Unwrapped = std::remove_cvref_t<decltype(serde::detail::unwrap_all(std::declval<Clean&>()))>;
+    if constexpr (!std::same_as<Clean, Unwrapped>) {
+        return false;
+    } else if constexpr (std::same_as<Clean, bool> ||
+                         (std::is_arithmetic_v<Clean> && std::endian::native == std::endian::little) ||
+                         std::same_as<Clean, std::string_view> ||
+                         std::same_as<Clean, std::string> ||
+                         reflect::is_byte_span_v<Clean> ||
+                         reflect::is_byte_vector_v<Clean>) {
+        return true;
+    } else if constexpr (Depth < 2 && reflect::ReflectableAggregate<Clean>) {
+        constexpr size_t SubN = reflect::field_count_v<Clean>;
+        if constexpr (SubN == 0u || SubN > 16u) return false;
+        else {
+            using SubTie = decltype(reflect::detail::tie_fields<SubN>(std::declval<Clean&>()));
+            return []<size_t... Js>(std::index_sequence<Js...>) consteval {
+                return (can_decode_field<std::tuple_element_t<Js, SubTie>, Depth + 1>() && ...);
+            }(std::make_index_sequence<SubN>{});
+        }
+    } else {
+        return false;
+    }
+}
+
+template <typename AggT, int Depth = 0>
+consteval bool can_decode_struct() noexcept {
+    if constexpr (!reflect::ReflectableAggregate<AggT>) {
+        return false;
+    } else {
+        constexpr size_t N = reflect::field_count_v<AggT>;
+        if constexpr (N == 0u || N > 16u) return false;
+        else {
+            using TieT = decltype(reflect::detail::tie_fields<N>(std::declval<AggT&>()));
+            return []<size_t... Is>(std::index_sequence<Is...>) consteval {
+                return (can_decode_field<std::tuple_element_t<Is, TieT>, Depth>() && ...);
+            }(std::make_index_sequence<N>{});
+        }
+    }
+}
+
+template <typename Codec, typename PtrT, typename AggT>
+[[nodiscard]] FLEXSER_AINLINE bool try_decode_struct_reg(
+    PtrT& __restrict q, const PtrT safe_end, const PtrT end,
+    bool chk_u8, bool forbid_views, AggT& obj) {
+    constexpr size_t N = reflect::field_count_v<AggT>;
+    constexpr bool kSorted = []() consteval {
+        if constexpr (requires { Codec::kSortedStructKeys; }) return Codec::kSortedStructKeys;
+        else return false;
+    }();
+    using FirstKeys = core::PreFormattedKeys<AggT, Codec::kFirstKeySpec>;
+    using NextKeys  = core::PreFormattedKeys<AggT, Codec::kNextKeySpec>;
+    if constexpr (!FirstKeys::kAllBounded || !NextKeys::kAllBounded) {
+        return false;
+    } else {
+        constexpr auto kPerm = []() consteval {
+            std::array<size_t, N> idx{};
+            for (size_t i = 0; i < N; ++i) idx[i] = i;
+            if constexpr (kSorted && N > 1u) {
+                constexpr auto& names = reflect::field_names_v<AggT>;
+                for (size_t i = 0; i < N; ++i) {
+                    for (size_t j = i + 1u; j < N; ++j) {
+                        if (names[idx[j]] < names[idx[i]]) {
+                            const size_t tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp;
+                        }
+                    }
+                }
+            }
+            return idx;
+        }();
+
+        if (!Codec::template try_open_struct_reg<N>(q, safe_end, end)) [[unlikely]] return false;
+        auto refs = reflect::detail::tie_fields<N>(obj);
+        const bool ok = [&]<size_t... Ks>(std::index_sequence<Ks...>) __attribute__((always_inline)) -> bool {
+            auto step_k = [&]<size_t K>() __attribute__((always_inline)) -> bool {
+                constexpr size_t I = kPerm[K];
+                constexpr auto& ent = (K == 0u) ? FirstKeys::kEntries[I] : NextKeys::kEntries[I];
+                if (q >= safe_end) [[unlikely]] return false;
+                if (dsl::detail::match_bytes_unchecked<ent.len>(
+                        reinterpret_cast<const char*>(q), ent.bytes.data())) [[likely]] {
+                    q += ent.len;
+                } else if constexpr (requires { Codec::template try_match_alt_key_reg<K, I, AggT>(q, safe_end); }) {
+                    if (!Codec::template try_match_alt_key_reg<K, I, AggT>(q, safe_end)) [[unlikely]] return false;
+                } else {
+                    return false;
+                }
+                auto& fref = std::get<I>(refs);
+                using FT = std::remove_cvref_t<decltype(fref)>;
+                if constexpr (reflect::ReflectableAggregate<FT>) {
+                    return try_decode_struct_reg<Codec>(q, safe_end, end, chk_u8, forbid_views, fref);
+                } else {
+                    return Codec::try_read_scalar_reg(q, safe_end, end, chk_u8, forbid_views, fref);
+                }
+            };
+            return (step_k.template operator()<Ks>() && ...);
+        }(std::make_index_sequence<N>{});
+        if (!ok || !Codec::template try_close_struct_reg<N>(q, end)) [[unlikely]] return false;
+        return true;
+    }
+}
+
+
+template <typename ArrScopeT>
+consteval bool can_decode_seq_scope() noexcept {
+    if constexpr (!ArrScopeT::kIsReflectableStructSeqScope) return false;
+    else return can_decode_struct<typename ArrScopeT::elem_type>();
+}
+
+enum class SeqSpecStep : uint8_t { Continue = 0, Done = 1, Fallback = 2 };
+
+template <typename Codec, typename PtrT, typename ArrScopeT, typename ReadyFn, typename AfterElemFn>
+[[nodiscard]] FLEXSER_AINLINE bool decode_struct_seq(
+    PtrT& p, const PtrT safe_end, const PtrT end, bool chk_u8,
+    ArrScopeT& arr, size_t max_elems, size_t& inout_i,
+    ReadyFn&& ready_at, AfterElemFn&& after_elem) {
+    size_t idx_local = arr.idx;
+    size_t seq_sz = arr.seq.size();
+    auto* seq_data = arr.seq.data();
+    uint32_t misses = 0u;
+    const bool fviews = arr.forbid_views;
+    for (; inout_i < max_elems && p < safe_end && misses <= kMaxSpeculationMisses && ready_at(p); ++inout_i) {
+        PtrT q = p;
+        if (idx_local < seq_sz) [[likely]] {
+            if (!try_decode_struct_reg<Codec>(q, safe_end, end, chk_u8, fviews, seq_data[idx_local])) [[unlikely]] {
+                ++misses;
+                break;
+            }
+            ++idx_local;
+        } else {
+            arr.seq.emplace_back();
+            seq_sz = arr.seq.size();
+            seq_data = arr.seq.data();
+            if (!try_decode_struct_reg<Codec>(q, safe_end, end, chk_u8, fviews, seq_data[idx_local])) [[unlikely]] {
+                arr.seq.pop_back();
+                seq_sz = arr.seq.size();
+                seq_data = arr.seq.data();
+                ++misses;
+                break;
+            }
+            ++idx_local;
+        }
+        p = q;
+        const SeqSpecStep st = after_elem(p);
+        if (st == SeqSpecStep::Continue) [[likely]] continue;
+        arr.idx = idx_local;
+        ++inout_i;
+        return (st == SeqSpecStep::Done);
+    }
+    arr.idx = idx_local;
+    return false;
+}
+
+} // namespace fast
 
 // ============================================================================
 // 2. Unified Compile-Time Reflection Serializer (`emit_reflected`)
@@ -1683,19 +1738,35 @@ FLEXSER_AINLINE void write_fast_field_unchecked(
     if constexpr (reflect::ReflectableAggregate<Clean>) {
         constexpr size_t N = reflect::field_count_v<Clean>;
         using Keys = core::PreFormattedKeys<Clean, Emitter::kWriteKeySpec>;
+        constexpr auto kPerm = []() consteval {
+            std::array<size_t, N> idx{};
+            for (size_t i = 0; i < N; ++i) idx[i] = i;
+            if constexpr (Emitter::kSortObjectKeys && N > 1u) {
+                constexpr auto& names = reflect::field_names_v<Clean>;
+                for (size_t i = 0; i < N; ++i) {
+                    for (size_t j = i + 1u; j < N; ++j) {
+                        if (names[idx[j]] < names[idx[i]]) {
+                            const size_t tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp;
+                        }
+                    }
+                }
+            }
+            return idx;
+        }();
         const auto refs = reflect::detail::tie_fields<N>(uf);
         Emitter::write_begin_object_unchecked(p, N);
-        [&]<size_t... Is>(std::index_sequence<Is...>) __attribute__((always_inline)) {
-            auto emit_one = [&]<size_t I>() __attribute__((always_inline)) {
+        [&]<size_t... Ks>(std::index_sequence<Ks...>) __attribute__((always_inline)) {
+            auto emit_one = [&]<size_t K>() __attribute__((always_inline)) {
+                constexpr size_t I = kPerm[K];
                 constexpr auto& ent = Keys::kEntries[I];
-                if constexpr (I == 0u && Emitter::kSkipLeadingCommaOnFirstKey) {
+                if constexpr (K == 0u && Emitter::kSkipLeadingCommaOnFirstKey) {
                     copy_framed_literal<ent.len - 1u>(p, ent.bytes.data() + 1);
                 } else {
                     copy_framed_literal<ent.len>(p, ent.bytes.data());
                 }
                 write_fast_field_unchecked<Emitter>(sink, p, std::get<I>(refs), remaining_bound);
             };
-            (emit_one.template operator()<Is>(), ...);
+            (emit_one.template operator()<Ks>(), ...);
         }(std::make_index_sequence<N>{});
         Emitter::write_end_object_unchecked(p);
     } else {
@@ -1855,29 +1926,11 @@ void emit_reflected(flexser::detail::ByteSink& sink, const T& raw_val) {
         }
     } else if constexpr (reflect::ReflectableAggregate<Clean>) {
         constexpr size_t N = reflect::field_count_v<Clean>;
-        if constexpr (detail::is_fast_batch_struct<Emitter, Clean>() && !Emitter::kSortObjectKeys) {
-            using Keys = core::PreFormattedKeys<Clean, Emitter::kWriteKeySpec>;
-            const auto refs = reflect::detail::tie_fields<N>(val);
-            const size_t bound = [&]<size_t... Is>(std::index_sequence<Is...>) __attribute__((always_inline)) {
-                return Keys::kTotalLiteralBytes + 16u +
-                       (detail::compute_fast_max_bytes<Emitter>(std::get<Is>(refs)) + ...);
-            }(std::make_index_sequence<N>{});
+        if constexpr (detail::is_fast_batch_struct<Emitter, Clean>()) {
+            const size_t bound = detail::compute_fast_max_bytes<Emitter>(val);
             sink.ensure(bound);
             char* __restrict p = sink.raw_cursor();
-            Emitter::write_begin_object_unchecked(p, N);
-            [&]<size_t... Is>(std::index_sequence<Is...>) __attribute__((always_inline)) {
-                auto emit_one = [&]<size_t I>() __attribute__((always_inline)) {
-                    constexpr auto& ent = Keys::kEntries[I];
-                    if constexpr (I == 0u && Emitter::kSkipLeadingCommaOnFirstKey) {
-                        detail::copy_framed_literal<ent.len - 1u>(p, ent.bytes.data() + 1);
-                    } else {
-                        detail::copy_framed_literal<ent.len>(p, ent.bytes.data());
-                    }
-                    detail::write_fast_field_unchecked<Emitter>(sink, p, std::get<I>(refs), bound);
-                };
-                (emit_one.template operator()<Is>(), ...);
-            }(std::make_index_sequence<N>{});
-            Emitter::write_end_object_unchecked(p);
+            detail::write_fast_field_unchecked<Emitter>(sink, p, val, bound);
             sink.set_raw_cursor(p);
         } else {
             size_t active_fields = 0;
@@ -2077,15 +2130,31 @@ void emit_dom_node(flexser::detail::ByteSink& sink, Node raw_n) {
             break;
         }
         case NodeKind::Bool:  Emitter::emit_bool(sink, n.as<bool>()); break;
-        case NodeKind::Int:
+        case NodeKind::Int: {
+            constexpr bool kRaw = []() consteval {
+                if constexpr (requires { Emitter::kPreservesDecimalText; }) return Emitter::kPreservesDecimalText;
+                else return false;
+            }();
+            if constexpr (kRaw) {
+                if (n.format() == Format::Json) { sink.put_sv(n.text()); break; }
+            }
             if (const auto iv = n.try_as<int64_t>()) Emitter::emit_i64(sink, *iv);
             else if (const auto uv = n.try_as<uint64_t>()) Emitter::emit_u64(sink, *uv);
-            else Emitter::emit_string(sink, n.text());
+            else Emitter::emit_null(sink);
             break;
-        case NodeKind::Float:
+        }
+        case NodeKind::Float: {
+            constexpr bool kRaw = []() consteval {
+                if constexpr (requires { Emitter::kPreservesDecimalText; }) return Emitter::kPreservesDecimalText;
+                else return false;
+            }();
+            if constexpr (kRaw) {
+                if (n.format() == Format::Json) { sink.put_sv(n.text()); break; }
+            }
             if (const auto dv = n.try_as<double>()) Emitter::emit_f64(sink, *dv);
-            else Emitter::emit_string(sink, n.text());
+            else Emitter::emit_null(sink);
             break;
+        }
         case NodeKind::Array: {
             Emitter::begin_array(sink, n.size());
             size_t idx = 0;
@@ -2113,12 +2182,21 @@ void emit_dom_node(flexser::detail::ByteSink& sink, Node raw_n) {
                 Emitter::end_object(sink);
             } else {
                 size_t cnt = 0;
+                if (n.has_attrs()) {
+                    for (Attribute a : n.attributes()) { (void)a; ++cnt; }
+                }
                 for (Node c = n.first_child(); c; c = c.next_sibling()) {
                     if (n.is_element() && c.name().empty()) continue;
                     ++cnt;
                 }
                 Emitter::begin_object(sink, cnt);
                 size_t idx = 0;
+                if (n.has_attrs()) {
+                    for (Attribute a : n.attributes()) {
+                        Emitter::emit_key(sink, a.name(), idx++);
+                        Emitter::emit_string(sink, a.value());
+                    }
+                }
                 for (Node c = n.first_child(); c; c = c.next_sibling()) {
                     if (n.is_element() && c.name().empty()) continue;
                     Emitter::emit_key(sink, c.name(), idx++);
@@ -2132,6 +2210,200 @@ void emit_dom_node(flexser::detail::ByteSink& sink, Node raw_n) {
             Emitter::emit_string(sink, n.text());
             break;
     }
+}
+
+
+namespace detail {
+
+FLEXSER_AINLINE void copy_tape_slice_fast(
+    char*& __restrict dst, const char* __restrict src, size_t n, const char* in_safe_end) noexcept {
+    if (n <= 16u && src <= in_safe_end) [[likely]] {
+        std::memcpy(dst, src, 16u);
+        dst += n;
+        return;
+    }
+    if (n <= 32u && src + 16u <= in_safe_end) [[likely]] {
+        std::memcpy(dst, src, 16u);
+        std::memcpy(dst + 16u, src + 16u, 16u);
+        dst += n;
+        return;
+    }
+    std::memcpy(dst, src, n);
+    dst += n;
+}
+
+inline void write_brace_tape_linear(flexser::detail::ByteSink& sink, const Document& doc) {
+    const core::TapeView tv{doc};
+    const size_t total = tv.count();
+    if (total <= 1u) {
+        sink.put_raw("null", 4u);
+        return;
+    }
+    const TapeNode* __restrict const nodes = tv.raw_nodes();
+    const char* __restrict const in_base = tv.input_base();
+    const char* __restrict const in_end = tv.input_end();
+    const char* __restrict const in_safe_end = (in_end - in_base >= 16) ? (in_end - 16) : in_base;
+    const char* __restrict const arena_base = tv.arena_base();
+
+    sink.ensure(doc.raw_input().size() + 64u);
+    char* __restrict p = sink.raw_cursor();
+    char* __restrict pend = sink.raw_end();
+
+    struct DomWriteFrame {
+        uint32_t end_idx;
+        char closer;
+    };
+    flexser::detail::SmallStack<DomWriteFrame, 64> stack;
+    DomWriteFrame frame{static_cast<uint32_t>(total), '\0'};
+    bool first_in_container = true;
+
+    auto ensure_room = [&](size_t need) __attribute__((always_inline)) {
+        if (static_cast<size_t>(pend - p) < need) [[unlikely]] {
+            sink.set_raw_cursor(p);
+            sink.ensure(need + 4096u);
+            p = sink.raw_cursor();
+            pend = sink.raw_end();
+        }
+    };
+
+    for (uint32_t idx = 1u; idx < total; ++idx) {
+        while (frame.closer != '\0' && idx == frame.end_idx) {
+            ensure_room(16u);
+            *p++ = frame.closer;
+            frame = stack.pop();
+            first_in_container = false;
+        }
+
+        const TapeNode& n = nodes[idx];
+        ensure_room(64u);
+
+        if (!first_in_container && frame.closer != '\0') {
+            *p++ = ',';
+        }
+
+        if (frame.closer == '}') {
+            const uint32_t klen = n.raw_key_len();
+            if (klen == 0u) [[unlikely]] {
+                p[0] = '"'; p[1] = '"'; p[2] = ':'; p += 3;
+            } else if (!n.has_key_in_arena()) [[likely]] {
+                ensure_room(klen + 8u);
+                const char* ksrc = in_base + n.key_or_len - 1u;
+                if (ksrc >= in_base && ksrc[0] == '"' && ksrc[klen + 1u] == '"') [[likely]] {
+                    if (ksrc + klen + 2u < in_end && ksrc[klen + 2u] == ':') [[likely]] {
+                        copy_tape_slice_fast(p, ksrc, klen + 3u, in_safe_end);
+                    } else {
+                        copy_tape_slice_fast(p, ksrc, klen + 2u, in_safe_end);
+                        *p++ = ':';
+                    }
+                } else {
+                    sink.set_raw_cursor(p);
+                    sink.put_double_quoted(std::string_view(in_base + n.key_or_len, klen));
+                    sink.put_char(':');
+                    p = sink.raw_cursor();
+                    pend = sink.raw_end();
+                }
+            } else {
+                sink.set_raw_cursor(p);
+                sink.put_double_quoted(std::string_view(arena_base + n.key_or_len, klen));
+                sink.put_char(':');
+                p = sink.raw_cursor();
+                pend = sink.raw_end();
+            }
+        }
+
+        switch (n.kind()) {
+            case NodeKind::Object:
+            case NodeKind::Array: {
+                const bool is_obj = (n.kind() == NodeKind::Object);
+                const char opn = is_obj ? '{' : '[';
+                const char cls = is_obj ? '}' : ']';
+                if (n.val_or_end == idx + 1u) {
+                    p[0] = opn;
+                    p[1] = cls;
+                    p += 2;
+                    first_in_container = false;
+                } else {
+                    *p++ = opn;
+                    stack.push_unchecked_within_cap(frame);
+                    frame = DomWriteFrame{n.val_or_end, cls};
+                    first_in_container = true;
+                }
+                break;
+            }
+            case NodeKind::String: {
+                const uint32_t vlen = n.raw_val_len();
+                if (vlen == 0u) {
+                    p[0] = '"'; p[1] = '"'; p += 2;
+                } else if (!n.has_val_in_arena()) [[likely]] {
+                    ensure_room(vlen + 8u);
+                    const char* vsrc = in_base + n.val_or_end - 1u;
+                    if (vsrc >= in_base && vsrc[0] == '"' && vsrc[vlen + 1u] == '"') [[likely]] {
+                        copy_tape_slice_fast(p, vsrc, vlen + 2u, in_safe_end);
+                    } else {
+                        sink.set_raw_cursor(p);
+                        sink.put_double_quoted(std::string_view(in_base + n.val_or_end, vlen));
+                        p = sink.raw_cursor();
+                        pend = sink.raw_end();
+                    }
+                } else {
+                    sink.set_raw_cursor(p);
+                    sink.put_double_quoted(std::string_view(arena_base + n.val_or_end, vlen));
+                    p = sink.raw_cursor();
+                    pend = sink.raw_end();
+                }
+                first_in_container = false;
+                break;
+            }
+            case NodeKind::Int:
+            case NodeKind::Float: {
+                const uint32_t vlen = n.raw_val_len();
+                ensure_room(vlen + 8u);
+                if (!n.has_val_in_arena()) [[likely]] {
+                    copy_tape_slice_fast(p, in_base + n.val_or_end, vlen, in_safe_end);
+                } else {
+                    std::memcpy(p, arena_base + n.val_or_end, vlen);
+                    p += vlen;
+                }
+                first_in_container = false;
+                break;
+            }
+            case NodeKind::Bool:
+                if (n.bool_val()) { std::memcpy(p, "true", 4u); p += 4; }
+                else              { std::memcpy(p, "false", 5u); p += 5; }
+                first_in_container = false;
+                break;
+            default:
+                std::memcpy(p, "null", 4u);
+                p += 4;
+                first_in_container = false;
+                break;
+        }
+    }
+
+    while (frame.closer != '\0') {
+        ensure_room(16u);
+        *p++ = frame.closer;
+        frame = stack.pop();
+    }
+    sink.set_raw_cursor(p);
+}
+
+} // namespace detail
+
+template <typename Emitter>
+inline void write_dom_with(flexser::detail::ByteSink& sink, const Document& doc) {
+    constexpr bool kLinear = []() consteval {
+        if constexpr (requires { Emitter::kLinearBraceDomWrite; }) return Emitter::kLinearBraceDomWrite;
+        else return false;
+    }();
+    if constexpr (kLinear) {
+        const core::TapeView tv{doc};
+        if ((tv.format() == Format::Json || tv.format() == Format::Hjson) && !tv.has_overflows()) [[likely]] {
+            detail::write_brace_tape_linear(sink, doc);
+            return;
+        }
+    }
+    emit_dom_node<Emitter>(sink, doc.root());
 }
 
 // ============================================================================
@@ -2233,18 +2505,6 @@ class TranscodeSink {
             kvs.emplace_back(std::string(k.bytes), vsink.to_string());
             return true;
         }
-        template <typename UnescapeFn, typename ValueFn>
-        bool on_escaped_key(size_t, size_t max_len, UnescapeFn&& unescape_fn, ValueFn&& parse_val, Error& e) {
-            std::string kstr(max_len + 16u, '\0');
-            size_t written = 0;
-            if (!unescape_fn(kstr.data(), written, e)) return false;
-            kstr.resize(written);
-            flexser::detail::ByteSink vsink(64u);
-            TranscodeSink<Emitter> sub(vsink);
-            if (!parse_val(sub, e)) return false;
-            kvs.emplace_back(std::move(kstr), vsink.to_string());
-            return true;
-        }
     };
     struct BufRecScope {
         std::vector<std::string> args;
@@ -2288,16 +2548,6 @@ class TranscodeSink {
             TranscodeSink<Emitter> sub(s);
             return parse_val(sub, e);
         }
-        template <typename UnescapeFn, typename ValueFn>
-        bool on_escaped_key(size_t, size_t max_len, UnescapeFn&& unescape_fn, ValueFn&& parse_val, Error& e) {
-            std::string kstr(max_len + 16u, '\0');
-            size_t written = 0;
-            if (!unescape_fn(kstr.data(), written, e)) return false;
-            kstr.resize(written);
-            Emitter::emit_key(s, kstr, idx++);
-            TranscodeSink<Emitter> sub(s);
-            return parse_val(sub, e);
-        }
     };
 
 public:
@@ -2337,7 +2587,7 @@ public:
 
     [[nodiscard]] FLEXSER_AINLINE bool on_number(const NumberToken& tok, Error& err) {
         constexpr bool kRawNum = []() consteval {
-            if constexpr (requires { Emitter::kRawJsonNumbersOk; }) return Emitter::kRawJsonNumbersOk;
+            if constexpr (requires { Emitter::kPreservesDecimalText; }) return Emitter::kPreservesDecimalText;
             else return false;
         }();
         if constexpr (kRawNum) {
@@ -2365,14 +2615,6 @@ public:
         return true;
     }
 
-    template <typename UnescapeFn>
-    [[nodiscard]] bool on_escaped_string(size_t, size_t max_len, UnescapeFn&& unescape_fn, Error& err) {
-        std::string tmp(max_len + 16u, '\0');
-        size_t written = 0;
-        if (!unescape_fn(tmp.data(), written, err)) return false;
-        Emitter::emit_string(sink_, std::string_view(tmp.data(), written));
-        return true;
-    }
 
     [[nodiscard]] FLEXSER_AINLINE bool on_bytes(const BytesToken& tok, Error&) {
         Emitter::emit_bytes(sink_, tok.bytes);

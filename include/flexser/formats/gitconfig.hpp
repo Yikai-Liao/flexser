@@ -2,302 +2,141 @@
 #pragma once
 
 // ============================================================================
-// formats/gitconfig.hpp — Git Config Dialect & Emitter
+// formats/gitconfig.hpp — Declarative Git Config Specification & Facade
 // ============================================================================
 
-#include "../core/dialect.hpp"
-#include "../core/document.hpp"
+#include "../core/line_engine.hpp"
 
-#include <cstdint>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace flexser::gitconfig {
 
-namespace detail {
-
-[[nodiscard]] inline std::string ascii_lower(std::string_view sv) {
-    std::string out(sv);
-    for (char& c : out) {
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
-    }
-    return out;
-}
-
-} // namespace detail
-
-struct GitConfigDialect {
+struct GitConfigSpec {
     static constexpr Format kFormat = Format::GitConfig;
-    static constexpr bool kStripUtf8Bom = true;
 
-    template <typename Sink>
-    [[nodiscard]] static bool parse_root(std::string_view raw_input, Sink& sink, Error& err, bool validate_utf8 = true) {
-        std::string_view input = raw_input;
-        const size_t bom = flexser::detail::strip_utf8_bom(input);
-        if (validate_utf8 && !utf8::validate(input)) {
-            err = Error{ErrorCode::InvalidUtf8, bom + utf8::valid_up_to(input), "invalid UTF-8 in gitconfig"};
-            return false;
-        }
-
-        struct KvEntry {
-            std::string key;
-            std::string val;
-            bool is_bare_bool = false;
-            size_t offset = 0;
-        };
-        struct SectionBlock {
-            std::string header_key;
-            size_t offset = 0;
-            std::vector<KvEntry> entries;
-        };
-        std::vector<SectionBlock> sections;
-
-        auto get_or_open_section = [&](const std::string& hkey, size_t off) -> SectionBlock& {
-            for (auto& s : sections) {
-                if (s.header_key == hkey) return s;
-            }
-            sections.push_back(SectionBlock{hkey, off, {}});
-            return sections.back();
-        };
-
-        size_t pos = 0;
+    [[nodiscard]] static constexpr bool has_upper(std::string_view sv) noexcept {
+        for (char c : sv) { if (c >= 'A' && c <= 'Z') return true; }
+        return false;
+    }
+    static void to_lower(std::string& dst, std::string_view sv) {
+        dst.assign(sv.data(), sv.size());
+        for (char& c : dst) { if (c >= 'A' && c <= 'Z') c = char(c + 32); }
+    }
+    static void skip_trivia(std::string_view input, size_t& pos) noexcept {
         const size_t n = input.size();
-        SectionBlock* cur_sec = nullptr;
-
         while (pos < n) {
             while (pos < n && (input[pos] == ' ' || input[pos] == '\t' || input[pos] == '\r' || input[pos] == '\n')) ++pos;
-            if (pos >= n) break;
-            const char c = input[pos];
-            if (c == '#' || c == ';') {
-                while (pos < n && input[pos] != '\n') ++pos;
-                continue;
+            if (pos < n && (input[pos] == '#' || input[pos] == ';')) { while (pos < n && input[pos] != '\n') ++pos; continue; }
+            break;
+        }
+    }
+    [[nodiscard]] static bool scan_section(
+        std::string_view in, size_t& pos, size_t bom, std::string& sbuf, dsl::StringToken& out, Error& err) {
+        const size_t n = in.size(), sec_off = bom + pos++;
+        while (pos < n && (in[pos] == ' ' || in[pos] == '\t')) ++pos;
+        const size_t s0 = pos;
+        while (pos < n && (simd::is_ident_char(in[pos]) || in[pos] == '.')) ++pos;
+        if (pos == s0) { err = Error{ErrorCode::InvalidSyntax, sec_off, "empty gitconfig section"}; return false; }
+        const std::string_view raw = in.substr(s0, pos - s0);
+        while (pos < n && (in[pos] == ' ' || in[pos] == '\t')) ++pos;
+        bool need_buf = has_upper(raw);
+        if (pos < n && in[pos] == '"') {
+            need_buf = true; to_lower(sbuf, raw); sbuf.push_back('.'); ++pos;
+            while (pos < n && in[pos] != '"') {
+                if (in[pos] == '\n') { err = Error{ErrorCode::UnclosedQuote, bom + pos, "newline in subsection"}; return false; }
+                if (in[pos] == '\\' && pos + 1u < n) ++pos;
+                sbuf.push_back(in[pos++]);
             }
-            if (c == '[') {
-                const size_t sec_off = bom + pos;
-                ++pos;
-                while (pos < n && (input[pos] == ' ' || input[pos] == '\t')) ++pos;
-                const size_t s0 = pos;
-                while (pos < n && (simd::is_ident_char(input[pos]) || input[pos] == '.')) ++pos;
-                if (pos == s0) {
-                    err = Error{ErrorCode::InvalidSyntax, sec_off, "empty section name in gitconfig"};
-                    return false;
-                }
-                std::string sec_name = detail::ascii_lower(input.substr(s0, pos - s0));
-                while (pos < n && (input[pos] == ' ' || input[pos] == '\t')) ++pos;
-                if (pos < n && input[pos] == '"') {
-                    ++pos;
-                    std::string sub;
-                    while (pos < n && input[pos] != '"') {
-                        if (input[pos] == '\n') {
-                            err = Error{ErrorCode::UnclosedQuote, bom + pos, "newline in gitconfig subsection"};
-                            return false;
-                        }
-                        if (input[pos] == '\\' && pos + 1u < n) { ++pos; sub.push_back(input[pos++]); }
-                        else { sub.push_back(input[pos++]); }
-                    }
-                    if (pos >= n || input[pos] != '"') {
-                        err = Error{ErrorCode::UnclosedQuote, sec_off, "unclosed subsection quote in gitconfig"};
-                        return false;
-                    }
-                    ++pos;
-                    sec_name.push_back('.');
-                    sec_name.append(sub);
-                }
-                while (pos < n && (input[pos] == ' ' || input[pos] == '\t')) ++pos;
-                if (pos >= n || input[pos] != ']') {
-                    err = Error{ErrorCode::InvalidSyntax, bom + pos, "expected ']' in gitconfig section"};
-                    return false;
-                }
-                ++pos;
-                cur_sec = &get_or_open_section(sec_name, sec_off);
-                continue;
+            if (pos >= n || in[pos++] != '"') { err = Error{ErrorCode::UnclosedQuote, sec_off, "unclosed subsection"}; return false; }
+        } else if (need_buf) to_lower(sbuf, raw);
+        while (pos < n && (in[pos] == ' ' || in[pos] == '\t')) ++pos;
+        if (pos >= n || in[pos++] != ']') { err = Error{ErrorCode::InvalidSyntax, bom + pos, "expected ']'"}; return false; }
+        out = need_buf ? dsl::StringToken{sbuf, dsl::StringOrigin::ScratchUnescaped, sec_off}
+                       : dsl::StringToken{raw, dsl::StringOrigin::InputBorrowed, bom + s0};
+        return true;
+    }
+    [[nodiscard]] static bool scan_kv(
+        std::string_view in, size_t& pos, size_t bom, std::string& kbuf, std::string& vbuf,
+        dsl::StringToken& okey, dsl::StringToken& oval, bool& obare, Error& err) {
+        const size_t n = in.size(), kv_off = bom + pos, k0 = pos;
+        while (pos < n && simd::is_ident_char(in[pos])) ++pos;
+        if (pos == k0 || !((in[k0] >= 'A' && in[k0] <= 'Z') || (in[k0] >= 'a' && in[k0] <= 'z'))) {
+            err = Error{ErrorCode::InvalidSyntax, kv_off, "invalid gitconfig key"}; return false;
+        }
+        const std::string_view rk = in.substr(k0, pos - k0);
+        if (has_upper(rk)) { to_lower(kbuf, rk); okey = {kbuf, dsl::StringOrigin::ScratchUnescaped, kv_off}; }
+        else okey = {rk, dsl::StringOrigin::InputBorrowed, kv_off};
+        while (pos < n && (in[pos] == ' ' || in[pos] == '\t')) ++pos;
+        if (pos >= n || in[pos] == '\n' || in[pos] == '\r' || in[pos] == '#' || in[pos] == ';') {
+            if (pos < n && (in[pos] == '#' || in[pos] == ';')) while (pos < n && in[pos] != '\n') ++pos;
+            obare = true; oval = {"true", dsl::StringOrigin::ScratchUnescaped, kv_off}; return true;
+        }
+        if (in[pos++] != '=') { err = Error{ErrorCode::InvalidSyntax, bom + pos - 1u, "expected '='"}; return false; }
+        obare = false;
+        while (pos < n && (in[pos] == ' ' || in[pos] == '\t')) ++pos;
+        const size_t v0 = pos; vbuf.clear(); bool mod = false, in_q = false; size_t trim_end = 0;
+        while (pos < n) {
+            const char vc = in[pos];
+            if (!in_q && (vc == '\n' || vc == '\r')) break;
+            if (!in_q && (vc == '#' || vc == ';')) { while (pos < n && in[pos] != '\n') ++pos; break; }
+            if (vc == '"') { if (!mod) { vbuf.assign(in.data() + v0, pos - v0); mod = true; } in_q = !in_q; ++pos; trim_end = vbuf.size(); continue; }
+            if (vc == '\\') {
+                if (!mod) { vbuf.assign(in.data() + v0, pos - v0); mod = true; }
+                if (pos + 1u < n && in[pos + 1u] == '\n') { pos += 2u; continue; }
+                if (pos + 2u < n && in[pos + 1u] == '\r' && in[pos + 2u] == '\n') { pos += 3u; continue; }
+                if (pos + 1u >= n) { err = Error{ErrorCode::InvalidEscape, bom + pos, "dangling '\\'"}; return false; }
+                const char ec = in[++pos]; ++pos;
+                if (ec == 'n') vbuf.push_back('\n'); else if (ec == 't') vbuf.push_back('\t');
+                else if (ec == 'b') vbuf.push_back('\b'); else if (ec == '"' || ec == '\\') vbuf.push_back(ec);
+                else { err = Error{ErrorCode::InvalidEscape, bom + pos - 2u, "unknown escape"}; return false; }
+                trim_end = vbuf.size(); continue;
             }
-
-            if (cur_sec == nullptr) {
-                err = Error{ErrorCode::InvalidSyntax, bom + pos, "key-value outside section in gitconfig"};
-                return false;
-            }
-            const size_t kv_off = bom + pos;
-            const size_t k0 = pos;
-            while (pos < n && simd::is_ident_char(input[pos])) ++pos;
-            if (pos == k0 || !((input[k0] >= 'A' && input[k0] <= 'Z') || (input[k0] >= 'a' && input[k0] <= 'z'))) {
-                err = Error{ErrorCode::InvalidSyntax, kv_off, "invalid variable name in gitconfig"};
-                return false;
-            }
-            std::string key = detail::ascii_lower(input.substr(k0, pos - k0));
-            while (pos < n && (input[pos] == ' ' || input[pos] == '\t')) ++pos;
-            if (pos >= n || input[pos] == '\n' || input[pos] == '\r' || input[pos] == '#' || input[pos] == ';') {
-                if (pos < n && (input[pos] == '#' || input[pos] == ';')) {
-                    while (pos < n && input[pos] != '\n') ++pos;
-                }
-                cur_sec->entries.push_back(KvEntry{std::move(key), "true", true, kv_off});
-                continue;
-            }
-            if (input[pos] != '=') {
-                err = Error{ErrorCode::InvalidSyntax, bom + pos, "expected '=' after gitconfig key"};
-                return false;
-            }
+            if (mod) { vbuf.push_back(vc); if (in_q || (vc != ' ' && vc != '\t')) trim_end = vbuf.size(); }
             ++pos;
-            std::string val;
-            bool in_quote = false;
-            size_t unquoted_trim_end = 0;
-            while (pos < n) {
-                const char vc = input[pos];
-                if (!in_quote && (vc == '\n' || vc == '\r')) break;
-                if (!in_quote && (vc == '#' || vc == ';')) {
-                    while (pos < n && input[pos] != '\n') ++pos;
-                    break;
-                }
-                if (vc == '"') {
-                    in_quote = !in_quote;
-                    ++pos;
-                    unquoted_trim_end = val.size();
-                    continue;
-                }
-                if (vc == '\\') {
-                    if (pos + 1u < n && input[pos + 1u] == '\n') { pos += 2u; continue; }
-                    if (pos + 2u < n && input[pos + 1u] == '\r' && input[pos + 2u] == '\n') { pos += 3u; continue; }
-                    if (pos + 1u >= n) {
-                        err = Error{ErrorCode::InvalidEscape, bom + pos, "dangling backslash in gitconfig"};
-                        return false;
-                    }
-                    ++pos;
-                    const char ec = input[pos++];
-                    switch (ec) {
-                        case 'n': val.push_back('\n'); break;
-                        case 't': val.push_back('\t'); break;
-                        case 'b': val.push_back('\b'); break;
-                        case '"': val.push_back('"'); break;
-                        case '\\': val.push_back('\\'); break;
-                        default:
-                            err = Error{ErrorCode::InvalidEscape, bom + pos - 2u, "unknown escape in gitconfig"};
-                            return false;
-                    }
-                    unquoted_trim_end = val.size();
-                    continue;
-                }
-                if (!in_quote && val.empty() && (vc == ' ' || vc == '\t')) { ++pos; continue; }
-                val.push_back(vc);
-                if (in_quote || (vc != ' ' && vc != '\t')) unquoted_trim_end = val.size();
-                ++pos;
-            }
-            if (in_quote) {
-                err = Error{ErrorCode::UnclosedQuote, kv_off, "unclosed quote in gitconfig value"};
-                return false;
-            }
-            val.resize(unquoted_trim_end);
-            cur_sec->entries.push_back(KvEntry{std::move(key), std::move(val), false, kv_off});
         }
+        if (in_q) { err = Error{ErrorCode::UnclosedQuote, kv_off, "unclosed quote"}; return false; }
+        if (mod) { vbuf.resize(trim_end); oval = {vbuf, dsl::StringOrigin::ScratchUnescaped, bom + v0}; }
+        else {
+            std::string_view rv = in.substr(v0, pos - v0);
+            while (!rv.empty() && (rv.back() == ' ' || rv.back() == '\t')) rv.remove_suffix(1u);
+            oval = {rv, dsl::StringOrigin::InputBorrowed, bom + v0};
+        }
+        return true;
+    }
 
-        return sink.enter_object(sections.size(), bom, [&](auto& root, Error& re) -> bool {
-            for (const auto& sec : sections) {
-                const dsl::StringToken skey{sec.header_key, dsl::StringOrigin::ScratchUnescaped, sec.offset};
-                if (!root.on_key(
-                        skey,
-                        [&](auto& ssink, Error& se) -> bool {
-                            return ssink.enter_object(sec.entries.size(), sec.offset, [&](auto& sobj, Error& soe) -> bool {
-                                for (const auto& e : sec.entries) {
-                                    const dsl::StringToken ktok{e.key, dsl::StringOrigin::ScratchUnescaped, e.offset};
-                                    if (!sobj.on_key(
-                                            ktok,
-                                            [&](auto& vsink, Error& ve) -> bool {
-                                                using VT = typename std::remove_cvref_t<decltype(vsink)>::target_type;
-                                                if (e.is_bare_bool) return vsink.on_bool(true, e.offset, ve);
-                                                if constexpr (std::same_as<VT, bool>) {
-                                                    if (e.val == "true" || e.val == "yes" || e.val == "on" || e.val == "1")
-                                                        return vsink.on_bool(true, e.offset, ve);
-                                                    if (e.val == "false" || e.val == "no" || e.val == "off" || e.val == "0" || e.val.empty())
-                                                        return vsink.on_bool(false, e.offset, ve);
-                                                } else if constexpr (std::is_arithmetic_v<VT> && !std::is_void_v<VT>) {
-                                                    return vsink.on_number(dsl::NumberToken{e.val, e.offset, NodeKind::Int}, ve);
-                                                } else if constexpr (std::is_void_v<VT>) {
-                                                    if (e.val == "true" || e.val == "false")
-                                                        return vsink.on_bool(e.val == "true", e.offset, ve);
-                                                    int64_t iv = 0;
-                                                    if (!e.val.empty() && num::detail::read_strict_number<int64_t>(e.val, iv))
-                                                        return vsink.on_i64(iv, e.offset, ve);
-                                                }
-                                                return vsink.on_string(
-                                                    dsl::StringToken{e.val, dsl::StringOrigin::ScratchUnescaped, e.offset}, ve);
-                                            },
-                                            [](Error&) noexcept { return true; },
-                                            soe)) {
-                                        return false;
-                                    }
-                                }
-                                return true;
-                            }, se);
-                        },
-                        [](Error&) noexcept { return true; },
-                        re)) {
-                    return false;
-                }
-            }
-            return true;
-        }, err);
+    static void put_section_header(flexser::detail::ByteSink& s, std::string_view h) {
+        const size_t dot = h.find('.'); s.put_char('[');
+        if (dot == std::string_view::npos) s.put_sv(h);
+        else {
+            s.put_sv(h.substr(0, dot)); s.put_raw(" \"", 2u);
+            for (char c : h.substr(dot + 1u)) { if (c == '"' || c == '\\') s.put_char('\\'); s.put_char(c); }
+            s.put_char('"');
+        }
+        s.put_raw("]\n", 2u);
+    }
+    static void put_kv_prefix(flexser::detail::ByteSink& s, std::string_view k) { s.put_char('\t'); s.put_sv(k); s.put_raw(" = ", 3u); }
+    static void put_value(flexser::detail::ByteSink& s, std::string_view v) {
+        if (v.find_first_of(" \t#;\"\\\n") != std::string_view::npos) s.put_double_quoted(v); else s.put_sv(v);
     }
 };
 
-struct GitConfigEmitter {
-    static void write_dom(flexser::detail::ByteSink& s, Node root) {
-        for (Node sec = root.first_child(); sec; sec = sec.next_sibling()) {
-            const std::string_view h = sec.name();
-            const size_t dot = h.find('.');
-            s.put_char('[');
-            if (dot == std::string_view::npos) {
-                s.put_sv(h);
-            } else {
-                s.put_sv(h.substr(0, dot));
-                s.put_raw(" \"", 2u);
-                for (char c : h.substr(dot + 1u)) {
-                    if (c == '"' || c == '\\') s.put_char('\\');
-                    s.put_char(c);
-                }
-                s.put_char('"');
-            }
-            s.put_raw("]\n", 2u);
-            for (Node kv = sec.first_child(); kv; kv = kv.next_sibling()) {
-                s.put_char('\t');
-                s.put_sv(kv.name());
-                s.put_raw(" = ", 3u);
-                if (kv.is_bool() || kv.is_number()) {
-                    s.put_sv(kv.text());
-                } else {
-                    const std::string_view v = kv.text();
-                    if (v.find_first_of(" \t#;\"\\\n") != std::string_view::npos) s.put_double_quoted(v);
-                    else s.put_sv(v);
-                }
-                s.put_char('\n');
-            }
-        }
-    }
-};
+using GitConfigDialect = core::SectionKvDialect<GitConfigSpec>;
+using GitConfigEmitter = core::SectionKvEmitter<GitConfigSpec>;
 
-[[nodiscard]] inline Result<void> validate(std::string_view input, bool validate_utf8 = true) {
-    return dialect::validate<GitConfigDialect>(input, validate_utf8);
-}
-[[nodiscard]] inline Result<void> parse_into(Document& doc, std::string_view input, bool validate_utf8 = true) {
-    return dialect::parse_dom_into<GitConfigDialect>(doc, input, validate_utf8);
-}
-[[nodiscard]] inline Result<Document> parse(std::string_view input, bool validate_utf8 = true) {
-    Document doc;
-    auto r = parse_into(doc, input, validate_utf8);
-    if (!r) return r.error();
-    return doc;
-}
-template <typename T>
-[[nodiscard]] Result<T> read_direct(std::string_view input, bool forbid_views = false) {
-    return dialect::read_direct<GitConfigDialect, T>(input, forbid_views, true);
-}
-template <typename T>
-[[nodiscard]] Result<void> read_direct_into(std::string_view input, T& out, bool forbid_views = false) {
-    return dialect::read_direct_into<GitConfigDialect, T>(input, out, forbid_views, true);
+FLEXSER_DEFINE_DIALECT_API_OPTS(GitConfigDialect, bool, true)
+
+inline void write_string_into(const Document& doc, std::string& out) {
+    flexser::detail::ByteSink sink(out, doc.raw_input().size() + 64u); GitConfigEmitter::write_dom(sink, doc.root()); sink.finish_into_target();
 }
 [[nodiscard]] inline std::string write_string(const Document& doc) {
-    flexser::detail::ByteSink sink(doc.raw_input().size() + 64u);
-    GitConfigEmitter::write_dom(sink, doc.root());
-    return sink.to_string();
+    flexser::detail::ByteSink sink(doc.raw_input().size() + 64u); GitConfigEmitter::write_dom(sink, doc.root()); return sink.to_string();
 }
+template <typename T>
+inline void to_string_into(const T& val, std::string& out) {
+    flexser::detail::ByteSink sink(out, 256u); GitConfigEmitter::write_reflected(sink, val); sink.finish_into_target();
+}
+template <typename T>
+[[nodiscard]] inline std::string to_string(const T& val) { std::string out; to_string_into(val, out); return out; }
 
 } // namespace flexser::gitconfig

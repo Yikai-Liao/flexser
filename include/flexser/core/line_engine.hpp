@@ -1,22 +1,48 @@
 // Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
 #pragma once
 
-#include "../core/byte_sink.hpp"
-#include "../core/document.hpp"
-#include "../core/numbers.hpp"
-#include "../core/reflect.hpp"
-#include "../core/serde.hpp"
-#include "../core/simd_scan.hpp"
-#include "../core/struct_writer.hpp"
-#include "cfg_common.hpp"
+// ============================================================================
+// core/line_engine.hpp — Shared Line, Section & Stanza Key-Value Engines
+// ============================================================================
 
-#include <algorithm>
+#include "byte_sink.hpp"
+#include "dialect.hpp"
+#include "document.hpp"
+#include "escape.hpp"
+#include "facade.hpp"
+#include "numbers.hpp"
+#include "reflect.hpp"
+#include "serde.hpp"
+#include "simd_scan.hpp"
+#include "staging.hpp"
+#include "struct_writer.hpp"
+#include "utf8_dfa.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
+
+namespace flexser::detail::cfg {
+
+[[nodiscard]] constexpr bool env_key_char(char c, bool first) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' ||
+           (!first && ((c >= '0' && c <= '9') || c == '.'));
+}
+
+[[nodiscard]] inline NodeKind bare_config_kind(std::string_view value) noexcept {
+    if (value == "true" || value == "false") return NodeKind::Bool;
+    switch (num::classify_relaxed_number(value)) {
+        case num::NumLexKind::Int:   return NodeKind::Int;
+        case num::NumLexKind::Float: return NodeKind::Float;
+        default:                     return NodeKind::String;
+    }
+}
+
+} // namespace flexser::detail::cfg
 
 namespace flexser::detail::cfg {
 
@@ -518,3 +544,358 @@ inline void write_dom_ini(ByteSink& sink, Node obj, std::string prefix) {
 }
 
 } // namespace flexser::detail::cfg
+
+
+namespace flexser::core {
+
+namespace line_detail {
+
+[[nodiscard]] Result<void> build_ini_staging_tree(
+    std::string_view sv, size_t bom_off, CoreStagingTree& tree, bool validate_utf8);
+[[nodiscard]] Result<void> parse_ini_dom_compiled(
+    Document& doc, std::string_view raw_input, bool validate_utf8);
+
+template <typename Sink>
+[[nodiscard]] FLEXSER_AINLINE bool dispatch_coerced_string(
+    Sink& vsink, const dsl::StringToken& vtok, bool allow_ext_bool, Error& ve) {
+    using VT = typename std::remove_cvref_t<Sink>::target_type;
+    if constexpr (std::same_as<VT, bool>) {
+        if (const auto b = num::parse_bool(vtok.bytes)) return vsink.on_bool(*b, vtok.offset, ve);
+        if (allow_ext_bool) {
+            const auto s = vtok.bytes;
+            if (s == "yes" || s == "on" || s == "1") return vsink.on_bool(true, vtok.offset, ve);
+            if (s == "no" || s == "off" || s == "0" || s.empty()) return vsink.on_bool(false, vtok.offset, ve);
+        }
+    } else if constexpr (std::is_arithmetic_v<VT> && !std::is_void_v<VT>) {
+        return vsink.on_number(dsl::NumberToken{vtok.bytes, vtok.offset, NodeKind::Float}, ve);
+    }
+    return vsink.on_string(vtok, ve);
+}
+
+} // namespace line_detail
+
+// 1. Flat Line Key-Value Engine (`.env`, `.properties`)
+template <typename Spec>
+struct FlatLineKvDialect {
+    static constexpr Format kFormat = Spec::kFormat;
+    static constexpr bool kStripUtf8Bom = true;
+
+    template <typename Sink>
+    [[nodiscard]] static bool parse_root(
+        std::string_view raw_input, Sink& sink, Error& err, bool validate_utf8 = true) {
+        std::string_view input = raw_input;
+        const size_t bom = flexser::detail::strip_utf8_bom(input);
+        size_t bad = 0;
+        if (validate_utf8 && !utf8::validate(input, &bad)) {
+            err = Error{ErrorCode::InvalidUtf8, bom + bad, "invalid UTF-8"};
+            return false;
+        }
+        return sink.enter_object(0u, bom, [&](auto& obj, Error& oe) -> bool {
+            return Spec::scan_entries(input, bom, obj, oe);
+        }, err);
+    }
+};
+
+// 2. Sectioned Key-Value Engine (`gitconfig`, INI-family with reopened `[section]` merging)
+template <typename Spec>
+struct SectionKvDialect {
+    static constexpr Format kFormat = Spec::kFormat;
+    static constexpr bool kStripUtf8Bom = true;
+
+    [[nodiscard]] static Result<void> parse_dom_compiled(
+        Document& doc, std::string_view raw_input, bool validate_utf8 = true) {
+        Error err{};
+        if (!TapeBuilder::check_input_size(raw_input.size(), err)) return err;
+        std::string_view input = raw_input;
+        const size_t bom = flexser::detail::strip_utf8_bom(input);
+        if (validate_utf8 && !utf8::validate(input)) {
+            return Error{ErrorCode::InvalidUtf8, bom + utf8::valid_up_to(input), "invalid UTF-8"};
+        }
+        TapeBuilder tb(doc, kFormat, input.data(), input.size(), (input.size() / 24u) + 32u);
+        auto& scratch = CoreStagingTree::tls_scratch();
+        CoreStagingTree tree(input, tb.arena(), scratch, NodeKind::Object);
+
+        auto to_tok = [&](const dsl::StringToken& tok) -> StagingToken {
+            if (tok.origin == dsl::StringOrigin::InputBorrowed && !tok.bytes.empty()) {
+                return StagingToken{static_cast<uint32_t>(tok.bytes.data() - input.data()),
+                                    static_cast<uint32_t>(tok.bytes.size()), false};
+            }
+            const uint32_t aoff = tree.arena().append(tok.bytes);
+            return StagingToken{aoff, static_cast<uint32_t>(tok.bytes.size()), true};
+        };
+
+        size_t pos = 0;
+        uint32_t cur_sec = 0u;
+        std::string sbuf, kbuf, vbuf;
+        while (pos < input.size()) {
+            Spec::skip_trivia(input, pos);
+            if (pos >= input.size()) break;
+            if (input[pos] == '[') {
+                dsl::StringToken stok{};
+                if (!Spec::scan_section(input, pos, bom, sbuf, stok, err)) { scratch.trim_if_huge(); return err; }
+                const auto tk = to_tok(stok);
+                const auto pr = tree.probe_key(0u, tk);
+                cur_sec = pr.child ? pr.child : tree.append_child(0u, tk, NodeKind::Object);
+                continue;
+            }
+            if (cur_sec == 0u) {
+                scratch.trim_if_huge();
+                return Error{ErrorCode::InvalidSyntax, bom + pos, "key-value outside section"};
+            }
+            dsl::StringToken ktok{}, vtok{};
+            bool bare_bool = false;
+            if (!Spec::scan_kv(input, pos, bom, kbuf, vbuf, ktok, vtok, bare_bool, err)) { scratch.trim_if_huge(); return err; }
+            NodeKind kind = NodeKind::String;
+            if (bare_bool || vtok.bytes == "true" || vtok.bytes == "false") kind = NodeKind::Bool;
+            else { int64_t iv = 0; if (num::parse_decimal_i64(vtok.bytes, iv)) kind = NodeKind::Int; }
+            const auto tk = to_tok(ktok);
+            const auto tv = to_tok(vtok);
+            const auto pr = tree.probe_key(cur_sec, tk);
+            const uint32_t nid = pr.child ? pr.child : tree.append_child(cur_sec, tk, kind);
+            auto& node = tree.nodes()[nid];
+            node.kind = kind; node.value = tv.offset; node.value_size = tv.size;
+            if (tv.arena) node.flags |= StagingNode::ValueInArena;
+            else node.flags &= static_cast<uint8_t>(~StagingNode::ValueInArena);
+        }
+        tree.emit_tape(tb, 0u);
+        scratch.trim_if_huge();
+        return {};
+    }
+
+    template <typename Sink>
+    [[nodiscard]] static bool parse_root(
+        std::string_view raw_input, Sink& sink, Error& err, bool validate_utf8 = true) {
+        std::string_view input = raw_input;
+        const size_t bom = flexser::detail::strip_utf8_bom(input);
+        if (validate_utf8 && !utf8::validate(input)) {
+            err = Error{ErrorCode::InvalidUtf8, bom + utf8::valid_up_to(input), "invalid UTF-8"}; return false;
+        }
+        return sink.enter_object(0u, bom, [&](auto& root, Error& re) -> bool {
+            size_t pos = 0;
+            std::string sbuf, kbuf, vbuf;
+            while (pos < input.size()) {
+                Spec::skip_trivia(input, pos);
+                if (pos >= input.size()) break;
+                if (input[pos] != '[') { re = Error{ErrorCode::InvalidSyntax, bom + pos, "key-value outside section"}; return false; }
+                dsl::StringToken stok{};
+                if (!Spec::scan_section(input, pos, bom, sbuf, stok, re)) return false;
+                if (!root.on_key(
+                        stok,
+                        [&](auto& ssink, Error& se) {
+                            return ssink.template enter_object<true>(0u, stok.offset, [&](auto& sobj, Error& soe) {
+                                while (pos < input.size()) {
+                                    Spec::skip_trivia(input, pos);
+                                    if (pos >= input.size() || input[pos] == '[') break;
+                                    dsl::StringToken ktok{}, vtok{}; bool bare_bool = false;
+                                    if (!Spec::scan_kv(input, pos, bom, kbuf, vbuf, ktok, vtok, bare_bool, soe)) return false;
+                                    if (!sobj.on_key(ktok, [&](auto& vsink, Error& ve) {
+                                            if (bare_bool) return vsink.on_bool(true, ktok.offset, ve);
+                                            return line_detail::dispatch_coerced_string(vsink, vtok, true, ve);
+                                        }, [](Error&) noexcept { return true; }, soe)) return false;
+                                }
+                                return true;
+                            }, se);
+                        },
+                        [&](Error& se) {
+                            while (pos < input.size()) {
+                                Spec::skip_trivia(input, pos);
+                                if (pos >= input.size() || input[pos] == '[') break;
+                                dsl::StringToken ktok{}, vtok{}; bool bb = false;
+                                if (!Spec::scan_kv(input, pos, bom, kbuf, vbuf, ktok, vtok, bb, se)) return false;
+                            }
+                            return true;
+                        }, re)) return false;
+            }
+            return true;
+        }, err);
+    }
+};
+
+template <typename Spec>
+struct SectionKvEmitter {
+    static void write_dom(flexser::detail::ByteSink& s, Node root) {
+        for (Node sec = root.first_child(); sec; sec = sec.next_sibling()) {
+            Spec::put_section_header(s, sec.name());
+            for (Node kv = sec.first_child(); kv; kv = kv.next_sibling()) {
+                Spec::put_kv_prefix(s, kv.name());
+                if (kv.is_bool() || kv.is_number()) s.put_sv(kv.text());
+                else Spec::put_value(s, kv.text());
+                s.put_char('\n');
+            }
+        }
+    }
+
+    template <typename SecT>
+    static void write_section_fields(flexser::detail::ByteSink& s, const SecT& sec) {
+        using Clean = std::remove_cvref_t<SecT>;
+        if constexpr (reflect::ReflectableAggregate<Clean>) {
+            reflect::for_each_field(sec, [&](std::string_view fn, const auto& f, auto) {
+                const auto& uf = serde::detail::unwrap_all(f);
+                using FC = std::remove_cvref_t<decltype(uf)>;
+                if constexpr (reflect::is_optional_v<FC>) { if (!uf.has_value()) return; }
+                Spec::put_kv_prefix(s, fn);
+                const auto emit_leaf = [&](const auto& lv) {
+                    using LC = std::remove_cvref_t<decltype(lv)>;
+                    if constexpr (std::same_as<LC, bool>) s.put_bool(lv);
+                    else if constexpr (std::is_integral_v<LC> && std::is_signed_v<LC>) s.put_i64(lv);
+                    else if constexpr (std::is_integral_v<LC> && std::is_unsigned_v<LC>) s.put_u64(lv);
+                    else if constexpr (std::is_floating_point_v<LC>) s.put_f64<num::FloatStyle::Shortest>(lv);
+                    else if constexpr (std::is_convertible_v<LC, std::string_view>) Spec::put_value(s, std::string_view(lv));
+                };
+                if constexpr (reflect::is_optional_v<FC>) emit_leaf(*uf);
+                else emit_leaf(uf);
+                s.put_char('\n');
+            });
+        } else if constexpr (reflect::StringMapLike<Clean>) {
+            for (const auto& [k, v] : sec) {
+                Spec::put_kv_prefix(s, std::string_view(k));
+                Spec::put_value(s, std::string_view(v));
+                s.put_char('\n');
+            }
+        }
+    }
+
+    template <typename T>
+    static void write_reflected(flexser::detail::ByteSink& sink, const T& val) {
+        using Clean = std::remove_cvref_t<T>;
+        if constexpr (reflect::ReflectableAggregate<Clean>) {
+            reflect::for_each_field(val, [&](std::string_view sec_name, const auto& sec_val, auto) {
+                Spec::put_section_header(sink, sec_name);
+                write_section_fields(sink, serde::detail::unwrap_all(sec_val));
+            });
+        } else if constexpr (reflect::StringMapLike<Clean>) {
+            for (const auto& [sec_name, sec_val] : val) {
+                Spec::put_section_header(sink, std::string_view(sec_name));
+                write_section_fields(sink, sec_val);
+            }
+        }
+    }
+};
+
+// 3. Stanza Array Key-Value Engine (`deb822`, RFC 822 control stanzas)
+template <typename Spec>
+struct StanzaKvDialect {
+    static constexpr Format kFormat = Spec::kFormat;
+    static constexpr bool kStripUtf8Bom = true;
+
+    template <typename Sink>
+    [[nodiscard]] static bool parse_root(
+        std::string_view raw_input, Sink& sink, Error& err, bool validate_utf8 = true) {
+        std::string_view input = raw_input;
+        const size_t bom = flexser::detail::strip_utf8_bom(input);
+        if (validate_utf8 && !utf8::validate(input)) {
+            err = Error{ErrorCode::InvalidUtf8, bom + utf8::valid_up_to(input), "invalid UTF-8"}; return false;
+        }
+        return sink.enter_array(0u, bom, [&](auto& arr, Error& ae) -> bool {
+            const size_t n = input.size();
+            size_t pos = 0;
+            std::string val_scratch;
+            auto is_blank = [](std::string_view ln) noexcept {
+                for (char c : ln) { if (c != ' ' && c != '\t') return false; }
+                return true;
+            };
+            auto peek_ln = [&](size_t at, std::string_view& out_ln, size_t& next_pos) noexcept -> bool {
+                if (at >= n) return false;
+                const size_t nl = simd::find_byte_fast(input.data() + at, n - at, '\n');
+                std::string_view ln = input.substr(at, nl);
+                if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1u);
+                next_pos = (at + nl < n) ? (at + nl + 1u) : n;
+                out_ln = ln;
+                return true;
+            };
+            while (pos < n) {
+                std::string_view ln; size_t next_pos = 0;
+                const size_t line_off = bom + pos;
+                if (!peek_ln(pos, ln, next_pos)) break;
+                if ((!ln.empty() && ln[0] == Spec::kCommentChar) || is_blank(ln)) { pos = next_pos; continue; }
+                if (ln[0] == ' ' || ln[0] == '\t') { ae = Error{ErrorCode::InvalidSyntax, line_off, "orphaned continuation line"}; return false; }
+                if (!arr.next_element([&](auto& esink, Error& ee) {
+                        return esink.enter_object(0u, line_off, [&](auto& obj, Error& oe) {
+                            while (pos < n) {
+                                std::string_view fln; size_t fnext = 0; const size_t foff = bom + pos;
+                                if (!peek_ln(pos, fln, fnext)) break;
+                                if (!fln.empty() && fln[0] == Spec::kCommentChar) { pos = fnext; continue; }
+                                if (is_blank(fln)) { pos = fnext; break; }
+                                if (fln[0] == ' ' || fln[0] == '\t') { oe = Error{ErrorCode::InvalidSyntax, foff, "orphaned continuation line"}; return false; }
+                                pos = fnext;
+                                const size_t sep = fln.find(Spec::kSepChar);
+                                if (sep == std::string_view::npos || sep == 0u || !Spec::valid_field_name(fln.substr(0, sep))) {
+                                    oe = Error{ErrorCode::InvalidSyntax, foff, "invalid stanza field header"}; return false;
+                                }
+                                const std::string_view fname = fln.substr(0, sep);
+                                const std::string_view fval = num::trim_ascii(fln.substr(sep + 1u));
+                                const size_t voff = fval.empty() ? (foff + sep + 1u) : (bom + static_cast<size_t>(fval.data() - input.data()));
+                                bool folded = false;
+                                while (pos < n) {
+                                    std::string_view cln; size_t cnext = 0;
+                                    if (!peek_ln(pos, cln, cnext)) break;
+                                    if (!cln.empty() && cln[0] == Spec::kCommentChar) { pos = cnext; continue; }
+                                    if (cln.empty() || is_blank(cln) || (cln[0] != ' ' && cln[0] != '\t')) break;
+                                    if (!folded) { val_scratch.assign(fval); folded = true; }
+                                    val_scratch.push_back('\n'); val_scratch.append(cln); pos = cnext;
+                                }
+                                const dsl::StringToken ktok{fname, dsl::StringOrigin::InputBorrowed, foff};
+                                const dsl::StringToken vtok = folded
+                                    ? dsl::StringToken{val_scratch, dsl::StringOrigin::ScratchUnescaped, voff}
+                                    : dsl::StringToken{fval, dsl::StringOrigin::InputBorrowed, voff};
+                                if (!obj.on_key(ktok, [&](auto& vsink, Error& ve) {
+                                        return line_detail::dispatch_coerced_string(vsink, vtok, false, ve);
+                                    }, [](Error&) noexcept { return true; }, oe)) return false;
+                            }
+                            return true;
+                        }, ee);
+                    }, ae)) return false;
+            }
+            return true;
+        }, err);
+    }
+};
+
+template <typename Spec>
+struct StanzaKvEmitter {
+    static void put_folded(flexser::detail::ByteSink& s, std::string_view v) {
+        if (!v.empty() && v[0] != '\n') s.put_char(' ');
+        size_t p = 0;
+        while (p < v.size()) {
+            const size_t nl = v.find('\n', p);
+            if (nl == std::string_view::npos) { s.put_sv(v.substr(p)); break; }
+            s.put_sv(v.substr(p, nl - p)); s.put_char('\n'); p = nl + 1u;
+            if (p < v.size() && v[p] != ' ' && v[p] != '\t') s.put_char(' ');
+        }
+        s.put_char('\n');
+    }
+    static void write_stanza_dom(flexser::detail::ByteSink& s, Node stanza) {
+        for (Node f = stanza.first_child(); f; f = f.next_sibling()) {
+            s.put_sv(f.name()); s.put_char(Spec::kSepChar); put_folded(s, f.text());
+        }
+    }
+    static void write_dom(flexser::detail::ByteSink& s, Node root) {
+        if (root.is_object()) { write_stanza_dom(s, root); return; }
+        bool first = true;
+        for (Node st = root.first_child(); st; st = st.next_sibling()) {
+            if (!first) s.put_char('\n');
+            first = false; write_stanza_dom(s, st);
+        }
+    }
+    template <reflect::ReflectableAggregate StanzaT>
+    static void write_reflected_stanza(flexser::detail::ByteSink& s, const StanzaT& st) {
+        reflect::for_each_field(st, [&](std::string_view fn, const auto& f, auto) {
+            const auto& uf = serde::detail::unwrap_all(f);
+            using Clean = std::remove_cvref_t<decltype(uf)>;
+            if constexpr (reflect::is_optional_v<Clean>) { if (!uf.has_value()) return; }
+            s.put_sv(fn); s.put_char(Spec::kSepChar);
+            const auto emit_leaf = [&](const auto& lv) {
+                using IC = std::remove_cvref_t<decltype(lv)>;
+                if constexpr (std::same_as<IC, bool>) { s.put_char(' '); s.put_bool(lv); s.put_char('\n'); }
+                else if constexpr (std::is_integral_v<IC> && std::is_signed_v<IC>) { s.put_char(' '); s.put_i64(lv); s.put_char('\n'); }
+                else if constexpr (std::is_integral_v<IC> && std::is_unsigned_v<IC>) { s.put_char(' '); s.put_u64(lv); s.put_char('\n'); }
+                else if constexpr (std::is_floating_point_v<IC>) { s.put_char(' '); s.put_f64<num::FloatStyle::Shortest>(lv); s.put_char('\n'); }
+                else if constexpr (std::is_convertible_v<IC, std::string_view>) put_folded(s, std::string_view(lv));
+            };
+            if constexpr (reflect::is_optional_v<Clean>) emit_leaf(*uf);
+            else emit_leaf(uf);
+        });
+    }
+};
+
+} // namespace flexser::core

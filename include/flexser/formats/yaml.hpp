@@ -16,8 +16,7 @@
 #include "../core/serde.hpp"
 #include "../core/staging.hpp"
 #include "../core/utf8_dfa.hpp"
-#include "cfg_common.hpp"
-#include "cfg_writers.hpp"
+#include "../core/line_engine.hpp"
 
 #include <bit>
 #include <limits>
@@ -32,26 +31,6 @@ namespace detail {
 
 [[nodiscard]] Result<void> parse_into_scratch(
     Document& doc, std::string_view raw_input, bool validate_utf8, core::FastKeyDedupTable& dedup);
-
-[[nodiscard]] FLEXSER_AINLINE bool parse_fast_yaml_i64(std::string_view v, int64_t& out) noexcept {
-    if (v.empty() || v.size() > 18u) return false;
-    size_t i = 0;
-    bool neg = false;
-    if (v[0] == '-' || v[0] == '+') {
-        neg = (v[0] == '-');
-        i = 1u;
-        if (i == v.size()) return false;
-    }
-    if (v.size() - i > 1u && v[i] == '0') return false;
-    uint64_t acc = 0;
-    for (; i < v.size(); ++i) {
-        const uint8_t d = static_cast<uint8_t>(v[i] - '0');
-        if (d > 9u) return false;
-        acc = acc * 10ULL + d;
-    }
-    out = neg ? -static_cast<int64_t>(acc) : static_cast<int64_t>(acc);
-    return true;
-}
 
 [[nodiscard]] FLEXSER_AINLINE bool split_single_colon_kv(
     std::string_view content, std::string_view& out_k, std::string_view& out_v) noexcept {
@@ -212,7 +191,7 @@ struct YamlBlockDialect {
 
         if (static_cast<uint8_t>(c0 - '0') <= 9u || c0 == '-' || c0 == '+') {
             int64_t fiv = 0;
-            if (detail::parse_fast_yaml_i64(v, fiv)) [[likely]] {
+            if (num::parse_decimal_i64(v, fiv)) [[likely]] {
                 return sink.on_i64(fiv, voff, err);
             }
             if (v.size() > 2u && c0 == '0' && (v[1] == 'x' || v[1] == 'o')) {

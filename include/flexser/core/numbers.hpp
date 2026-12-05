@@ -490,6 +490,70 @@ template <typename T>
     return detail::parse_u64_long_or_prefixed(sv);
 }
 
+// Canonical signed decimal integer (`[+-]?(0|[1-9][0-9]*)`), rejecting leading zeros (`00`, `-01`).
+// Single authority for strict base-10 integer tokens across YAML, TOML, JSON, CSV, and config dialects.
+[[nodiscard]] FLEXSER_AINLINE bool parse_decimal_i64(std::string_view v, int64_t& out) noexcept {
+    if (v.empty()) [[unlikely]] return false;
+    const char* p = v.data();
+    size_t n = v.size();
+    bool neg = false;
+    if (*p == '-' || *p == '+') {
+        neg = (*p == '-');
+        ++p;
+        --n;
+        if (n == 0u) [[unlikely]] return false;
+    }
+    if (*p == '0') {
+        if (n != 1u) [[unlikely]] return false;
+        out = 0;
+        return true;
+    }
+    if constexpr (std::endian::native == std::endian::little) {
+        if (n == 8u) {
+            uint64_t w = 0;
+            std::memcpy(&w, p, 8u);
+            if (!detail::all_8_ascii_digits(w)) return false;
+            const int64_t iv = static_cast<int64_t>(detail::fold_8_digits_le(w));
+            out = neg ? -iv : iv;
+            return true;
+        }
+        if (n == 4u) {
+            uint32_t w4 = 0;
+            std::memcpy(&w4, p, 4u);
+            const uint32_t sub = w4 - 0x30303030u;
+            const uint32_t add = w4 + 0x46464646u;
+            if (((sub | add) & 0x80808080u) != 0u) return false;
+            uint32_t t = ((sub * 2561u) >> 8) & 0x00FF00FFu;
+            const int64_t iv = static_cast<int64_t>((t & 0xFFFFu) * 100u + (t >> 16));
+            out = neg ? -iv : iv;
+            return true;
+        }
+    }
+    if (n <= 18u) [[likely]] {
+        uint64_t acc = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t d = static_cast<uint8_t>(p[i] - '0');
+            if (d > 9u) [[unlikely]] return false;
+            acc = acc * 10ULL + d;
+        }
+        out = neg ? -static_cast<int64_t>(acc) : static_cast<int64_t>(acc);
+        return true;
+    }
+    if (n > 19u) [[unlikely]] return false;
+    uint64_t acc = 0;
+    constexpr uint64_t kMaxPos = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    constexpr uint64_t kMaxNeg = kMaxPos + 1ULL;
+    const uint64_t lim = neg ? kMaxNeg : kMaxPos;
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t d = static_cast<uint8_t>(p[i] - '0');
+        if (d > 9u || acc > (lim - d) / 10ULL) [[unlikely]] return false;
+        acc = acc * 10ULL + d;
+    }
+    out = neg ? ((acc == kMaxNeg) ? std::numeric_limits<int64_t>::min() : -static_cast<int64_t>(acc))
+              : static_cast<int64_t>(acc);
+    return true;
+}
+
 [[nodiscard]] inline std::optional<int64_t> parse_i64(std::string_view sv) noexcept {
     sv = trim_ascii(sv);
     if (sv.empty()) return std::nullopt;

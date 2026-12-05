@@ -229,7 +229,143 @@ void test_zero_tree_toml_and_yaml_fast_paths() {
 
 } // namespace
 
+
+struct DialectItem {
+    uint64_t id = 0;
+    std::string name;
+    double score = 0.0;
+    bool active = false;
+};
+
+struct DialectItemView {
+    uint64_t id = 0;
+    std::string_view name;
+};
+
+struct GitCoreSec {
+    bool bare = false;
+    int64_t repositoryformatversion = 0;
+    std::string filemode;
+};
+
+struct GitConfigModel {
+    GitCoreSec core;
+};
+
+struct DebPkg {
+    std::string Package;
+    std::string Version;
+    std::string Description;
+};
+
+static void test_unified_brace_and_config_dialects() {
+    constexpr std::string_view kJson5 =
+        "{\n"
+        "  // line comment\n"
+        "  id: 0x2A,\n"
+        "  /* block comment */\n"
+        "  'name': 'alpha\\x21',\n"
+        "  score: .5,\n"
+        "  active: true,\n"
+        "}";
+    auto j5_doc = flexser::json5::parse(kJson5);
+    assert(j5_doc.has_value());
+    assert(j5_doc->root()["id"].as<int64_t>() == 42);
+    assert(j5_doc->root()["name"].text() == "alpha!");
+
+    auto j5_typed = flexser::from_json5<DialectItem>(kJson5);
+    assert(j5_typed.has_value());
+    assert(j5_typed->id == 42 && j5_typed->name == "alpha!" && j5_typed->score == 0.5 && j5_typed->active);
+
+    std::vector<DialectItem> batch = {{1, "one", 1.5, true}, {2, "two", 2.5, false}};
+    std::string j5_out = flexser::to_json5(batch);
+    auto j5_rt = flexser::from_json5<std::vector<DialectItem>>(j5_out);
+    assert(j5_rt.has_value() && j5_rt->size() == 2 && (*j5_rt)[1].name == "two");
+
+    auto j5_dangling = flexser::from_json5<DialectItemView>(std::string("{id:1,name:\"temp\"}"));
+    assert(!j5_dangling.has_value() && j5_dangling.error().code == flexser::ErrorCode::UnbufferedEscapeInView);
+    assert(!flexser::json5::validate("{id: 1 /* unclosed").has_value());
+
+    constexpr std::string_view kHjson =
+        "# service manifest\n"
+        "id: 7\n"
+        "name: hello hjson world\n"
+        "score: 3.25\n"
+        "active: true\n";
+    auto hj_typed = flexser::from_hjson<DialectItem>(kHjson);
+    assert(hj_typed.has_value());
+    assert(hj_typed->id == 7 && hj_typed->name == "hello hjson world" && hj_typed->score == 3.25 && hj_typed->active);
+
+    constexpr std::string_view kHjsonMulti = "{\n  note:\n    '''\n    line one\n    line two\n    '''\n}\n";
+    auto hj_doc = flexser::hjson::parse(kHjsonMulti);
+    assert(hj_doc.has_value());
+    assert(hj_doc->root()["note"].text() == "line one\nline two");
+    std::string hj_as_json = flexser::json::write_string(*hj_doc);
+    assert(flexser::json::validate(hj_as_json).has_value());
+    assert(!flexser::hjson::validate("[ 1,, 2 ]").has_value());
+
+    std::string csv_out = flexser::to_csv(batch);
+    auto csv_rt = flexser::from_csv<std::vector<DialectItem>>(csv_out);
+    assert(csv_rt.has_value() && csv_rt->size() == 2 && (*csv_rt)[0].name == "one" && (*csv_rt)[1].id == 2);
+    auto csv_quoted = flexser::from_csv<std::vector<DialectItem>>("id,name,score,active\n9,\"a,\"\"b\"\"\",4.5,true\n");
+    assert(csv_quoted.has_value() && csv_quoted->size() == 1 && (*csv_quoted)[0].name == "a,\"b\"");
+    auto csv_dangling = flexser::from_csv<std::vector<DialectItemView>>(std::string("id,name\n1,ephemeral\n"));
+    assert(!csv_dangling.has_value() && csv_dangling.error().code == flexser::ErrorCode::UnbufferedEscapeInView);
+    assert(!flexser::csv::validate("id,name\n1,\"unclosed\n").has_value());
+
+    constexpr std::string_view kProps =
+        "# comment\n"
+        "id = 99\n"
+        "name : cafe\\nlatte\\\n"
+        "    _warm\n"
+        "score = 8.5\n"
+        "active = true\n";
+    auto prop_typed = flexser::from_properties<DialectItem>(kProps);
+    assert(prop_typed.has_value());
+    assert(prop_typed->id == 99 && prop_typed->name == "cafe\nlatte_warm" && prop_typed->active);
+    std::string prop_out = flexser::to_properties(*prop_typed);
+    auto prop_rt = flexser::from_properties<DialectItem>(prop_out);
+    assert(prop_rt.has_value() && prop_rt->name == "cafe\nlatte_warm");
+    assert(!flexser::properties::validate("bad=\\u12G4").has_value());
+
+    constexpr std::string_view kGitCfg =
+        "[Core]\n"
+        "  bare\n"
+        "  filemode = true\n"
+        "[remote \"origin\"]\n"
+        "  url = \"https://example.com/repo.git\"\n"
+        "[core]\n"
+        "  repositoryformatversion = 1\n";
+    auto gc_typed = flexser::from_gitconfig<GitConfigModel>(kGitCfg);
+    assert(gc_typed.has_value());
+    assert(gc_typed->core.bare && gc_typed->core.repositoryformatversion == 1 && gc_typed->core.filemode == "true");
+    auto gc_doc = flexser::gitconfig::parse(kGitCfg);
+    assert(gc_doc.has_value());
+    assert(gc_doc->root()["core"]["repositoryformatversion"].as<int64_t>() == 1);
+    assert(gc_doc->root()["remote.origin"]["url"].text() == "https://example.com/repo.git");
+    assert(!flexser::gitconfig::validate("orphan = 1\n").has_value());
+
+    constexpr std::string_view kDeb =
+        "Package: flexser\n"
+        "Version: 1.0.0\n"
+        "Description: fast serde\n"
+        " second folded line\n"
+        "\n"
+        "Package: highway\n"
+        "Version: 1.2.0\n"
+        "Description: simd\n";
+    auto deb_pkgs = flexser::from_deb822<std::vector<DebPkg>>(kDeb);
+    assert(deb_pkgs.has_value() && deb_pkgs->size() == 2);
+    assert((*deb_pkgs)[0].Package == "flexser");
+    assert((*deb_pkgs)[0].Description == "fast serde\n second folded line");
+    std::string deb_out = flexser::to_deb822(*deb_pkgs);
+    auto deb_rt = flexser::from_deb822<std::vector<DebPkg>>(deb_out);
+    assert(deb_rt.has_value() && deb_rt->size() == 2 && (*deb_rt)[1].Package == "highway");
+    assert(!flexser::deb822::validate(" orphaned_continuation\n").has_value());
+}
+
 int main() {
+    test_unified_brace_and_config_dialects();
     test_bencode_dialect();
     test_msgpack_dialect_and_transcoding();
     test_arrow_zero_copy_c_data_interface();

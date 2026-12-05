@@ -104,11 +104,7 @@ HWY_ATTR size_t ident_prefix(std::string_view text) noexcept {
     return hwy_detail::ascii_prefix<is_ident_char>(text);
 }
 
-HWY_ATTR size_t scan_json_escaped_len_wide(const char* buf, size_t len) noexcept {
-    return hwy_detail::scan_escaped_prefix<false, 0x20u, uint8_t('"'), uint8_t('\\')>(buf, len, nullptr);
-}
-
-HWY_ATTR size_t scan_json_escaped_copy_wide(const char* buf, size_t len, char* out) noexcept {
+HWY_ATTR size_t scan_escaped_copy_wide(const char* buf, size_t len, char* out) noexcept {
     return hwy_detail::scan_escaped_prefix<true, 0x20u, uint8_t('"'), uint8_t('\\')>(buf, len, out);
 }
 
@@ -802,7 +798,7 @@ void ByteSink::put_backslash_escaped(std::string_view sv) {
     while (pos < len) {
         const size_t rem = len - pos;
         ensure(rem + 8u);
-        const size_t hit = simd::copy_json_escaped_fast(p + pos, rem, cur_);
+        const size_t hit = simd::copy_escaped_fast(p + pos, rem, cur_);
         cur_ += hit;
         pos += hit;
         if (pos >= len) break;
@@ -1002,329 +998,91 @@ void CoreStagingTree::emit_node_raw(
 } // namespace flexser::core
 
 // ============================================================================
-// 7. Lexy-Inspired `flexser::dsl` Highway Escape-Hatch Kernels
+// 7. Parameterized Quoted-String Highway Kernels (`flexser::dsl::detail`)
 // ============================================================================
 namespace flexser::dsl::detail {
 
 HWY_BEFORE_NAMESPACE();
 
-HWY_ATTR const char* skip_ascii_ws_wide(const char* cur, const char* end) noexcept {
-#if HWY_TARGET != HWY_SCALAR
-    namespace hn = hwy::HWY_NAMESPACE;
-    const hn::CappedTag<uint8_t, 16> d16;
-    const size_t N16 = hn::Lanes(d16);
-    const auto v_sp16  = hn::Set(d16, uint8_t(' '));
-    const auto v_lf16  = hn::Set(d16, uint8_t('\n'));
-    const auto v_cr16  = hn::Set(d16, uint8_t('\r'));
-    const auto v_tab16 = hn::Set(d16, uint8_t('\t'));
-    while (static_cast<size_t>(end - cur) >= N16) {
-        const auto v = hn::LoadU(d16, reinterpret_cast<const uint8_t*>(cur));
-        if (hn::AllTrue(d16, hn::Eq(v, v_sp16))) {
-            cur += N16;
-            continue;
-        }
-        const auto ws = hn::Or(hn::Or(hn::Eq(v, v_sp16), hn::Eq(v, v_lf16)),
-                               hn::Or(hn::Eq(v, v_cr16), hn::Eq(v, v_tab16)));
-        const auto non_ws = hn::Not(ws);
-        if (!hn::AllFalse(d16, non_ws)) {
-            return cur + static_cast<size_t>(hn::FindKnownFirstTrue(d16, non_ws));
-        }
-        cur += N16;
-    }
-#endif
-    while (cur < end && is_json_ws(*cur)) ++cur;
-    return cur;
-}
-
-HWY_ATTR ErrorCode scan_json_quoted_wide(
-    const char* start, const char* cur, const char* end, bool validate_utf8,
-    const char*& out_close_quote, const char*& out_first_bs, bool& out_has_escape,
-    size_t& out_err_off, const char* base) noexcept {
-    const char* p = cur;
-    bool saw_hi = (p < end && static_cast<uint8_t>(*p) >= 0x80u);
-
-#if HWY_TARGET != HWY_SCALAR
-    namespace hn = hwy::HWY_NAMESPACE;
-    const hn::CappedTag<uint8_t, 16> d16;
-    const size_t N16 = hn::Lanes(d16);
-    const auto v_dq16 = hn::Set(d16, uint8_t('"'));
-    const auto v_bs16 = hn::Set(d16, uint8_t('\\'));
-    const auto v_20_16 = hn::Set(d16, 0x20u);
-    const auto v_80_16 = hn::Set(d16, 0x80u);
-    for (int step16 = 0; step16 < 2 && static_cast<size_t>(end - p) >= N16; ++step16) {
-        const auto v = hn::LoadU(d16, reinterpret_cast<const uint8_t*>(p));
-        if (!hn::AllTrue(d16, hn::Lt(v, v_80_16))) saw_hi = true;
-        const auto m = hn::Or(hn::Or(hn::Eq(v, v_dq16), hn::Eq(v, v_bs16)), hn::Lt(v, v_20_16));
-        if (!hn::AllFalse(d16, m)) {
-            p += static_cast<size_t>(hn::FindKnownFirstTrue(d16, m));
-            goto found_first;
-        }
-        p += N16;
-    }
-    {
-        const hn::CappedTag<uint8_t, 64> d64;
-        const size_t N64 = hn::Lanes(d64);
-        const auto v_dq = hn::Set(d64, uint8_t('"'));
-        const auto v_bs = hn::Set(d64, uint8_t('\\'));
-        const auto v_20 = hn::Set(d64, 0x20u);
-        auto v_any_hi   = hn::Zero(d64);
-        while (static_cast<size_t>(end - p) >= N64) {
-            const auto v = hn::LoadU(d64, reinterpret_cast<const uint8_t*>(p));
-            v_any_hi = hn::Or(v_any_hi, v);
-            const auto m = hn::Or(hn::Or(hn::Eq(v, v_dq), hn::Eq(v, v_bs)), hn::Lt(v, v_20));
-            if (!hn::AllFalse(d64, m)) {
-                if (!hn::AllTrue(d64, hn::Lt(v_any_hi, hn::Set(d64, 0x80u)))) saw_hi = true;
-                p += static_cast<size_t>(hn::FindKnownFirstTrue(d64, m));
-                goto found_first;
-            }
-            p += N64;
-        }
-        if (!hn::AllTrue(d64, hn::Lt(v_any_hi, hn::Set(d64, 0x80u)))) saw_hi = true;
-    }
-#endif
-
-    while (p < end) {
-        const uint8_t b = static_cast<uint8_t>(*p);
-        if (b >= 0x80u) saw_hi = true;
-        if (b == uint8_t('"') || b == uint8_t('\\') || b < 0x20u) goto found_first;
-        ++p;
-    }
-    out_err_off = static_cast<size_t>(end - base);
-    return ErrorCode::UnclosedQuote;
-
-found_first:
-    if (static_cast<uint8_t>(*p) < 0x20u) [[unlikely]] {
-        out_err_off = static_cast<size_t>(p - base);
-        return ErrorCode::InvalidSyntax;
-    }
-    if (*p == '"') [[likely]] {
-        if (validate_utf8 && saw_hi) {
-            const char* ustart = (cur > start && static_cast<uint8_t>(*(cur - 1)) < 0x80u) ? cur : start;
-            const size_t vlen = static_cast<size_t>(p - ustart);
-            const size_t ok_len = utf8::valid_up_to(std::string_view(ustart, vlen));
-            if (ok_len != vlen) [[unlikely]] {
-                out_err_off = static_cast<size_t>((ustart + ok_len) - base);
-                return ErrorCode::InvalidUtf8;
-            }
-        }
-        out_has_escape = false;
-        out_first_bs = nullptr;
-        out_close_quote = p;
-        return ErrorCode::Ok;
-    }
-
-    out_has_escape = true;
-    out_first_bs = p;
-    for (;;) {
-        if (p + 1 >= end) [[unlikely]] {
-            out_err_off = static_cast<size_t>(end - base);
-            return ErrorCode::UnclosedQuote;
-        }
-        if (static_cast<uint8_t>(p[1]) < 0x20u) [[unlikely]] {
-            out_err_off = static_cast<size_t>((p + 1) - base);
-            return ErrorCode::InvalidSyntax;
-        }
-        p += 2;
-#if HWY_TARGET != HWY_SCALAR
-        while (static_cast<size_t>(end - p) >= N16) {
-            const auto v = hn::LoadU(d16, reinterpret_cast<const uint8_t*>(p));
-            const auto m = hn::Or(hn::Or(hn::Eq(v, v_dq16), hn::Eq(v, v_bs16)), hn::Lt(v, v_20_16));
-            if (hn::AllFalse(d16, m)) {
-                p += N16;
-                continue;
-            }
-            p += static_cast<size_t>(hn::FindKnownFirstTrue(d16, m));
-            goto check_esc_hit;
-        }
-#endif
-        while (p < end) {
-            const uint8_t b = static_cast<uint8_t>(*p);
-            if (b == uint8_t('"') || b == uint8_t('\\') || b < 0x20u) break;
-            ++p;
-        }
-    check_esc_hit:
-        if (p >= end) [[unlikely]] {
-            out_err_off = static_cast<size_t>(end - base);
-            return ErrorCode::UnclosedQuote;
-        }
-        if (static_cast<uint8_t>(*p) < 0x20u) [[unlikely]] {
-            out_err_off = static_cast<size_t>(p - base);
-            return ErrorCode::InvalidSyntax;
-        }
-        if (*p == '\\') continue;
-        out_close_quote = p;
-        return ErrorCode::Ok;
-    }
-}
-
-HWY_ATTR ErrorCode unescape_json_bounded_wide(
-    const char* start, const char* first_bs, const char* close_quote,
-    bool validate_utf8, char* dst, size_t& out_written, size_t& out_err_off, const char* base) noexcept {
-    const size_t prefix_len = static_cast<size_t>(first_bs - start);
-    if (prefix_len > 0u) {
-        if (validate_utf8) {
-            const size_t ok_len = utf8::valid_up_to(std::string_view(start, prefix_len));
-            if (ok_len != prefix_len) [[unlikely]] {
-                out_err_off = static_cast<size_t>((start + ok_len) - base);
-                return ErrorCode::InvalidUtf8;
-            }
-        }
-        if (dst != nullptr) std::memcpy(dst, start, prefix_len);
-    }
-
-    char* out = dst ? (dst + prefix_len) : nullptr;
-    const char* p = first_bs;
-
-#if HWY_TARGET != HWY_SCALAR
-    namespace hn = hwy::HWY_NAMESPACE;
-    const hn::CappedTag<uint8_t, 16> d16;
-    const size_t N16 = hn::Lanes(d16);
-    const auto v_bs = hn::Set(d16, uint8_t('\\'));
-    const auto v_80 = hn::Set(d16, 0x80u);
-#endif
-
-    while (p < close_quote) {
-        const char* const bs_ptr = p;
-        ++p;
-        const uint8_t esc = static_cast<uint8_t>(*p++);
-        const char simple = escape::detail::kStandardBackslashLut[esc];
-        if (simple != 0) [[likely]] {
-            if (out) *out++ = simple;
-        } else if (esc == 'u') {
-            char ubuf[4];
-            char* up = out ? out : ubuf;
-            size_t rel = 0;
-            const size_t rem = static_cast<size_t>(close_quote - p);
-            if (!escape::detail::decode_u16_escape(p, rem, rel, up)) [[unlikely]] {
-                out_err_off = static_cast<size_t>(bs_ptr - base);
-                return ErrorCode::InvalidEscape;
-            }
-            p += rel;
-            if (out) out = up;
-        } else [[unlikely]] {
-            out_err_off = static_cast<size_t>(bs_ptr - base);
-            return ErrorCode::InvalidEscape;
-        }
-
-        const char* const seg_start = p;
-        bool seg_hi = false;
-#if HWY_TARGET != HWY_SCALAR
-        while (static_cast<size_t>(close_quote - p) >= N16) {
-            const auto v = hn::LoadU(d16, reinterpret_cast<const uint8_t*>(p));
-            if (out) hn::StoreU(v, d16, reinterpret_cast<uint8_t*>(out));
-            if (!hn::AllTrue(d16, hn::Lt(v, v_80))) seg_hi = true;
-            const auto m = hn::Eq(v, v_bs);
-            if (hn::AllFalse(d16, m)) {
-                p += N16;
-                if (out) out += N16;
-                continue;
-            }
-            const size_t hit = static_cast<size_t>(hn::FindKnownFirstTrue(d16, m));
-            p += hit;
-            if (out) out += hit;
-            goto finish_seg;
-        }
-#endif
-        while (p < close_quote && *p != '\\') {
-            if (static_cast<uint8_t>(*p) >= 0x80u) seg_hi = true;
-            if (out) *out++ = *p;
-            ++p;
-        }
-    finish_seg:
-        if (validate_utf8 && seg_hi) {
-            const size_t slen = static_cast<size_t>(p - seg_start);
-            const size_t ok_len = utf8::valid_up_to(std::string_view(seg_start, slen));
-            if (ok_len != slen) [[unlikely]] {
-                out_err_off = static_cast<size_t>((seg_start + ok_len) - base);
-                return ErrorCode::InvalidUtf8;
-            }
-        }
-    }
-    out_written = out ? static_cast<size_t>(out - dst) : 0u;
-    return ErrorCode::Ok;
-}
-
-HWY_ATTR ErrorCode scan_or_unescape_json_wide(
+HWY_ATTR ErrorCode scan_or_unescape_quoted_wide(
     const char* start, const char* cur, const char* end,
+    char quote_char, uint8_t esc_flags,
     bool validate_utf8, bool prefix_has_hi, bool need_output,
     StringArena* opt_arena, std::string* opt_target_str, uint32_t& out_arena_off,
     const char*& out_data, size_t& out_len, bool& out_escaped,
     const char*& out_after_quote, size_t& out_err_off, const char* base) noexcept {
     const char* p = cur;
     bool saw_hi = prefix_has_hi;
+    const uint8_t qbyte = static_cast<uint8_t>(quote_char);
 
-    if (p < end && *p != '\\' && *p != '"' && static_cast<uint8_t>(*p) >= 0x20u) {
+    for (;;) {
+        if (p < end && *p != '\\' && static_cast<uint8_t>(*p) != qbyte && static_cast<uint8_t>(*p) >= 0x20u) {
 #if HWY_TARGET != HWY_SCALAR
-        namespace hn = hwy::HWY_NAMESPACE;
-        const hn::CappedTag<uint8_t, 16> d16;
-        const size_t N16 = hn::Lanes(d16);
-        const auto v_dq16 = hn::Set(d16, uint8_t('"'));
-        const auto v_bs16 = hn::Set(d16, uint8_t('\\'));
-        const auto v_20_16 = hn::Set(d16, 0x20u);
-        const auto v_80_16 = hn::Set(d16, 0x80u);
-        for (int step16 = 0; step16 < 2 && static_cast<size_t>(end - p) >= N16; ++step16) {
-            const auto v = hn::LoadU(d16, reinterpret_cast<const uint8_t*>(p));
-            if (!hn::AllTrue(d16, hn::Lt(v, v_80_16))) saw_hi = true;
-            const auto m = hn::Or(hn::Or(hn::Eq(v, v_dq16), hn::Eq(v, v_bs16)), hn::Lt(v, v_20_16));
-            if (!hn::AllFalse(d16, m)) {
-                p += static_cast<size_t>(hn::FindKnownFirstTrue(d16, m));
-                goto at_stop;
+            namespace hn = hwy::HWY_NAMESPACE;
+            const hn::CappedTag<uint8_t, 16> d16;
+            const size_t N16 = hn::Lanes(d16);
+            const auto v_q16  = hn::Set(d16, qbyte);
+            const auto v_bs16 = hn::Set(d16, uint8_t('\\'));
+            const auto v_20_16 = hn::Set(d16, 0x20u);
+            const auto v_80_16 = hn::Set(d16, 0x80u);
+            for (int step16 = 0; step16 < 2 && static_cast<size_t>(end - p) >= N16; ++step16) {
+                const auto v = hn::LoadU(d16, reinterpret_cast<const uint8_t*>(p));
+                if (!hn::AllTrue(d16, hn::Lt(v, v_80_16))) saw_hi = true;
+                const auto m = hn::Or(hn::Or(hn::Eq(v, v_q16), hn::Eq(v, v_bs16)), hn::Lt(v, v_20_16));
+                if (!hn::AllFalse(d16, m)) {
+                    p += static_cast<size_t>(hn::FindKnownFirstTrue(d16, m));
+                    goto at_stop;
+                }
+                p += N16;
             }
-            p += N16;
-        }
-        const hn::CappedTag<uint8_t, 64> d64;
-        const size_t N64 = hn::Lanes(d64);
-        const auto v_dq = hn::Set(d64, uint8_t('"'));
-        const auto v_bs = hn::Set(d64, uint8_t('\\'));
-        const auto v_20 = hn::Set(d64, 0x20u);
-        auto v_any_hi   = hn::Zero(d64);
-        while (static_cast<size_t>(end - p) >= N64) {
-            const auto v = hn::LoadU(d64, reinterpret_cast<const uint8_t*>(p));
-            v_any_hi = hn::Or(v_any_hi, v);
-            const auto m = hn::Or(hn::Or(hn::Eq(v, v_dq), hn::Eq(v, v_bs)), hn::Lt(v, v_20));
-            if (!hn::AllFalse(d64, m)) {
-                if (!hn::AllTrue(d64, hn::Lt(v_any_hi, hn::Set(d64, 0x80u)))) saw_hi = true;
-                p += static_cast<size_t>(hn::FindKnownFirstTrue(d64, m));
-                goto at_stop;
+            const hn::CappedTag<uint8_t, 64> d64;
+            const size_t N64 = hn::Lanes(d64);
+            const auto v_q  = hn::Set(d64, qbyte);
+            const auto v_bs = hn::Set(d64, uint8_t('\\'));
+            const auto v_20 = hn::Set(d64, 0x20u);
+            auto v_any_hi   = hn::Zero(d64);
+            while (static_cast<size_t>(end - p) >= N64) {
+                const auto v = hn::LoadU(d64, reinterpret_cast<const uint8_t*>(p));
+                v_any_hi = hn::Or(v_any_hi, v);
+                const auto m = hn::Or(hn::Or(hn::Eq(v, v_q), hn::Eq(v, v_bs)), hn::Lt(v, v_20));
+                if (!hn::AllFalse(d64, m)) {
+                    if (!hn::AllTrue(d64, hn::Lt(v_any_hi, hn::Set(d64, 0x80u)))) saw_hi = true;
+                    p += static_cast<size_t>(hn::FindKnownFirstTrue(d64, m));
+                    goto at_stop;
+                }
+                p += N64;
             }
-            p += N64;
-        }
-        if (!hn::AllTrue(d64, hn::Lt(v_any_hi, hn::Set(d64, 0x80u)))) saw_hi = true;
+            if (!hn::AllTrue(d64, hn::Lt(v_any_hi, hn::Set(d64, 0x80u)))) saw_hi = true;
 #endif
-        while (end - p >= 8) {
-            const uint64_t w = flexser::detail::load_u64_le(p);
-            const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
-            if (m == 0ULL) [[likely]] {
-                if ((w & 0x8080808080808080ULL) != 0ULL) saw_hi = true;
-                p += 8u;
+            while (p < end) {
+                const uint8_t b = static_cast<uint8_t>(*p);
+                if (b == qbyte || b == uint8_t('\\') || b < 0x20u) goto at_stop;
+                if (b >= 0x80u) saw_hi = true;
+                ++p;
+            }
+            out_err_off = static_cast<size_t>(end - base);
+            return ErrorCode::UnclosedQuote;
+        }
+
+    at_stop:
+        if (p >= end) [[unlikely]] {
+            out_err_off = static_cast<size_t>(end - base);
+            return ErrorCode::UnclosedQuote;
+        }
+        const uint8_t stop_b = static_cast<uint8_t>(*p);
+        if (stop_b < 0x20u) [[unlikely]] {
+            if (escape::is_allowed_raw_ctrl(stop_b, esc_flags)) {
+                ++p;
                 continue;
             }
-            const size_t hit = static_cast<size_t>(std::countr_zero(m) >> 3);
-            if (hit > 0u && ((w << ((8u - hit) * 8u)) & 0x8080808080808080ULL) != 0ULL) saw_hi = true;
-            p += hit;
-            goto at_stop;
+            out_err_off = static_cast<size_t>(p - base);
+            return ErrorCode::InvalidSyntax;
         }
-        while (p < end) {
-            const uint8_t b = static_cast<uint8_t>(*p);
-            if (b == uint8_t('"') || b == uint8_t('\\') || b < 0x20u) goto at_stop;
-            if (b >= 0x80u) saw_hi = true;
-            ++p;
-        }
-        out_err_off = static_cast<size_t>(end - base);
-        return ErrorCode::UnclosedQuote;
+        break;
     }
 
-at_stop:
-    if (p >= end) [[unlikely]] {
-        out_err_off = static_cast<size_t>(end - base);
-        return ErrorCode::UnclosedQuote;
-    }
-    if (static_cast<uint8_t>(*p) < 0x20u) [[unlikely]] {
-        out_err_off = static_cast<size_t>(p - base);
-        return ErrorCode::InvalidSyntax;
-    }
     const char* const vstart = prefix_has_hi ? start : cur;
-    if (*p == '"') [[likely]] {
+    if (static_cast<uint8_t>(*p) == qbyte) [[likely]] {
         const size_t slen = static_cast<size_t>(p - start);
         if (validate_utf8 && saw_hi && p > vstart) {
             const size_t vlen = static_cast<size_t>(p - vstart);
@@ -1406,37 +1164,24 @@ at_stop:
     namespace hn = hwy::HWY_NAMESPACE;
     const hn::CappedTag<uint8_t, 16> d16;
     const size_t N16 = hn::Lanes(d16);
-    const auto v_dq16 = hn::Set(d16, uint8_t('"'));
+    const auto v_q16  = hn::Set(d16, qbyte);
     const auto v_bs16 = hn::Set(d16, uint8_t('\\'));
     const auto v_20_16 = hn::Set(d16, 0x20u);
     const auto v_80_16 = hn::Set(d16, 0x80u);
 #endif
 
     for (;;) {
-        const char* const bs_ptr = p;
-        if (p + 1 >= end) [[unlikely]] {
-            out_err_off = static_cast<size_t>(end - base);
-            return ErrorCode::UnclosedQuote;
-        }
-        ++p;
-        const uint8_t esc = static_cast<uint8_t>(*p++);
-        if (need_output && pos + 8u > cap) [[unlikely]] grow_buf(256u);
-        const char simple = escape::detail::kStandardBackslashLut[esc];
-        if (simple != 0) [[likely]] {
-            if (need_output) buf[pos++] = simple;
-        } else if (esc == 'u') {
+        if (*p == '\\') {
+            const char* const bs_ptr = p++;
+            if (need_output && pos + 8u > cap) [[unlikely]] grow_buf(256u);
             char ubuf[4];
             char* up = need_output ? (buf + pos) : ubuf;
-            size_t rel = 0;
-            if (!escape::detail::decode_u16_escape(p, static_cast<size_t>(end - p), rel, up)) [[unlikely]] {
-                out_err_off = static_cast<size_t>(bs_ptr - base);
-                return ErrorCode::InvalidEscape;
+            const auto st = escape::decode_backslash_step(p, end, esc_flags, up);
+            if (st != escape::EscapeStep::Ok) [[unlikely]] {
+                out_err_off = static_cast<size_t>((st == escape::EscapeStep::Unclosed ? end : bs_ptr) - base);
+                return st == escape::EscapeStep::Unclosed ? ErrorCode::UnclosedQuote : ErrorCode::InvalidEscape;
             }
-            p += rel;
             if (need_output) pos = static_cast<size_t>(up - buf);
-        } else [[unlikely]] {
-            out_err_off = static_cast<size_t>(bs_ptr - base);
-            return ErrorCode::InvalidEscape;
         }
 
         const char* const seg_start = p;
@@ -1446,7 +1191,7 @@ at_stop:
             if (need_output && pos + N16 > cap) [[unlikely]] grow_buf(512u);
             const auto v = hn::LoadU(d16, reinterpret_cast<const uint8_t*>(p));
             if (need_output) hn::StoreU(v, d16, reinterpret_cast<uint8_t*>(buf + pos));
-            const auto m = hn::Or(hn::Or(hn::Eq(v, v_dq16), hn::Eq(v, v_bs16)), hn::Lt(v, v_20_16));
+            const auto m = hn::Or(hn::Or(hn::Eq(v, v_q16), hn::Eq(v, v_bs16)), hn::Lt(v, v_20_16));
             if (hn::AllFalse(d16, m)) {
                 if (!hn::AllTrue(d16, hn::Lt(v, v_80_16))) seg_hi = true;
                 p += N16;
@@ -1466,7 +1211,7 @@ at_stop:
 #endif
         while (p < end) {
             const uint8_t b = static_cast<uint8_t>(*p);
-            if (b == uint8_t('"') || b == uint8_t('\\') || b < 0x20u) goto seg_stop;
+            if (b == qbyte || b == uint8_t('\\') || b < 0x20u) goto seg_stop;
             if (b >= 0x80u) seg_hi = true;
             if (need_output) {
                 if (pos == cap) [[unlikely]] grow_buf(128u);
@@ -1478,10 +1223,6 @@ at_stop:
         return ErrorCode::UnclosedQuote;
 
     seg_stop:
-        if (static_cast<uint8_t>(*p) < 0x20u) [[unlikely]] {
-            out_err_off = static_cast<size_t>(p - base);
-            return ErrorCode::InvalidSyntax;
-        }
         if (validate_utf8 && seg_hi) {
             const size_t slen = static_cast<size_t>(p - seg_start);
             const size_t ok_len = utf8::valid_up_to(std::string_view(seg_start, slen));
@@ -1490,7 +1231,21 @@ at_stop:
                 return ErrorCode::InvalidUtf8;
             }
         }
-        if (*p == '\\') continue;
+        const uint8_t sb = static_cast<uint8_t>(*p);
+        if (sb < 0x20u) [[unlikely]] {
+            if (escape::is_allowed_raw_ctrl(sb, esc_flags)) {
+                if (need_output) {
+                    if (pos == cap) [[unlikely]] grow_buf(128u);
+                    buf[pos++] = static_cast<char>(sb);
+                }
+                ++p;
+                continue;
+            }
+            out_err_off = static_cast<size_t>(p - base);
+            return ErrorCode::InvalidSyntax;
+        }
+        if (sb == uint8_t('\\')) continue;
+
         out_escaped = true;
         out_after_quote = p + 1u;
         if (need_output) {
@@ -1517,14 +1272,14 @@ at_stop:
     }
 }
 
-
-ErrorCode unescape_json_to_string_wide(
+ErrorCode unescape_quoted_to_string_wide(
     const char* start, const char* first_bs, const char* end,
+    char quote_char, uint8_t esc_flags,
     uint8_t utf8_mode, bool prefix_already_copied, std::string& target, const char*& out_after_quote,
     size_t& out_err_off, const char* base) noexcept {
     const bool validate_utf8 = (utf8_mode != 0u);
     const size_t prefix_len = static_cast<size_t>(first_bs - start);
-    if (target.size() >= prefix_len + 8u) [[likely]] {
+    if (esc_flags == escape::kEscapeStrict && quote_char == '"' && target.size() >= prefix_len + 8u) [[likely]] {
         uint64_t hi_post = (utf8_mode == 2u) ? 0x8000000000000000ULL : 0ULL;
         char* dst = target.data();
         size_t cap = target.size();
@@ -1543,31 +1298,20 @@ ErrorCode unescape_json_to_string_wide(
         const char* const safe16 = (end - start >= 16) ? (end - 16) : start;
         const char* const safe8  = (end - start >= 8)  ? (end - 8)  : start;
         for (;;) {
-            const char* const bs_ptr = p;
-            if (p + 1 >= end) [[unlikely]] { out_err_off = static_cast<size_t>(end - base); return ErrorCode::UnclosedQuote; }
-            ++p;
-            const uint8_t esc = static_cast<uint8_t>(*p++);
+            const char* const bs_ptr = p++;
             if (wpos + 4u > cap) [[unlikely]] {
                 target.resize(cap + 128u);
                 dst = target.data();
                 cap = target.size();
             }
-            const char simple = escape::detail::kStandardBackslashLut[esc];
-            if (simple != 0) [[likely]] {
-                dst[wpos++] = simple;
-            } else if (esc == 'u') {
-                char* up = dst + wpos;
-                size_t rel = 0;
-                if (!escape::detail::decode_u16_escape(p, static_cast<size_t>(end - p), rel, up)) [[unlikely]] {
-                    out_err_off = static_cast<size_t>(bs_ptr - base);
-                    return ErrorCode::InvalidEscape;
-                }
-                p += rel;
-                wpos = static_cast<size_t>(up - dst);
-            } else [[unlikely]] {
-                out_err_off = static_cast<size_t>(bs_ptr - base);
-                return ErrorCode::InvalidEscape;
+            char* up = dst + wpos;
+            const auto st = escape::decode_backslash_step(p, end, escape::kEscapeStrict, up);
+            if (st != escape::EscapeStep::Ok) [[unlikely]] {
+                out_err_off = static_cast<size_t>((st == escape::EscapeStep::Unclosed ? end : bs_ptr) - base);
+                return st == escape::EscapeStep::Unclosed ? ErrorCode::UnclosedQuote : ErrorCode::InvalidEscape;
             }
+            wpos = static_cast<size_t>(up - dst);
+
             while (p <= safe16 && wpos + 16u <= cap) {
                 const uint64_t w0 = flexser::detail::load_u64_le(p);
                 const uint64_t w1 = flexser::detail::load_u64_le(p + 8u);
@@ -1603,14 +1347,7 @@ ErrorCode unescape_json_to_string_wide(
                 if (hit > 0u) {
                     if (validate_utf8) hi_post |= (w << ((8u - hit) * 8u));
                     if (wpos + hit > cap) [[unlikely]] { target.resize(cap + 128u); dst = target.data(); cap = target.size(); }
-                    if (hit >= 4u) {
-                        std::memcpy(dst + wpos, p, 4u);
-                        std::memcpy(dst + wpos + hit - 4u, p + hit - 4u, 4u);
-                    } else {
-                        dst[wpos] = p[0];
-                        if (hit > 1u) dst[wpos + 1u] = p[1];
-                        if (hit > 2u) dst[wpos + 2u] = p[2];
-                    }
+                    std::memcpy(dst + wpos, p, hit);
                     p += hit; wpos += hit;
                 }
                 goto inp_hit;
@@ -1619,16 +1356,13 @@ ErrorCode unescape_json_to_string_wide(
                 const uint8_t b = static_cast<uint8_t>(*p);
                 if (b == '"' || b == '\\' || b < 0x20u) goto inp_hit;
                 if (validate_utf8) hi_post |= (static_cast<uint64_t>(b) << 56);
-                if (wpos == cap) [[unlikely]] {
-                    target.resize(cap + 128u);
-                    dst = target.data();
-                    cap = target.size();
-                }
+                if (wpos == cap) [[unlikely]] { target.resize(cap + 128u); dst = target.data(); cap = target.size(); }
                 dst[wpos++] = static_cast<char>(b);
                 ++p;
             }
             out_err_off = static_cast<size_t>(end - base);
             return ErrorCode::UnclosedQuote;
+
         inp_hit:
             if (static_cast<uint8_t>(*p) < 0x20u) [[unlikely]] {
                 out_err_off = static_cast<size_t>(p - base);
@@ -1638,8 +1372,8 @@ ErrorCode unescape_json_to_string_wide(
             if (validate_utf8 && (hi_post & 0x8080808080808080ULL) != 0ULL) {
                 if (!simd::is_valid_utf8_l1(dst, wpos)) [[unlikely]] {
                     uint32_t dummy = 0; const char* od = nullptr; size_t ol = 0; bool esc_f = false;
-                    return scan_or_unescape_json_wide(start, first_bs, end, true, false, false,
-                                                      nullptr, nullptr, dummy, od, ol, esc_f, out_after_quote, out_err_off, base);
+                    return scan_or_unescape_quoted_wide(start, first_bs, end, '"', escape::kEscapeStrict, true, false, false,
+                                                        nullptr, nullptr, dummy, od, ol, esc_f, out_after_quote, out_err_off, base);
                 }
             }
             if (wpos != cap) [[unlikely]] target.resize(wpos);
@@ -1648,116 +1382,13 @@ ErrorCode unescape_json_to_string_wide(
         }
     }
 
-    char sbuf[2048];
-    if (prefix_len >= 1920u) [[unlikely]] {
-        uint32_t dummy = 0; const char* od = nullptr; size_t ol = 0; bool esc = false;
-        return scan_or_unescape_json_wide(start, first_bs, end, validate_utf8, validate_utf8, true,
-                                          nullptr, &target, dummy, od, ol, esc, out_after_quote, out_err_off, base);
-    }
-    if (prefix_len > 0u) std::memcpy(sbuf, start, prefix_len);
-    size_t wpos = prefix_len;
-    const char* p = first_bs;
-    const char* const safe16 = (end - start >= 16) ? (end - 16) : start;
-    const char* const safe8  = (end - start >= 8)  ? (end - 8)  : start;
-
-    for (;;) {
-        const char* const bs_ptr = p;
-        if (p + 1 >= end) [[unlikely]] { out_err_off = static_cast<size_t>(end - base); return ErrorCode::UnclosedQuote; }
-        ++p;
-        const uint8_t esc = static_cast<uint8_t>(*p++);
-        if (wpos >= 1980u) [[unlikely]] {
-            uint32_t dummy = 0; const char* od = nullptr; size_t ol = 0; bool esc_f = false;
-            return scan_or_unescape_json_wide(start, first_bs, end, validate_utf8, validate_utf8, true,
-                                              nullptr, &target, dummy, od, ol, esc_f, out_after_quote, out_err_off, base);
-        }
-        const char simple = escape::detail::kStandardBackslashLut[esc];
-        if (simple != 0) [[likely]] {
-            sbuf[wpos++] = simple;
-        } else if (esc == 'u') {
-            char* up = sbuf + wpos;
-            size_t rel = 0;
-            if (!escape::detail::decode_u16_escape(p, static_cast<size_t>(end - p), rel, up)) [[unlikely]] {
-                out_err_off = static_cast<size_t>(bs_ptr - base);
-                return ErrorCode::InvalidEscape;
-            }
-            p += rel;
-            wpos = static_cast<size_t>(up - sbuf);
-        } else [[unlikely]] {
-            out_err_off = static_cast<size_t>(bs_ptr - base);
-            return ErrorCode::InvalidEscape;
-        }
-
-        const char* const seg_start = p;
-        uint64_t seg_hi = 0ULL;
-        while (p <= safe16 && wpos <= 2016u) {
-            const uint64_t w0 = flexser::detail::load_u64_le(p);
-            const uint64_t w1 = flexser::detail::load_u64_le(p + 8u);
-            std::memcpy(sbuf + wpos, &w0, 8u);
-            std::memcpy(sbuf + wpos + 8u, &w1, 8u);
-            const uint64_t m0 = simd::quote_bs_ctrl_mask_u64<'"'>(w0);
-            if (m0 != 0ULL) {
-                const size_t hit = static_cast<size_t>(std::countr_zero(m0) >> 3);
-                if (validate_utf8 && hit > 0u) seg_hi |= (w0 << ((8u - hit) * 8u));
-                p += hit; wpos += hit;
-                goto seg_hit;
-            }
-            if (validate_utf8) seg_hi |= w0;
-            const uint64_t m1 = simd::quote_bs_ctrl_mask_u64<'"'>(w1);
-            if (m1 != 0ULL) {
-                const size_t hit = static_cast<size_t>(std::countr_zero(m1) >> 3);
-                if (validate_utf8 && hit > 0u) seg_hi |= (w1 << ((8u - hit) * 8u));
-                p += 8u + hit; wpos += 8u + hit;
-                goto seg_hit;
-            }
-            if (validate_utf8) seg_hi |= w1;
-            p += 16u; wpos += 16u;
-        }
-        while (p <= safe8 && wpos <= 2032u) {
-            const uint64_t w = flexser::detail::load_u64_le(p);
-            std::memcpy(sbuf + wpos, &w, 8u);
-            const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
-            if (m == 0ULL) [[likely]] { if (validate_utf8) seg_hi |= w; p += 8u; wpos += 8u; continue; }
-            const size_t hit = static_cast<size_t>(std::countr_zero(m) >> 3);
-            if (validate_utf8 && hit > 0u) seg_hi |= (w << ((8u - hit) * 8u));
-            p += hit; wpos += hit;
-            goto seg_hit;
-        }
-        while (p < end && wpos < 2040u) {
-            const uint8_t b = static_cast<uint8_t>(*p);
-            if (b == '"' || b == '\\' || b < 0x20u) goto seg_hit;
-            if (validate_utf8) seg_hi |= (static_cast<uint64_t>(b) << 56);
-            sbuf[wpos++] = static_cast<char>(b);
-            ++p;
-        }
-        if (wpos >= 2040u) [[unlikely]] {
-            uint32_t dummy = 0; const char* od = nullptr; size_t ol = 0; bool esc_f = false;
-            return scan_or_unescape_json_wide(start, first_bs, end, validate_utf8, validate_utf8, true,
-                                              nullptr, &target, dummy, od, ol, esc_f, out_after_quote, out_err_off, base);
-        }
-        out_err_off = static_cast<size_t>(end - base);
-        return ErrorCode::UnclosedQuote;
-
-    seg_hit:
-        if (static_cast<uint8_t>(*p) < 0x20u) [[unlikely]] {
-            out_err_off = static_cast<size_t>(p - base);
-            return ErrorCode::InvalidSyntax;
-        }
-        if (validate_utf8 && (seg_hi & 0x8080808080808080ULL) != 0ULL) {
-            const char* u = seg_start;
-            while (u < p) {
-                while (p - u >= 8 && (flexser::detail::load_u64_le(u) & 0x8080808080808080ULL) == 0ULL) u += 8u;
-                while (u < p && static_cast<uint8_t>(*u) < 0x80u) ++u;
-                if (!simd::step_utf8_run(u, p)) [[unlikely]] {
-                    out_err_off = static_cast<size_t>(u - base);
-                    return ErrorCode::InvalidUtf8;
-                }
-            }
-        }
-        if (*p == '\\') continue;
-        target.assign(sbuf, wpos);
-        out_after_quote = p + 1u;
-        return ErrorCode::Ok;
-    }
+    uint32_t dummy_aoff = 0;
+    const char* out_data = nullptr;
+    size_t out_len = 0;
+    bool escaped = false;
+    return scan_or_unescape_quoted_wide(
+        start, first_bs, end, quote_char, esc_flags, validate_utf8, (utf8_mode == 2u), true,
+        nullptr, &target, dummy_aoff, out_data, out_len, escaped, out_after_quote, out_err_off, base);
 }
 
 HWY_AFTER_NAMESPACE();

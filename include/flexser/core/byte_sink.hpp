@@ -188,7 +188,7 @@ public:
     FLEXSER_AINLINE void put_double_quoted(std::string_view sv) {
         ensure(sv.size() + 4u);
         *cur_++ = '"';
-        const size_t hit = simd::copy_json_escaped_fast(sv.data(), sv.size(), cur_);
+        const size_t hit = simd::copy_escaped_fast(sv.data(), sv.size(), cur_);
         cur_ += hit;
         if (hit == sv.size()) [[likely]] {
             *cur_++ = '"';

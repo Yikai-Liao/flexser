@@ -202,8 +202,7 @@ struct ConfigTextScan {
 [[nodiscard]] size_t find_byte2(const char* buf, size_t len, char c0, char c1) noexcept;
 [[nodiscard]] size_t find_byte4(const char* buf, size_t len, char c0, char c1, char c2, char c3) noexcept;
 [[nodiscard]] size_t ident_prefix(std::string_view text) noexcept;
-[[nodiscard]] size_t scan_json_escaped_len_wide(const char* buf, size_t len) noexcept;
-[[nodiscard]] size_t scan_json_escaped_copy_wide(const char* buf, size_t len, char* out) noexcept;
+[[nodiscard]] size_t scan_escaped_copy_wide(const char* buf, size_t len, char* out) noexcept;
 [[nodiscard]] ConfigTextScan scan_config_text(std::string_view sv, bool allow_brackets) noexcept;
 
 // Inline 32-byte SWAR delimiter finder (`0` `<hwy/highway.h>` inclusion, ~2 cycles on `<32B` lines!)
@@ -232,11 +231,11 @@ struct ConfigTextScan {
 }
 
 // Inline SWAR `<16B` fast path + compiled 64B Highway fallback (`0` `<hwy/highway.h>` inclusion!)
-[[nodiscard]] FLEXSER_AINLINE size_t copy_json_escaped_fast(const char* buf, size_t len, char* out) noexcept {
+[[nodiscard]] FLEXSER_AINLINE size_t copy_escaped_fast(const char* buf, size_t len, char* out) noexcept {
     if (len < 16u) [[likely]] {
         return scan_short_tail<true, 0x20u, uint8_t('"'), uint8_t('\\')>(buf, len, out);
     }
-    return scan_json_escaped_copy_wide(buf, len, out);
+    return scan_escaped_copy_wide(buf, len, out);
 }
 
 [[nodiscard]] constexpr bool is_ident_char(char c) noexcept {
@@ -257,6 +256,37 @@ struct ConfigTextScan {
 
 [[nodiscard]] FLEXSER_AINLINE bool fast_eq(std::string_view a, std::string_view b) noexcept {
     return flexser::detail::fast_eq(a, b);
+}
+
+
+[[nodiscard]] FLEXSER_AINLINE size_t find_byte4_fast(
+    const char* buf, size_t len, char c0, char c1, char c2, char c3) noexcept {
+    constexpr uint64_t kOne = 0x0101010101010101ULL;
+    constexpr uint64_t kHi  = 0x8080808080808080ULL;
+    const uint64_t b0 = kOne * static_cast<uint8_t>(c0);
+    const uint64_t b1 = kOne * static_cast<uint8_t>(c1);
+    const uint64_t b2 = kOne * static_cast<uint8_t>(c2);
+    const uint64_t b3 = kOne * static_cast<uint8_t>(c3);
+    size_t off = 0;
+    while (off + 8u <= len && off < 32u) {
+        uint64_t w = 0;
+        std::memcpy(&w, buf + off, 8u);
+        const uint64_t x0 = w ^ b0, x1 = w ^ b1, x2 = w ^ b2, x3 = w ^ b3;
+        const uint64_t m = (((x0 - kOne) & ~x0) | ((x1 - kOne) & ~x1) |
+                            ((x2 - kOne) & ~x2) | ((x3 - kOne) & ~x3)) & kHi;
+        if (m != 0ULL) [[likely]] {
+            return off + static_cast<size_t>(std::countr_zero(m) >> 3);
+        }
+        off += 8u;
+    }
+    if (len <= 32u) {
+        for (; off < len; ++off) {
+            const char c = buf[off];
+            if (c == c0 || c == c1 || c == c2 || c == c3) return off;
+        }
+        return len;
+    }
+    return 32u + find_byte4(buf + 32u, len - 32u, c0, c1, c2, c3);
 }
 
 } // namespace flexser::simd

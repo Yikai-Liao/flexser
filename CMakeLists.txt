@@ -35,11 +35,10 @@ endfunction()
 
 add_library(flexser STATIC
     src/core/core_runtime.cpp
-    src/formats/json.cpp
+    src/core/brace_runtime.cpp
     src/formats/toml.cpp
     src/formats/yaml.cpp
-    src/formats/config.cpp
-    src/formats/csv_simd.cpp
+    src/core/line_runtime.cpp
     src/xml/xml.cpp
     src/xml/xpath.cpp
 )

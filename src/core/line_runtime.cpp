@@ -1,13 +1,10 @@
 // Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
-#include <flexser/formats/cfg_writers.hpp>
-#include <flexser/formats/env.hpp>
-#include <flexser/formats/ini.hpp>
+#include <flexser/core/line_engine.hpp>
 #include <flexser/core/escape.hpp>
 #include <flexser/core/simd_scan.hpp>
 #include <flexser/core/utf8_dfa.hpp>
 
-namespace flexser::ini {
-namespace detail {
+namespace flexser::core::line_detail {
 
 namespace {
 [[nodiscard]] Result<core::StagingToken> resolve_ini_key(
@@ -25,7 +22,7 @@ namespace {
 }
 } // namespace
 
-Result<void> build_ini_tree(
+Result<void> build_ini_staging_tree(
     std::string_view sv, size_t bom_off, core::CoreStagingTree& tree, bool validate_utf8) {
     const char* const base = sv.data();
     uint32_t cur_sec = 0u;
@@ -140,9 +137,7 @@ Result<void> build_ini_tree(
     return {};
 }
 
-} // namespace detail
-
-Result<void> parse_into(Document& doc, std::string_view raw_input, bool validate_utf8) {
+Result<void> parse_ini_dom_compiled(Document& doc, std::string_view raw_input, bool validate_utf8) {
     Error size_err{};
     if (!TapeBuilder::check_input_size(raw_input.size(), size_err)) return size_err;
     std::string_view sv = raw_input;
@@ -150,16 +145,10 @@ Result<void> parse_into(Document& doc, std::string_view raw_input, bool validate
     TapeBuilder tb(doc, Format::Ini, sv.data(), sv.size(), (sv.size() / 24u) + 32u);
     auto& scratch = core::CoreStagingTree::tls_scratch();
     core::CoreStagingTree tree(sv, tb.arena(), scratch, NodeKind::Object);
-    auto r = detail::build_ini_tree(sv, bom, tree, validate_utf8);
+    auto r = build_ini_staging_tree(sv, bom, tree, validate_utf8);
     if (r) tree.emit_tape(tb, 0u);
     scratch.trim_if_huge();
     return r;
 }
 
-std::string write_string(const Document& doc) {
-    flexser::detail::ByteSink sink(doc.raw_input().size() + 64u);
-    flexser::detail::cfg::write_dom_ini(sink, doc.root(), "");
-    return sink.to_string();
-}
-
-} // namespace flexser::ini
+} // namespace flexser::core::line_detail

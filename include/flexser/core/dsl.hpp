@@ -2,21 +2,15 @@
 #pragma once
 
 // ============================================================================
-// core/dsl.hpp — Lexy-Inspired Composable Deterministic Cursors & Lexical Rules
+// core/dsl.hpp — Composable Cursors & Policy-Parameterized Lexical Primitives
 // ----------------------------------------------------------------------------
-// Separates input scanning (`TextCursor`, `ByteCursor`, literal framing,
-// quoted-string scanning, and single-pass numeric lexing) from semantic value
-// sinks (`ScopedValueSink` in `core/dialect.hpp`).
-//
-// Zero `<hwy/highway.h>` inclusion in public headers:
-//   - Common cases (`< 64B` safe-zone literals, `<= 32B` clean strings,
-//     `< 16B` whitespace, SWAR digit runs, Clinger IEEE floats) execute inline
-//     in integer/FP registers.
-//   - Wide buffers (`>= 32B` strings, escapes, non-ASCII UTF-8 validation,
-//     deep indentation blocks) tail-call compiled 64B Highway kernels in
-//     `libflexser` (`src/core/core_runtime.cpp`).
+// Single authority for text/binary cursors, trivia/comment skipping, SWAR +
+// Highway quoted-string scanning/unescaping, and SWAR + Clinger/Eisel-Lemire
+// numeric lexing across all dialects. Contains zero `<hwy/highway.h>` headers
+// and zero format-specific special cases.
 // ============================================================================
 
+#include "escape.hpp"
 #include "macros.hpp"
 #include "numbers.hpp"
 #include "result.hpp"
@@ -28,6 +22,7 @@
 #include <array>
 #include <bit>
 #include <cfloat>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -62,39 +57,11 @@ struct NumberToken {
     NodeKind kind = NodeKind::Int;
 };
 
-namespace detail {
+// ============================================================================
+// 1. Declarative Lexical Policy Specifications (`TriviaSpec`, `QuoteSpec`, `NumSpec`)
+// ============================================================================
 
-const char* skip_ascii_ws_wide(const char* cur, const char* end) noexcept;
-
-// Scans from `cur` to closing `"`:
-//   - If clean unescaped string (including UTF-8!): sets `out_has_escape = false`,
-//     `out_close_quote` to `"`, validates UTF-8 when `validate_utf8`, returns `Ok`.
-//   - If `\` escape encountered: finds BOTH `out_first_bs` AND `out_close_quote` so
-//     `max_decoded_len = out_close_quote - start` is tight (`<= actual raw length`, NEVER remaining doc!).
-[[nodiscard]] ErrorCode scan_json_quoted_wide(
-    const char* start, const char* cur, const char* end, bool validate_utf8,
-    const char*& out_close_quote, const char*& out_first_bs, bool& out_has_escape,
-    size_t& out_err_off, const char* base) noexcept;
-
-// Single-pass 16B/64B SIMD copy + RFC 8259 backslash/surrogate unescape over bounded
-// `[start .. close_quote)` starting at `first_bs`. If `dst == nullptr`, validates in place.
-[[nodiscard]] ErrorCode unescape_json_bounded_wide(
-    const char* start, const char* first_bs, const char* close_quote,
-    bool validate_utf8, char* dst, size_t& out_written, size_t& out_err_off, const char* base) noexcept;
-
-[[nodiscard]] ErrorCode unescape_json_to_string_wide(
-    const char* start, const char* first_bs, const char* end,
-    uint8_t utf8_mode, bool prefix_already_copied, std::string& target, const char*& out_after_quote,
-    size_t& out_err_off, const char* base) noexcept;
-
-[[nodiscard]] ErrorCode scan_or_unescape_json_wide(
-    const char* start, const char* cur, const char* end,
-    bool validate_utf8, bool prefix_has_hi, bool need_output,
-    StringArena* opt_arena, std::string* opt_target_str, uint32_t& out_arena_off,
-    const char*& out_data, size_t& out_len, bool& out_escaped,
-    const char*& out_after_quote, size_t& out_err_off, const char* base) noexcept;
-
-inline constexpr std::array<uint8_t, 256> kJsonStopLut = []() consteval {
+[[nodiscard]] consteval std::array<uint8_t, 256> make_stop_lut(std::string_view extra = {}) noexcept {
     std::array<uint8_t, 256> t{};
     t[uint8_t(' ')]  = 1u;
     t[uint8_t('\t')] = 1u;
@@ -103,10 +70,61 @@ inline constexpr std::array<uint8_t, 256> kJsonStopLut = []() consteval {
     t[uint8_t(',')]  = 1u;
     t[uint8_t('}')]  = 1u;
     t[uint8_t(']')]  = 1u;
+    for (char c : extra) t[static_cast<uint8_t>(c)] = 1u;
     return t;
-}();
+}
 
-[[nodiscard]] constexpr bool is_json_ws(char c) noexcept {
+inline constexpr std::array<uint8_t, 256> kDefaultStopLut = make_stop_lut();
+
+struct TriviaSpec {
+    bool slash_line_comment = false;   // // ...
+    bool slash_block_comment = false;  // /* ... */
+    bool hash_comment = false;         // # ...
+    bool vtab_ff = false;              // \v, \f
+    bool unicode_ws = false;           // ECMA-262 Zs / LS / PS / BOM
+
+    [[nodiscard]] constexpr bool is_pure_ws4() const noexcept {
+        return !slash_line_comment && !slash_block_comment && !hash_comment && !vtab_ff && !unicode_ws;
+    }
+};
+
+inline constexpr TriviaSpec kStrictWsTrivia{};
+
+struct QuoteSpec {
+    bool allow_single_quote = false;
+    uint8_t escape_flags = escape::kEscapeStrict;
+};
+
+inline constexpr QuoteSpec kStrictQuoteSpec{false, escape::kEscapeStrict};
+
+struct NumSpec {
+    std::array<uint8_t, 256> stop_lut = kDefaultStopLut;
+    bool allow_plus = false;
+    bool allow_hex = false;
+    bool allow_leading_dot = false;
+    bool allow_trailing_dot = false;
+    bool allow_inf_nan = false;
+};
+
+inline constexpr NumSpec kStrictNumSpec{};
+
+namespace detail {
+
+[[nodiscard]] ErrorCode unescape_quoted_to_string_wide(
+    const char* start, const char* first_bs, const char* end,
+    char quote_char, uint8_t esc_flags,
+    uint8_t utf8_mode, bool prefix_already_copied, std::string& target, const char*& out_after_quote,
+    size_t& out_err_off, const char* base) noexcept;
+
+[[nodiscard]] ErrorCode scan_or_unescape_quoted_wide(
+    const char* start, const char* cur, const char* end,
+    char quote_char, uint8_t esc_flags,
+    bool validate_utf8, bool prefix_has_hi, bool need_output,
+    StringArena* opt_arena, std::string* opt_target_str, uint32_t& out_arena_off,
+    const char*& out_data, size_t& out_len, bool& out_escaped,
+    const char*& out_after_quote, size_t& out_err_off, const char* base) noexcept;
+
+[[nodiscard]] constexpr bool is_ws4(char c) noexcept {
     return c == ' ' || c == '\n' || c == '\r' || c == '\t';
 }
 
@@ -144,7 +162,7 @@ template <size_t Len>
 } // namespace detail
 
 // ============================================================================
-// 1. `TextCursor` — Safe-Zone Branchless SWAR + Highway Escape-Hatch Cursor
+// 2. `TextCursor` — Safe-Zone Branchless SWAR + Highway Escape-Hatch Cursor
 // ============================================================================
 
 class TextCursor {
@@ -221,10 +239,11 @@ public:
         return false;
     }
 
-    FLEXSER_AINLINE void skip_json_ws() noexcept {
+    // Skips 4-char whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`) with 64-bit space-run SWAR.
+    FLEXSER_AINLINE void skip_ws() noexcept {
         if (cur_ < end_ && static_cast<uint8_t>(*cur_) > 0x20u) [[likely]] return;
         if (cur_ < safe_end_) {
-            if (!detail::is_json_ws(*cur_)) return;
+            if (!detail::is_ws4(*cur_)) return;
             ++cur_;
             if (static_cast<uint8_t>(*cur_) > 0x20u) return;
             while (cur_ < safe_end_ && flexser::detail::load_u64_le(cur_) == 0x2020202020202020ULL) {
@@ -233,10 +252,10 @@ public:
             if (cur_ < safe_end_ && flexser::detail::load_u32_le(cur_) == 0x20202020u) {
                 cur_ += 4u;
             }
-            while (cur_ < end_ && detail::is_json_ws(*cur_)) ++cur_;
+            while (cur_ < end_ && detail::is_ws4(*cur_)) ++cur_;
             return;
         }
-        while (cur_ < end_ && detail::is_json_ws(*cur_)) ++cur_;
+        while (cur_ < end_ && detail::is_ws4(*cur_)) ++cur_;
     }
 
     FLEXSER_AINLINE void skip_ascii_ws() noexcept {
@@ -342,7 +361,7 @@ private:
 };
 
 // ============================================================================
-// 2. `ByteCursor` — Bounds-Checked Unaligned Big/Little-Endian Binary Cursor
+// 3. `ByteCursor` — Bounds-Checked Unaligned Big/Little-Endian Binary Cursor
 // ============================================================================
 
 class ByteCursor {
@@ -366,6 +385,7 @@ public:
     [[nodiscard]] FLEXSER_AINLINE size_t offset() const noexcept { return static_cast<size_t>(cur_ - base_); }
     [[nodiscard]] FLEXSER_AINLINE const uint8_t* base_ptr() const noexcept { return base_; }
     [[nodiscard]] FLEXSER_AINLINE const uint8_t* raw_ptr() const noexcept { return cur_; }
+    [[nodiscard]] FLEXSER_AINLINE const uint8_t* safe_end_ptr() const noexcept { return safe_end_; }
     [[nodiscard]] FLEXSER_AINLINE const uint8_t* end_ptr() const noexcept { return end_; }
     [[nodiscard]] FLEXSER_AINLINE size_t total_size() const noexcept { return static_cast<size_t>(end_ - base_); }
     FLEXSER_AINLINE void set_raw_ptr(const uint8_t* p) noexcept { cur_ = p; }
@@ -603,7 +623,6 @@ private:
     uint32_t depth_rem_ = 512;
 };
 
-// Pure IEEE 754 binary16 <-> binary64 & Unicode UTF-16BE / codepoint helpers
 [[nodiscard]] inline double decode_ieee_f16(uint16_t h) noexcept {
     const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
     const uint32_t exp  = (h >> 10u) & 0x1Fu;
@@ -626,26 +645,6 @@ private:
     return static_cast<double>(std::bit_cast<float>(f32));
 }
 
-[[nodiscard]] inline bool append_utf8_codepoint(std::string& out, uint32_t cp) noexcept {
-    if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
-    if (cp <= 0x7Fu) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FFu) {
-        out.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else if (cp <= 0xFFFFu) {
-        out.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    } else {
-        out.push_back(static_cast<char>(0xF0u | (cp >> 18u)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
-        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-    }
-    return true;
-}
-
 [[nodiscard]] inline bool decode_utf16be_to_utf8(std::span<const uint8_t> raw, std::string& out) noexcept {
     if ((raw.size() & 1u) != 0u) return false;
     out.clear();
@@ -658,22 +657,132 @@ private:
             if (lo < 0xDC00u || lo > 0xDFFFu) return false;
             i += 2u;
             const uint32_t cp = 0x10000u + (((u - 0xD800u) << 10u) | (lo - 0xDC00u));
-            if (!append_utf8_codepoint(out, cp)) return false;
+            if (!escape::append_utf8(out, cp)) return false;
         } else if (u >= 0xDC00u && u <= 0xDFFFu) {
             return false;
         } else {
-            if (!append_utf8_codepoint(out, u)) return false;
+            if (!escape::append_utf8(out, u)) return false;
         }
     }
     return true;
 }
 
 // ============================================================================
-// 3. Composable `dsl::` Lexical Rules Over Polymorphic `Sink`
+// 4. Policy-Parameterized Trivia, Quoted-String & Numeric Primitives
 // ============================================================================
 
-template <typename Sink>
-[[nodiscard]] __attribute__((noinline)) bool scan_json_quoted_cold(
+template <TriviaSpec Spec = kStrictWsTrivia>
+[[nodiscard]] FLEXSER_AINLINE bool skip_trivia(
+    TextCursor& cur, Error& err, bool* out_saw_nl = nullptr) noexcept {
+    if constexpr (Spec.is_pure_ws4()) {
+        cur.skip_ws();
+        return true;
+    } else {
+        while (!cur.eof()) {
+            const uint8_t b = static_cast<uint8_t>(cur.peek_unchecked());
+            if (b == ' ' || b == '\t' || b == '\r') {
+                cur.advance();
+                continue;
+            }
+            if (b == '\n') {
+                if (out_saw_nl) *out_saw_nl = true;
+                cur.advance();
+                continue;
+            }
+            if constexpr (Spec.vtab_ff) {
+                if (b == '\v' || b == '\f') {
+                    cur.advance();
+                    continue;
+                }
+            }
+            if constexpr (Spec.hash_comment) {
+                if (b == '#') {
+                    cur.advance();
+                    const size_t nl = cur.find_delim('\n');
+                    cur.advance(nl);
+                    continue;
+                }
+            }
+            if constexpr (Spec.slash_line_comment || Spec.slash_block_comment) {
+                if (b == '/' && cur.remaining() >= 2u) {
+                    const char n1 = cur.ptr()[1];
+                    if constexpr (Spec.slash_line_comment) {
+                        if (n1 == '/') {
+                            cur.advance(2u);
+                            while (!cur.eof()) {
+                                const char c = cur.peek_unchecked();
+                                if (c == '\n' || c == '\r') break;
+                                if constexpr (Spec.unicode_ws) {
+                                    if (static_cast<uint8_t>(c) == 0xE2u && cur.remaining() >= 3u &&
+                                        static_cast<uint8_t>(cur.ptr()[1]) == 0x80u &&
+                                        (static_cast<uint8_t>(cur.ptr()[2]) == 0xA8u ||
+                                         static_cast<uint8_t>(cur.ptr()[2]) == 0xA9u)) {
+                                        break;
+                                    }
+                                }
+                                cur.advance();
+                            }
+                            continue;
+                        }
+                    }
+                    if constexpr (Spec.slash_block_comment) {
+                        if (n1 == '*') {
+                            const size_t open_off = cur.offset();
+                            cur.advance(2u);
+                            bool closed = false;
+                            while (cur.remaining() >= 2u) {
+                                const char c0 = cur.ptr()[0];
+                                if (out_saw_nl && c0 == '\n') *out_saw_nl = true;
+                                if (c0 == '*' && cur.ptr()[1] == '/') {
+                                    cur.advance(2u);
+                                    closed = true;
+                                    break;
+                                }
+                                cur.advance();
+                            }
+                            if (!closed) [[unlikely]] {
+                                err = Error{ErrorCode::UnclosedComment, open_off, "unterminated block comment"};
+                                return false;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            if constexpr (Spec.unicode_ws) {
+                if (b == 0xC2u && cur.remaining() >= 2u && static_cast<uint8_t>(cur.ptr()[1]) == 0xA0u) {
+                    cur.advance(2u);
+                    continue;
+                }
+                if (b == 0xE2u && cur.remaining() >= 3u) {
+                    const uint8_t b1 = static_cast<uint8_t>(cur.ptr()[1]);
+                    const uint8_t b2 = static_cast<uint8_t>(cur.ptr()[2]);
+                    if ((b1 == 0x80u && ((b2 >= 0x80u && b2 <= 0x8Au) || b2 == 0xA8u || b2 == 0xA9u || b2 == 0xAFu)) ||
+                        (b1 == 0x81u && b2 == 0x9Fu)) {
+                        if (out_saw_nl && b1 == 0x80u && (b2 == 0xA8u || b2 == 0xA9u)) *out_saw_nl = true;
+                        cur.advance(3u);
+                        continue;
+                    }
+                }
+                if (b == 0xE3u && cur.remaining() >= 3u &&
+                    static_cast<uint8_t>(cur.ptr()[1]) == 0x80u && static_cast<uint8_t>(cur.ptr()[2]) == 0x80u) {
+                    cur.advance(3u);
+                    continue;
+                }
+                if (b == 0xEFu && cur.remaining() >= 3u &&
+                    static_cast<uint8_t>(cur.ptr()[1]) == 0xBBu && static_cast<uint8_t>(cur.ptr()[2]) == 0xBFu) {
+                    cur.advance(3u);
+                    continue;
+                }
+            }
+            break;
+        }
+        return true;
+    }
+}
+
+template <QuoteSpec Spec, char QuoteChar, typename Sink>
+[[nodiscard]] __attribute__((noinline)) bool scan_quoted_cold(
     TextCursor& cur, Sink& sink, const char* start, const char* resume, size_t start_raw_off, bool prefix_hi, Error& err) {
     constexpr bool kNeedBytes = !requires(const Sink&) { typename Sink::is_validate_sink_tag; };
     std::string* direct_str = nullptr;
@@ -686,13 +795,13 @@ template <typename Sink>
     bool escaped = false;
     const char* after_q = nullptr;
     size_t eoff = 0;
-    const ErrorCode ec = detail::scan_or_unescape_json_wide(
-        start, resume, cur.end_ptr(), cur.validate_utf8(),
-        prefix_hi, kNeedBytes,
+    const ErrorCode ec = detail::scan_or_unescape_quoted_wide(
+        start, resume, cur.end_ptr(), QuoteChar, Spec.escape_flags,
+        cur.validate_utf8(), prefix_hi, kNeedBytes,
         nullptr, direct_str, dummy_aoff,
         out_data, out_len, escaped, after_q, eoff, cur.base_ptr());
     if (ec != ErrorCode::Ok) [[unlikely]] {
-        err = Error{ec, cur.bom_offset() + eoff, "invalid JSON string"};
+        err = Error{ec, cur.bom_offset() + eoff, "invalid quoted string"};
         return false;
     }
     cur.set_ptr(after_q);
@@ -704,8 +813,9 @@ template <typename Sink>
         err);
 }
 
-template <typename Sink>
-[[nodiscard]] FLEXSER_AINLINE bool scan_json_quoted(TextCursor& cur, Sink& sink, Error& err) {
+// Cursor points right AFTER opening `QuoteChar`.
+template <QuoteSpec Spec = kStrictQuoteSpec, char QuoteChar = '"', typename Sink>
+[[nodiscard]] FLEXSER_AINLINE bool scan_quoted(TextCursor& cur, Sink& sink, Error& err) {
     const char* const start = cur.ptr();
     const size_t start_raw_off = cur.raw_offset();
     const char* const safe_end = cur.safe_end_ptr();
@@ -719,7 +829,7 @@ template <typename Sink>
                 for (size_t off = 0; off < 64u; off += 8u) {
                     const uint64_t w = flexser::detail::load_u64_le(start + off);
                     std::memcpy(dst + off, &w, 8u);
-                    const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
+                    const uint64_t m = simd::quote_bs_ctrl_mask_u64<static_cast<uint8_t>(QuoteChar)>(w);
                     if (m == 0ULL) [[likely]] {
                         if (chk_u8) hi_acc |= w;
                         continue;
@@ -728,10 +838,10 @@ template <typename Sink>
                     if (chk_u8 && in_w > 0u) hi_acc |= (w << ((8u - in_w) * 8u));
                     const size_t hit = off + in_w;
                     const char ch = start[hit];
-                    if (ch == '"') [[likely]] {
+                    if (ch == QuoteChar) [[likely]] {
                         if (chk_u8 && (hi_acc & 0x8080808080808080ULL) != 0ULL) {
                             if (!simd::is_valid_utf8_l1(dst, hit)) [[unlikely]] {
-                                return scan_json_quoted_cold(cur, sink, start, start, start_raw_off, true, err);
+                                return scan_quoted_cold<Spec, QuoteChar>(cur, sink, start, start, start_raw_off, true, err);
                             }
                         }
                         if (dstr->size() != hit) [[unlikely]] dstr->resize(hit);
@@ -739,28 +849,34 @@ template <typename Sink>
                         return true;
                     }
                     if (static_cast<uint8_t>(ch) < 0x20u) [[unlikely]] {
+                        if (escape::is_allowed_raw_ctrl(static_cast<uint8_t>(ch), Spec.escape_flags)) {
+                            return scan_quoted_cold<Spec, QuoteChar>(cur, sink, start, start + hit, start_raw_off,
+                                                                     (hi_acc & 0x8080808080808080ULL) != 0ULL, err);
+                        }
                         err = Error{ErrorCode::InvalidSyntax, cur.bom_offset() + start_raw_off + hit,
-                                    "unescaped ASCII control character inside JSON string"};
+                                    "unescaped control character inside string"};
                         return false;
                     }
                     const uint8_t umode = !chk_u8 ? 0u : (((hi_acc & 0x8080808080808080ULL) != 0ULL) ? 2u : 1u);
                     const char* after_q = nullptr;
                     size_t eoff = 0;
-                    const ErrorCode ec = detail::unescape_json_to_string_wide(
-                        start, start + hit, cur.end_ptr(), umode, true, *dstr, after_q, eoff, cur.base_ptr());
+                    const ErrorCode ec = detail::unescape_quoted_to_string_wide(
+                        start, start + hit, cur.end_ptr(), QuoteChar, Spec.escape_flags,
+                        umode, true, *dstr, after_q, eoff, cur.base_ptr());
                     if (ec != ErrorCode::Ok) [[unlikely]] {
-                        err = Error{ec, cur.bom_offset() + eoff, "invalid JSON string"};
+                        err = Error{ec, cur.bom_offset() + eoff, "invalid quoted string"};
                         return false;
                     }
                     cur.set_ptr(after_q);
                     return true;
                 }
-                return scan_json_quoted_cold(cur, sink, start, start + 64u, start_raw_off, (hi_acc & 0x8080808080808080ULL) != 0ULL, err);
+                return scan_quoted_cold<Spec, QuoteChar>(
+                    cur, sink, start, start + 64u, start_raw_off, (hi_acc & 0x8080808080808080ULL) != 0ULL, err);
             }
         }
         for (size_t off = 0; off < 64u; off += 8u) {
             const uint64_t w = flexser::detail::load_u64_le(start + off);
-            const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
+            const uint64_t m = simd::quote_bs_ctrl_mask_u64<static_cast<uint8_t>(QuoteChar)>(w);
             if (m == 0ULL) [[likely]] {
                 if (chk_u8) hi_acc |= w;
                 continue;
@@ -769,10 +885,10 @@ template <typename Sink>
             if (chk_u8 && in_w > 0u) hi_acc |= (w << ((8u - in_w) * 8u));
             const size_t hit = off + in_w;
             const char ch = start[hit];
-            if (ch == '"') [[likely]] {
+            if (ch == QuoteChar) [[likely]] {
                 if (chk_u8 && (hi_acc & 0x8080808080808080ULL) != 0ULL) {
                     if (!simd::is_valid_utf8_l1(start, hit)) [[unlikely]] {
-                        return scan_json_quoted_cold(cur, sink, start, start, start_raw_off, true, err);
+                        return scan_quoted_cold<Spec, QuoteChar>(cur, sink, start, start, start_raw_off, true, err);
                     }
                 }
                 cur.set_ptr(start + hit + 1u);
@@ -785,8 +901,12 @@ template <typename Sink>
                 }
             }
             if (static_cast<uint8_t>(ch) < 0x20u) [[unlikely]] {
+                if (escape::is_allowed_raw_ctrl(static_cast<uint8_t>(ch), Spec.escape_flags)) {
+                    return scan_quoted_cold<Spec, QuoteChar>(cur, sink, start, start + hit, start_raw_off,
+                                                             (hi_acc & 0x8080808080808080ULL) != 0ULL, err);
+                }
                 err = Error{ErrorCode::InvalidSyntax, cur.bom_offset() + start_raw_off + hit,
-                            "unescaped ASCII control character inside JSON string"};
+                            "unescaped control character inside string"};
                 return false;
             }
             if constexpr (requires { sink.direct_string_ptr(); }) {
@@ -794,52 +914,64 @@ template <typename Sink>
                     const bool p_hi = (hi_acc & 0x8080808080808080ULL) != 0ULL;
                     if (dstr->size() < hit + 8u && chk_u8 && p_hi) {
                         if (!simd::is_valid_utf8_l1(start, hit)) [[unlikely]] {
-                            return scan_json_quoted_cold(cur, sink, start, start, start_raw_off, true, err);
+                            return scan_quoted_cold<Spec, QuoteChar>(cur, sink, start, start, start_raw_off, true, err);
                         }
                     }
                     const uint8_t umode = !chk_u8 ? 0u : (p_hi ? 2u : 1u);
                     const char* after_q = nullptr;
                     size_t eoff = 0;
-                    const ErrorCode ec = detail::unescape_json_to_string_wide(
-                        start, start + hit, cur.end_ptr(), umode, false, *dstr, after_q, eoff, cur.base_ptr());
+                    const ErrorCode ec = detail::unescape_quoted_to_string_wide(
+                        start, start + hit, cur.end_ptr(), QuoteChar, Spec.escape_flags,
+                        umode, false, *dstr, after_q, eoff, cur.base_ptr());
                     if (ec != ErrorCode::Ok) [[unlikely]] {
-                        err = Error{ec, cur.bom_offset() + eoff, "invalid JSON string"};
+                        err = Error{ec, cur.bom_offset() + eoff, "invalid quoted string"};
                         return false;
                     }
                     cur.set_ptr(after_q);
                     return true;
                 }
             }
-            return scan_json_quoted_cold(cur, sink, start, start + hit, start_raw_off, (hi_acc & 0x8080808080808080ULL) != 0ULL, err);
+            return scan_quoted_cold<Spec, QuoteChar>(
+                cur, sink, start, start + hit, start_raw_off, (hi_acc & 0x8080808080808080ULL) != 0ULL, err);
         }
-        return scan_json_quoted_cold(cur, sink, start, start + 64u, start_raw_off, (hi_acc & 0x8080808080808080ULL) != 0ULL, err);
+        return scan_quoted_cold<Spec, QuoteChar>(
+            cur, sink, start, start + 64u, start_raw_off, (hi_acc & 0x8080808080808080ULL) != 0ULL, err);
     }
-    return scan_json_quoted_cold(cur, sink, start, start, start_raw_off, false, err);
+    return scan_quoted_cold<Spec, QuoteChar>(cur, sink, start, start, start_raw_off, false, err);
 }
 
-[[nodiscard]] FLEXSER_AINLINE bool scan_safe_f64_fast(const char*& __restrict p, double& out_val) noexcept {
-    const bool neg = (*p == '-');
-    const char* q = p + neg;
-    const uint8_t d0 = static_cast<uint8_t>(*q - '0');
-    if (d0 > 9u) [[unlikely]] return false;
-    uint64_t mant = d0;
-    ++q;
-    if (d0 == 0u) {
-        if (static_cast<uint8_t>(*q - '0') <= 9u) [[unlikely]] return false;
+template <QuoteSpec Spec, typename Sink>
+[[nodiscard]] FLEXSER_AINLINE bool scan_quoted_with(TextCursor& cur, char quote, Sink& sink, Error& err) {
+    if constexpr (!Spec.allow_single_quote) {
+        return scan_quoted<Spec, '"'>(cur, sink, err);
     } else {
-        uint8_t d = static_cast<uint8_t>(*q - '0');
-        if (d <= 9u) {
-            mant = mant * 10ULL + d; ++q;
-            d = static_cast<uint8_t>(*q - '0');
-            if (d <= 9u) {
-                mant = mant * 10ULL + d; ++q;
-                d = static_cast<uint8_t>(*q - '0');
-                if (d <= 9u) {
-                    mant = mant * 10ULL + d; ++q;
-                    if (static_cast<uint8_t>(*q - '0') <= 9u) [[unlikely]] return false;
-                }
-            }
-        }
+        return (quote == '"') ? scan_quoted<Spec, '"'>(cur, sink, err)
+                              : scan_quoted<Spec, '\''>(cur, sink, err);
+    }
+}
+
+// Clinger 0-ULP binary64 fast path (`1..8` int digits + `0..8` frac digits, `ri + rf <= 15`).
+template <const auto& StopLut = kDefaultStopLut>
+[[nodiscard]] FLEXSER_AINLINE bool scan_safe_f64(const char*& __restrict p, double& out_val) noexcept {
+    const uint32_t neg = (*p == '-') ? 1u : 0u;
+    const char* q = p + neg;
+    constexpr uint64_t kZero = 0x3030303030303030ULL;
+    constexpr uint64_t kNine = 0x3939393939393939ULL;
+    constexpr uint64_t kHi   = 0x8080808080808080ULL;
+    uint64_t mant = 0;
+    size_t ri = 0;
+    if (*q == '0') {
+        ++q;
+        if (static_cast<uint8_t>(*q - '0') <= 9u) [[unlikely]] return false;
+        ri = 1u;
+    } else {
+        const uint64_t wi = flexser::detail::load_u64_le(q);
+        const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
+        if (noni == 0ULL) [[unlikely]] return false;
+        ri = static_cast<size_t>(std::countr_zero(noni) >> 3);
+        if (ri == 0u) [[unlikely]] return false;
+        mant = num::detail::swar_parse_1_to_8_digits_le(wi, ri);
+        q += ri;
     }
     static constexpr double kClingerDiv8[9] = {
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8
@@ -848,461 +980,351 @@ template <typename Sink>
     if (*q == '.') [[likely]] {
         ++q;
         const uint64_t wf = flexser::detail::load_u64_le(q);
-        constexpr uint64_t kZero = 0x3030303030303030ULL;
-        constexpr uint64_t kNine = 0x3939393939393939ULL;
-        const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & 0x8080808080808080ULL;
+        const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & kHi;
         if (nonf == 0ULL) [[unlikely]] return false;
         rf = static_cast<size_t>(std::countr_zero(nonf) >> 3);
-        if (rf == 0u) [[unlikely]] return false;
+        if (rf == 0u || ri + rf > 15u) [[unlikely]] return false;
         mant = mant * num::detail::kPow10U64_8[rf] + num::detail::swar_parse_1_to_8_digits_le(wf, rf);
         q += rf;
     }
-    if ((*q | 0x20) == 'e' || !detail::kJsonStopLut[static_cast<uint8_t>(*q)]) [[unlikely]] return false;
-    // Clinger's Theorem: mant < 10^12 < 2^53 and 10^rf (rf <= 8 <= 22) are both 0-ULP exact in binary64!
+    if ((*q | 0x20) == 'e' || !StopLut[static_cast<uint8_t>(*q)]) [[unlikely]] return false;
     const double d = static_cast<double>(mant) / kClingerDiv8[rf];
     out_val = neg ? -d : d;
     p = q;
     return true;
 }
 
-template <typename Sink>
-[[nodiscard]] __attribute__((noinline)) bool scan_json_number_cold(TextCursor& cur, Sink& sink, Error& err) {
+template <NumSpec Spec, typename Sink>
+[[nodiscard]] __attribute__((noinline)) bool scan_number_cold(TextCursor& cur, Sink& sink, Error& err) {
     using Target = typename Sink::target_type;
     const char* p = cur.ptr();
     const char* const start = p;
-    const char* const safe_end = cur.safe_end_ptr();
     const char* const end = cur.end_ptr();
     const size_t start_off = cur.offset();
 
-    if constexpr (std::is_integral_v<Target> && !std::same_as<Target, bool> && !std::is_void_v<Target>) {
-        if constexpr (std::endian::native == std::endian::little && std::is_unsigned_v<Target>) {
-            if (p < safe_end && static_cast<uint8_t>(*p - '1') < 9u) [[likely]] {
-                const uint64_t wi = flexser::detail::load_u64_le(p);
-                const uint64_t noni = (wi | (wi - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi)) & 0x8080808080808080ULL;
-                if (noni != 0ULL) [[likely]] {
-                    const size_t r = static_cast<size_t>(std::countr_zero(noni) >> 3);
-                    if (detail::kJsonStopLut[static_cast<uint8_t>(p[r])]) [[likely]] {
-                        const uint64_t v = num::detail::swar_parse_1_to_8_digits_le(wi, r);
-                        if (v <= static_cast<uint64_t>(std::numeric_limits<Target>::max())) [[likely]] {
-                            cur.set_ptr(p + r);
-                            return sink.on_u64(v, start_off, err);
-                        }
-                    }
+    bool neg = false;
+    bool non_canonical = false;
+    if (*p == '-') {
+        neg = true;
+        if (++p >= end) [[unlikely]] {
+            err = Error{ErrorCode::InvalidNumber, start_off, "lone minus in number"};
+            return false;
+        }
+    } else if constexpr (Spec.allow_plus) {
+        if (*p == '+') {
+            non_canonical = true;
+            if (++p >= end) [[unlikely]] {
+                err = Error{ErrorCode::InvalidNumber, start_off, "lone plus in number"};
+                return false;
+            }
+        }
+    }
 
-                }
-            }
+    if constexpr (Spec.allow_inf_nan) {
+        if (static_cast<size_t>(end - p) >= 8u && std::memcmp(p, "Infinity", 8u) == 0 &&
+            (p + 8u == end || Spec.stop_lut[static_cast<uint8_t>(p[8])])) {
+            cur.set_ptr(p + 8u);
+            const double inf_v = neg ? -std::numeric_limits<double>::infinity()
+                                     : std::numeric_limits<double>::infinity();
+            return sink.on_f64(inf_v, start_off, err);
         }
-        bool neg = false;
-        if (*p == '-') {
-            if constexpr (std::is_unsigned_v<Target>) {
-                err = Error{ErrorCode::TypeMismatch, start_off, "negative integer for unsigned target"};
+        if (static_cast<size_t>(end - p) >= 3u && std::memcmp(p, "NaN", 3u) == 0 &&
+            (p + 3u == end || Spec.stop_lut[static_cast<uint8_t>(p[3])])) {
+            cur.set_ptr(p + 3u);
+            return sink.on_f64(std::numeric_limits<double>::quiet_NaN(), start_off, err);
+        }
+    }
+
+    if constexpr (Spec.allow_hex) {
+        if (static_cast<size_t>(end - p) >= 2u && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+            p += 2u;
+            if (p >= end || escape::hex_nibble(*p) < 0) [[unlikely]] {
+                err = Error{ErrorCode::InvalidNumber, start_off, "expected hex digits after 0x"};
                 return false;
             }
-            neg = true;
-            if (++p >= end) [[unlikely]] return cur.fail_at(err, ErrorCode::InvalidNumber, static_cast<size_t>(start - cur.base_ptr()), "invalid JSON number");
-        }
-        const uint8_t d0 = static_cast<uint8_t>(*p - '0');
-        if (d0 > 9u) [[unlikely]] {
-            err = Error{ErrorCode::InvalidNumber, start_off, "invalid JSON number"};
-            return false;
-        }
-        uint64_t acc = d0;
-        ++p;
-        if (d0 == 0u) {
-            if (p < end && static_cast<uint8_t>(*p - '0') <= 9u) [[unlikely]] {
-                err = Error{ErrorCode::InvalidNumber, start_off, "leading zero in JSON number"};
-                return false;
-            }
-        } else {
-            int digits = 1;
+            uint64_t uacc = 0;
+            bool overflow = false;
             while (p < end) {
-                const uint8_t d = static_cast<uint8_t>(*p - '0');
-                if (d > 9u) break;
-                if (++digits > 19) [[unlikely]] {
-                    while (p < end && static_cast<uint8_t>(*p - '0') <= 9u) ++p;
-                    if (p < end && (*p == '.' || *p == 'e' || *p == 'E')) {
-                        err = Error{ErrorCode::TypeMismatch, start_off, "expected integer, got float"};
-                        return false;
-                    }
-                    if (p < end && !detail::kJsonStopLut[static_cast<uint8_t>(*p)]) {
-                        err = Error{ErrorCode::InvalidNumber, start_off, "invalid JSON number"};
-                        return false;
-                    }
-                    Target parsed{};
-                    if (!num::detail::fallback_parse_strict_int<Target>(start, static_cast<size_t>(p - start), parsed)) {
-                        err = Error{ErrorCode::TypeMismatch, start_off, "integer overflow"};
-                        return false;
-                    }
-                    cur.set_ptr(p);
-                    if constexpr (std::is_signed_v<Target>) return sink.on_i64(static_cast<int64_t>(parsed), start_off, err);
-                    else return sink.on_u64(static_cast<uint64_t>(parsed), start_off, err);
-                }
-                acc = acc * 10ULL + d;
+                const int h = escape::hex_nibble(*p);
+                if (h < 0) break;
+                if (uacc > (std::numeric_limits<uint64_t>::max() >> 4u)) overflow = true;
+                else uacc = (uacc << 4u) | static_cast<uint64_t>(h);
                 ++p;
             }
-        }
-        if (p < end && (*p == '.' || *p == 'e' || *p == 'E')) [[unlikely]] {
-            if (*p == '.') {
-                ++p;
-                if (p >= end || static_cast<uint8_t>(*p - '0') > 9u) {
-                    err = Error{ErrorCode::InvalidNumber, start_off, "invalid JSON fraction"};
-                    return false;
-                }
-                do { ++p; } while (p < end && static_cast<uint8_t>(*p - '0') <= 9u);
-            }
-            if (p < end && (*p == 'e' || *p == 'E')) {
-                ++p;
-                if (p < end && (*p == '+' || *p == '-')) ++p;
-                if (p >= end || static_cast<uint8_t>(*p - '0') > 9u) {
-                    err = Error{ErrorCode::InvalidNumber, start_off, "invalid JSON exponent"};
-                    return false;
-                }
-                do { ++p; } while (p < end && static_cast<uint8_t>(*p - '0') <= 9u);
-            }
-            if (p < end && !detail::kJsonStopLut[static_cast<uint8_t>(*p)]) {
-                err = Error{ErrorCode::InvalidNumber, start_off, "invalid JSON number"};
+            if (p < end && !Spec.stop_lut[static_cast<uint8_t>(*p)]) [[unlikely]] {
+                err = Error{ErrorCode::InvalidNumber, start_off, "invalid trailing character after hex number"};
                 return false;
             }
-            err = Error{ErrorCode::TypeMismatch, start_off, "expected integer, got floating-point JSON number"};
-            return false;
-        }
-        if (p < end && !detail::kJsonStopLut[static_cast<uint8_t>(*p)]) [[unlikely]] {
-            err = Error{ErrorCode::InvalidNumber, start_off, "invalid trailing character in JSON number"};
-            return false;
-        }
-        cur.set_ptr(p);
-        if constexpr (std::is_signed_v<Target>) {
-            constexpr uint64_t kMaxPos = static_cast<uint64_t>(std::numeric_limits<Target>::max());
-            constexpr uint64_t kMaxNeg = static_cast<uint64_t>(-(static_cast<int64_t>(std::numeric_limits<Target>::min() + 1))) + 1ULL;
-            if (neg) {
-                if (acc > kMaxNeg) [[unlikely]] { err = Error{ErrorCode::TypeMismatch, start_off, "integer underflow"}; return false; }
-                const int64_t iv = (acc == kMaxNeg) ? static_cast<int64_t>(std::numeric_limits<Target>::min()) : -static_cast<int64_t>(acc);
-                return sink.on_i64(iv, start_off, err);
-            }
-            if (acc > kMaxPos) [[unlikely]] { err = Error{ErrorCode::TypeMismatch, start_off, "integer overflow"}; return false; }
-            return sink.on_i64(static_cast<int64_t>(acc), start_off, err);
-        } else {
-            if (acc > static_cast<uint64_t>(std::numeric_limits<Target>::max())) [[unlikely]] {
-                err = Error{ErrorCode::TypeMismatch, start_off, "unsigned integer overflow"};
-                return false;
-            }
-            return sink.on_u64(acc, start_off, err);
-        }
-    } else if constexpr ((std::same_as<Target, double> || std::same_as<Target, float>) &&
-                         std::numeric_limits<Target>::is_iec559 && FLT_EVAL_METHOD == 0) {
-        if constexpr (std::endian::native == std::endian::little) {
-            if (p < safe_end) [[likely]] {
-                const bool neg = (*p == '-');
-                p += neg;
-                const uint8_t d0 = static_cast<uint8_t>(*p - '0');
-                if (d0 <= 9u) [[likely]] {
-                    constexpr uint64_t kZero = 0x3030303030303030ULL;
-                    constexpr uint64_t kNine = 0x3939393939393939ULL;
-                    constexpr uint64_t kHi   = 0x8080808080808080ULL;
-                    uint64_t mant = 0;
-                    int32_t exp10 = 0;
-                    if (d0 == 0u) {
-                        ++p;
-                        if (static_cast<uint8_t>(*p - '0') <= 9u) [[unlikely]] {
-                            err = Error{ErrorCode::InvalidNumber, start_off, "leading zero in JSON number"};
-                            return false;
-                        }
-                    } else {
-                        const uint64_t wi = flexser::detail::load_u64_le(p);
-                        const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
-                        if (noni == 0ULL) [[unlikely]] { p = start; goto general_flt_entry; }
-                        const size_t ri = static_cast<size_t>(std::countr_zero(noni) >> 3);
-                        mant = num::detail::swar_parse_1_to_8_digits_le(wi, ri);
-                        p += ri;
-                    }
-                    if (*p == '.') [[likely]] {
-                        ++p;
-                        const uint64_t wf = flexser::detail::load_u64_le(p);
-                        const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & kHi;
-                        if (nonf != 0ULL) [[likely]] {
-                            const size_t rf = static_cast<size_t>(std::countr_zero(nonf) >> 3);
-                            if (rf == 0u) [[unlikely]] {
-                                err = Error{ErrorCode::InvalidNumber, start_off, "missing digit after decimal point"};
-                                return false;
-                            }
-                            mant = mant * num::detail::kPow10U64_8[rf] +
-                                   num::detail::swar_parse_1_to_8_digits_le(wf, rf);
-                            exp10 = -static_cast<int32_t>(rf);
-                            p += rf;
-                        } else {
-                            p = start;
-                            goto general_flt_entry;
-                        }
-                    }
-                    if ((*p | 0x20) != 'e') [[likely]] {
-                        if (!detail::kJsonStopLut[static_cast<uint8_t>(*p)]) [[unlikely]] {
-                            err = Error{ErrorCode::InvalidNumber, start_off, "invalid trailing character in JSON number"};
-                            return false;
-                        }
-                        cur.set_ptr(p);
-                        static constexpr double kClingerPow10[9] = {
-                            1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8
-                        };
-                        double dval = 0.0;
-                        if ((mant >> 53) == 0ULL) [[likely]] {
-                            const double qd = static_cast<double>(mant) / kClingerPow10[-exp10];
-                            dval = neg ? -qd : qd;
-                        } else if (!num::detail::eisel_lemire_convert(mant, 0, exp10, neg, dval, false)) [[unlikely]] {
-                            if (!num::detail::fallback_parse_f64(start, static_cast<size_t>(p - start), dval)) {
-                                err = Error{ErrorCode::TypeMismatch, start_off, "floating-point overflow"};
-                                return false;
-                            }
-                        }
-                        if constexpr (std::same_as<Target, float>) {
-                            if (!std::isfinite(static_cast<float>(dval))) [[unlikely]] {
-                                err = Error{ErrorCode::TypeMismatch, start_off, "float overflow"};
-                                return false;
-                            }
-                        }
-                        return sink.on_f64(dval, start_off, err);
-                    }
-                    p = start;
-                }
-            }
-        }
-    general_flt_entry:
-        const bool neg = (*p == '-');
-        if (neg && ++p >= end) [[unlikely]] {
-            err = Error{ErrorCode::InvalidNumber, start_off, "invalid JSON minus"};
-            return false;
-        }
-        const uint8_t d0 = static_cast<uint8_t>(*p - '0');
-        if (d0 > 9u) [[unlikely]] {
-            err = Error{ErrorCode::InvalidNumber, start_off, "invalid JSON number"};
-            return false;
-        }
-        uint64_t mant = d0;
-        int digits = (d0 != 0u) ? 1 : 0;
-        ++p;
-        if (d0 == 0u) {
-            if (p < end && static_cast<uint8_t>(*p - '0') <= 9u) [[unlikely]] {
-                err = Error{ErrorCode::InvalidNumber, start_off, "leading zero in JSON number"};
-                return false;
-            }
-        } else {
-            // Fast 1..3 extra integer digits (`-60`, `45`, `1234`) without SWAR setup overhead!
-            if (p < end && static_cast<uint8_t>(*p - '0') <= 9u) {
-                mant = mant * 10ULL + static_cast<uint8_t>(*p++ - '0');
-                ++digits;
-                if (p < end && static_cast<uint8_t>(*p - '0') <= 9u) {
-                    mant = mant * 10ULL + static_cast<uint8_t>(*p++ - '0');
-                    ++digits;
-                    while (p < end) {
-                        const uint8_t d = static_cast<uint8_t>(*p - '0');
-                        if (d > 9u) break;
-                        if (digits < 19) [[likely]] { mant = mant * 10ULL + d; ++digits; ++p; }
-                        else goto slow_float_scan;
-                    }
-                }
-            }
-        }
-        {
-            int32_t exp10 = 0;
-            if (p < end && *p == '.') {
-                ++p;
-                bool frac_done = false;
-                if constexpr (std::endian::native == std::endian::little) {
-                    if (p < safe_end && digits <= 10) [[likely]] {
-                        uint64_t wf = 0;
-                        std::memcpy(&wf, p, 8u);
-                        constexpr uint64_t kZero = 0x3030303030303030ULL;
-                        constexpr uint64_t kNine = 0x3939393939393939ULL;
-                        const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & 0x8080808080808080ULL;
-                        const size_t rf = (nonf == 0ULL) ? 8u : static_cast<size_t>(std::countr_zero(nonf) >> 3);
-                        if (rf == 0u) [[unlikely]] {
-                            err = Error{ErrorCode::InvalidNumber, start_off, "missing digit after decimal point"};
-                            return false;
-                        }
-                        if (rf < 8u) [[likely]] {
-                            mant = mant * num::detail::kPow10U64_8[rf] +
-                                   num::detail::swar_parse_1_to_8_digits_le(wf, rf);
-                            digits += static_cast<int>(rf);
-                            exp10 = -static_cast<int32_t>(rf);
-                            p += rf;
-                            frac_done = true;
-                        } else {
-                            mant = mant * 100000000ULL + num::detail::swar_parse_1_to_8_digits_le(wf, 8u);
-                            digits += 8;
-                            p += 8u;
-                            const char* const frac_start = p - 8u;
-                            while (p < end && static_cast<uint8_t>(*p - '0') <= 9u) {
-                                if (digits < 19) { mant = mant * 10ULL + static_cast<uint8_t>(*p - '0'); ++digits; ++p; }
-                                else goto slow_float_scan;
-                            }
-                            exp10 = -static_cast<int32_t>(p - frac_start);
-                            frac_done = true;
-                        }
-                    }
-                }
-                if (!frac_done) {
-                    if (p >= end || static_cast<uint8_t>(*p - '0') > 9u) [[unlikely]] {
-                        err = Error{ErrorCode::InvalidNumber, start_off, "missing digit after decimal point"};
-                        return false;
-                    }
-                    const char* const frac_start = p;
-                    do {
-                        const uint8_t d = static_cast<uint8_t>(*p - '0');
-                        if (digits < 19) [[likely]] {
-                            mant = mant * 10ULL + d;
-                            if (mant != 0ULL) ++digits;
-                            ++p;
-                        } else {
-                            goto slow_float_scan;
-                        }
-                    } while (p < end && static_cast<uint8_t>(*p - '0') <= 9u);
-                    exp10 = -static_cast<int32_t>(p - frac_start);
-                }
-            }
-            if (p < end && (*p == 'e' || *p == 'E')) [[unlikely]] {
-                ++p;
-                bool eneg = false;
-                if (p < end && (*p == '+' || *p == '-')) { eneg = (*p == '-'); ++p; }
-                if (p >= end || static_cast<uint8_t>(*p - '0') > 9u) {
-                    err = Error{ErrorCode::InvalidNumber, start_off, "invalid JSON exponent"};
-                    return false;
-                }
-                int32_t eacc = 0;
-                do {
-                    if (eacc < 100000) eacc = eacc * 10 + (*p - '0');
-                    ++p;
-                } while (p < end && static_cast<uint8_t>(*p - '0') <= 9u);
-                exp10 += eneg ? -eacc : eacc;
-            }
-            if (p < end && !detail::kJsonStopLut[static_cast<uint8_t>(*p)]) [[unlikely]] {
-                err = Error{ErrorCode::InvalidNumber, start_off, "invalid trailing character in JSON number"};
+            if (overflow) [[unlikely]] {
+                err = Error{ErrorCode::InvalidNumber, start_off, "hex integer overflow"};
                 return false;
             }
             cur.set_ptr(p);
-            double dval = 0.0;
-            if (mant == 0ULL) {
-                dval = neg ? -0.0 : 0.0;
-            } else if (!num::detail::eisel_lemire_convert(mant, digits, exp10, neg, dval, false)) [[unlikely]] {
-                if (!num::detail::fallback_parse_f64(start, static_cast<size_t>(p - start), dval)) {
+            if (neg) {
+                constexpr uint64_t kMaxNeg = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL;
+                if (uacc > kMaxNeg) {
+                    err = Error{ErrorCode::InvalidNumber, start_off, "negative hex integer overflow"};
+                    return false;
+                }
+                const int64_t iv = (uacc == kMaxNeg) ? std::numeric_limits<int64_t>::min()
+                                                     : -static_cast<int64_t>(uacc);
+                return sink.on_i64(iv, start_off, err);
+            }
+            if (uacc <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                return sink.on_i64(static_cast<int64_t>(uacc), start_off, err);
+            }
+            return sink.on_u64(uacc, start_off, err);
+        }
+    }
+
+    uint64_t mant = 0;
+    int sig_digits = 0;
+    int32_t exp10 = 0;
+    bool truncated = false;
+    bool has_int_digits = false;
+
+    if (p < end && *p == '0') {
+        has_int_digits = true;
+        ++p;
+        if (p < end && static_cast<uint8_t>(*p - '0') <= 9u) [[unlikely]] {
+            err = Error{ErrorCode::InvalidNumber, start_off, "leading zero in number"};
+            return false;
+        }
+    } else if (p < end && static_cast<uint8_t>(*p - '1') < 9u) {
+        has_int_digits = true;
+        do {
+            const uint8_t d = static_cast<uint8_t>(*p - '0');
+            if (sig_digits < 19) {
+                mant = mant * 10ULL + d;
+                ++sig_digits;
+            } else {
+                ++exp10;
+                if (d != 0u) truncated = true;
+            }
+            ++p;
+        } while (p < end && static_cast<uint8_t>(*p - '0') <= 9u);
+    } else if constexpr (!Spec.allow_leading_dot) {
+        err = Error{ErrorCode::InvalidNumber, start_off, "expected digit in number"};
+        return false;
+    } else {
+        if (p >= end || *p != '.') [[unlikely]] {
+            err = Error{ErrorCode::InvalidNumber, start_off, "expected digit in number"};
+            return false;
+        }
+        non_canonical = true;
+    }
+
+    bool is_float = false;
+    if (p < end && *p == '.') {
+        is_float = true;
+        ++p;
+        size_t frac_cnt = 0;
+        while (p < end && static_cast<uint8_t>(*p - '0') <= 9u) {
+            const uint8_t d = static_cast<uint8_t>(*p - '0');
+            if (mant != 0ULL || d != 0u) {
+                if (sig_digits < 19) {
+                    mant = mant * 10ULL + d;
+                    ++sig_digits;
+                    --exp10;
+                } else if (d != 0u) {
+                    truncated = true;
+                }
+            } else {
+                --exp10;
+            }
+            ++frac_cnt;
+            ++p;
+        }
+        if (frac_cnt == 0u) {
+            if constexpr (!Spec.allow_trailing_dot) {
+                err = Error{ErrorCode::InvalidNumber, start_off, "missing digit after decimal point"};
+                return false;
+            } else {
+                if (!has_int_digits) [[unlikely]] {
+                    err = Error{ErrorCode::InvalidNumber, start_off, "lone decimal point"};
+                    return false;
+                }
+                non_canonical = true;
+            }
+        }
+    }
+
+    if (p < end && (*p == 'e' || *p == 'E')) {
+        is_float = true;
+        ++p;
+        bool eneg = false;
+        if (p < end && (*p == '+' || *p == '-')) { eneg = (*p == '-'); ++p; }
+        if (p >= end || static_cast<uint8_t>(*p - '0') > 9u) [[unlikely]] {
+            err = Error{ErrorCode::InvalidNumber, start_off, "missing exponent digits"};
+            return false;
+        }
+        int32_t eacc = 0;
+        do {
+            if (eacc < 100000) eacc = eacc * 10 + (*p - '0');
+            ++p;
+        } while (p < end && static_cast<uint8_t>(*p - '0') <= 9u);
+        exp10 += eneg ? -eacc : eacc;
+    }
+
+    if (p < end && !Spec.stop_lut[static_cast<uint8_t>(*p)]) [[unlikely]] {
+        err = Error{ErrorCode::InvalidNumber, start_off, "invalid trailing character in number"};
+        return false;
+    }
+
+    const size_t tok_len = static_cast<size_t>(p - start);
+
+    if constexpr (std::is_integral_v<Target> && !std::same_as<Target, bool> && !std::is_void_v<Target>) {
+        if (is_float) [[unlikely]] {
+            err = Error{ErrorCode::TypeMismatch, start_off, "expected integer, got floating-point number"};
+            return false;
+        }
+        if constexpr (std::is_unsigned_v<Target>) {
+            if (neg) [[unlikely]] {
+                err = Error{ErrorCode::TypeMismatch, start_off, "negative integer for unsigned target"};
+                return false;
+            }
+            if (exp10 > 0) [[unlikely]] {
+                Target parsed{};
+                const char* num_p = (*start == '+') ? (start + 1u) : start;
+                const size_t num_n = (*start == '+') ? (tok_len - 1u) : tok_len;
+                if (!num::detail::fallback_parse_strict_int<Target>(num_p, num_n, parsed)) {
+                    err = Error{ErrorCode::TypeMismatch, start_off, "unsigned integer overflow"};
+                    return false;
+                }
+                cur.set_ptr(p);
+                return sink.on_u64(static_cast<uint64_t>(parsed), start_off, err);
+            }
+            if (mant > static_cast<uint64_t>(std::numeric_limits<Target>::max())) [[unlikely]] {
+                err = Error{ErrorCode::TypeMismatch, start_off, "unsigned integer overflow"};
+                return false;
+            }
+            cur.set_ptr(p);
+            return sink.on_u64(mant, start_off, err);
+        } else {
+            if (exp10 > 0) [[unlikely]] {
+                Target parsed{};
+                const char* num_p = (*start == '+') ? (start + 1u) : start;
+                const size_t num_n = (*start == '+') ? (tok_len - 1u) : tok_len;
+                if (!num::detail::fallback_parse_strict_int<Target>(num_p, num_n, parsed)) {
+                    err = Error{ErrorCode::TypeMismatch, start_off, "signed integer overflow"};
+                    return false;
+                }
+                cur.set_ptr(p);
+                return sink.on_i64(static_cast<int64_t>(parsed), start_off, err);
+            }
+            constexpr uint64_t kMaxPos = static_cast<uint64_t>(std::numeric_limits<Target>::max());
+            constexpr uint64_t kMaxNeg =
+                static_cast<uint64_t>(-(static_cast<int64_t>(std::numeric_limits<Target>::min() + 1))) + 1ULL;
+            if (neg) {
+                if (mant > kMaxNeg) [[unlikely]] {
+                    err = Error{ErrorCode::TypeMismatch, start_off, "integer underflow"};
+                    return false;
+                }
+                const int64_t iv = (mant == kMaxNeg) ? static_cast<int64_t>(std::numeric_limits<Target>::min())
+                                                     : -static_cast<int64_t>(mant);
+                cur.set_ptr(p);
+                return sink.on_i64(iv, start_off, err);
+            }
+            if (mant > kMaxPos) [[unlikely]] {
+                err = Error{ErrorCode::TypeMismatch, start_off, "integer overflow"};
+                return false;
+            }
+            cur.set_ptr(p);
+            return sink.on_i64(static_cast<int64_t>(mant), start_off, err);
+        }
+    } else if constexpr (std::is_floating_point_v<Target>) {
+        double dval = 0.0;
+        if (mant == 0ULL) {
+            dval = neg ? -0.0 : 0.0;
+        } else if (!num::detail::eisel_lemire_convert(mant, sig_digits, exp10, neg, dval, truncated)) [[unlikely]] {
+            std::string norm;
+            const char* fp = start;
+            size_t fn = tok_len;
+            if (non_canonical) {
+                if (*fp == '+') { ++fp; --fn; }
+                norm.assign(fp, fn);
+                if (!norm.empty() && norm.front() == '.') norm.insert(norm.begin(), '0');
+                if (!norm.empty() && norm.back() == '.') norm.push_back('0');
+                fp = norm.data();
+                fn = norm.size();
+            }
+            if constexpr (std::same_as<Target, float>) {
+                float fv = 0.0f;
+                if (!num::detail::fallback_parse_f32(fp, fn, fv)) {
+                    err = Error{ErrorCode::TypeMismatch, start_off, "float overflow"};
+                    return false;
+                }
+                cur.set_ptr(p);
+                return sink.on_f64(static_cast<double>(fv), start_off, err);
+            } else {
+                if (!num::detail::fallback_parse_f64(fp, fn, dval)) {
                     err = Error{ErrorCode::TypeMismatch, start_off, "floating-point overflow"};
                     return false;
                 }
             }
-            if constexpr (std::same_as<Target, float>) {
-                if (!std::isfinite(static_cast<float>(dval))) [[unlikely]] {
+        }
+        if constexpr (std::same_as<Target, float>) {
+            // Exact float tie check when Eisel-Lemire double might sit on a float midpoint:
+            const uint64_t dbits = std::bit_cast<uint64_t>(dval);
+            const int32_t dexp = static_cast<int32_t>((dbits >> 52) & 0x7FFu) - 1023;
+            const uint64_t rem29 = dbits & 0x1FFFFFFFULL;
+            if (dexp < -125 || dexp > 127 ||
+                (!truncated ? (rem29 == 0x10000000ULL)
+                            : (rem29 >= 0x0FFFFFFEULL && rem29 <= 0x10000002ULL))) [[unlikely]] {
+                float fv = 0.0f;
+                const char* fp = (*start == '+') ? (start + 1u) : start;
+                const size_t fn = (*start == '+') ? (tok_len - 1u) : tok_len;
+                if (!non_canonical && num::detail::fallback_parse_f32(fp, fn, fv)) {
+                    cur.set_ptr(p);
+                    return sink.on_f64(static_cast<double>(fv), start_off, err);
+                }
+                if (!std::isfinite(static_cast<float>(dval))) {
                     err = Error{ErrorCode::TypeMismatch, start_off, "float overflow"};
                     return false;
                 }
             }
-            return sink.on_f64(dval, start_off, err);
-        }
-
-    slow_float_scan:
-        p = start;
-        if (*p == '-') ++p;
-        while (p < end && static_cast<uint8_t>(*p - '0') <= 9u) ++p;
-        if (p < end && *p == '.') {
-            ++p;
-            if (p >= end || static_cast<uint8_t>(*p - '0') > 9u) {
-                err = Error{ErrorCode::InvalidNumber, start_off, "invalid fraction"};
-                return false;
-            }
-            while (p < end && static_cast<uint8_t>(*p - '0') <= 9u) ++p;
-        }
-        if (p < end && (*p == 'e' || *p == 'E')) {
-            ++p;
-            if (p < end && (*p == '+' || *p == '-')) ++p;
-            if (p >= end || static_cast<uint8_t>(*p - '0') > 9u) {
-                err = Error{ErrorCode::InvalidNumber, start_off, "invalid exponent"};
-                return false;
-            }
-            while (p < end && static_cast<uint8_t>(*p - '0') <= 9u) ++p;
-        }
-        if (p < end && !detail::kJsonStopLut[static_cast<uint8_t>(*p)]) {
-            err = Error{ErrorCode::InvalidNumber, start_off, "invalid trailing character in JSON number"};
-            return false;
-        }
-        Target parsed{};
-        if (!num::detail::read_strict_number<Target>(std::string_view(start, static_cast<size_t>(p - start)), parsed)) {
-            err = Error{ErrorCode::TypeMismatch, start_off, "floating-point out of range"};
-            return false;
         }
         cur.set_ptr(p);
-        return sink.on_f64(static_cast<double>(parsed), start_off, err);
+        return sink.on_f64(dval, start_off, err);
     } else {
-        if (*p == '-') {
-            if (++p >= end) [[unlikely]] {
-                err = Error{ErrorCode::InvalidNumber, start_off, "lone minus in JSON"};
-                return false;
-            }
-        }
-        const uint8_t d0 = static_cast<uint8_t>(*p - '0');
-        if (d0 > 9u) [[unlikely]] {
-            err = Error{ErrorCode::InvalidNumber, start_off, "expected digit in JSON number"};
-            return false;
-        }
-        ++p;
-        if (d0 == 0u) {
-            if (p < end && static_cast<uint8_t>(*p - '0') <= 9u) [[unlikely]] {
-                err = Error{ErrorCode::InvalidNumber, start_off, "leading zero in JSON number"};
-                return false;
-            }
-        } else if (p < safe_end) [[likely]] {
-            size_t r = num::detail::swar_digit_run8(p);
-            p += r;
-            if (r == 8u) [[unlikely]] {
-                while (p < safe_end) { r = num::detail::swar_digit_run8(p); p += r; if (r < 8u) break; }
-                while (p < end && static_cast<uint8_t>(*p - '0') <= 9u) ++p;
-            }
-        } else {
-            while (p < end && static_cast<uint8_t>(*p - '0') <= 9u) ++p;
-        }
-
-        NodeKind kind = NodeKind::Int;
-        if (p < end && *p == '.') {
-            kind = NodeKind::Float;
-            ++p;
-            if (p < safe_end) [[likely]] {
-                size_t rf = num::detail::swar_digit_run8(p);
-                if (rf == 0u) [[unlikely]] {
-                    err = Error{ErrorCode::InvalidNumber, start_off, "missing fraction digits"};
-                    return false;
-                }
-                p += rf;
-                if (rf == 8u) [[unlikely]] {
-                    while (p < safe_end) { rf = num::detail::swar_digit_run8(p); p += rf; if (rf < 8u) break; }
-                    while (p < end && static_cast<uint8_t>(*p - '0') <= 9u) ++p;
-                }
-            } else {
-                if (p >= end || static_cast<uint8_t>(*p - '0') > 9u) {
-                    err = Error{ErrorCode::InvalidNumber, start_off, "missing fraction digits"};
-                    return false;
-                }
-                do { ++p; } while (p < end && static_cast<uint8_t>(*p - '0') <= 9u);
-            }
-        }
-        if (p < end && (*p == 'e' || *p == 'E')) [[unlikely]] {
-            kind = NodeKind::Float;
-            ++p;
-            if (p < end && (*p == '+' || *p == '-')) ++p;
-            if (p >= end || static_cast<uint8_t>(*p - '0') > 9u) {
-                err = Error{ErrorCode::InvalidNumber, start_off, "missing exponent digits"};
-                return false;
-            }
-            ++p;
-            while (p < end && static_cast<uint8_t>(*p - '0') <= 9u) ++p;
-        }
-        if (p < end && !detail::kJsonStopLut[static_cast<uint8_t>(*p)]) [[unlikely]] {
-            err = Error{ErrorCode::InvalidNumber, start_off, "invalid trailing character in JSON number"};
-            return false;
-        }
         cur.set_ptr(p);
-        return sink.on_number(NumberToken{std::string_view(start, static_cast<size_t>(p - start)), start_off, kind}, err);
+        if (!non_canonical) [[likely]] {
+            return sink.on_number(
+                NumberToken{std::string_view(start, tok_len), start_off, is_float ? NodeKind::Float : NodeKind::Int},
+                err);
+        }
+        if (!is_float && exp10 == 0) {
+            if (neg) {
+                constexpr uint64_t kMaxNeg = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL;
+                if (mant <= kMaxNeg) {
+                    const int64_t iv = (mant == kMaxNeg) ? std::numeric_limits<int64_t>::min()
+                                                         : -static_cast<int64_t>(mant);
+                    return sink.on_i64(iv, start_off, err);
+                }
+            } else if (mant <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                return sink.on_i64(static_cast<int64_t>(mant), start_off, err);
+            } else {
+                return sink.on_u64(mant, start_off, err);
+            }
+        }
+        double dval = 0.0;
+        if (mant == 0ULL) {
+            dval = neg ? -0.0 : 0.0;
+        } else if (!num::detail::eisel_lemire_convert(mant, sig_digits, exp10, neg, dval, truncated)) {
+            std::string norm(start[0] == '+' ? start + 1 : start, start[0] == '+' ? tok_len - 1 : tok_len);
+            if (!norm.empty() && norm.front() == '.') norm.insert(norm.begin(), '0');
+            if (!norm.empty() && norm.back() == '.') norm.push_back('0');
+            if (!num::detail::fallback_parse_f64(norm.data(), norm.size(), dval)) {
+                err = Error{ErrorCode::InvalidNumber, start_off, "floating-point overflow"};
+                return false;
+            }
+        }
+        return sink.on_f64(dval, start_off, err);
     }
 }
 
-
-template <typename Sink>
-[[nodiscard]] FLEXSER_AINLINE bool scan_json_number(TextCursor& cur, Sink& sink, Error& err) {
+template <NumSpec Spec = kStrictNumSpec, typename Sink>
+[[nodiscard]] FLEXSER_AINLINE bool scan_number(TextCursor& cur, Sink& sink, Error& err) {
     using Target = typename Sink::target_type;
     const char* p = cur.ptr();
     const char* const safe_end = cur.safe_end_ptr();
@@ -1311,7 +1333,7 @@ template <typename Sink>
     if constexpr (std::is_integral_v<Target> && !std::same_as<Target, bool> && !std::is_void_v<Target>) {
         if constexpr (std::endian::native == std::endian::little) {
             if (p < safe_end) [[likely]] {
-                if (*p == '0' && detail::kJsonStopLut[static_cast<uint8_t>(p[1])]) {
+                if (*p == '0' && Spec.stop_lut[static_cast<uint8_t>(p[1])]) {
                     cur.set_ptr(p + 1u);
                     if constexpr (std::is_signed_v<Target>) return sink.on_i64(0, start_off, err);
                     else return sink.on_u64(0ULL, start_off, err);
@@ -1322,7 +1344,7 @@ template <typename Sink>
                         const uint64_t noni = (wi | (wi - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi)) & 0x8080808080808080ULL;
                         if (noni != 0ULL) [[likely]] {
                             const size_t r = static_cast<size_t>(std::countr_zero(noni) >> 3);
-                            if (detail::kJsonStopLut[static_cast<uint8_t>(p[r])]) [[likely]] {
+                            if (Spec.stop_lut[static_cast<uint8_t>(p[r])]) [[likely]] {
                                 const uint64_t v = num::detail::swar_parse_1_to_8_digits_le(wi, r);
                                 if (v <= static_cast<uint64_t>(std::numeric_limits<Target>::max())) [[likely]] {
                                     cur.set_ptr(p + r);
@@ -1334,7 +1356,7 @@ template <typename Sink>
                             const uint64_t noni2 = (wi2 | (wi2 - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi2)) & 0x8080808080808080ULL;
                             if (noni2 != 0ULL) [[likely]] {
                                 const size_t r2 = static_cast<size_t>(std::countr_zero(noni2) >> 3);
-                                if (detail::kJsonStopLut[static_cast<uint8_t>(p[8u + r2])]) [[likely]] {
+                                if (Spec.stop_lut[static_cast<uint8_t>(p[8u + r2])]) [[likely]] {
                                     const uint64_t v = num::detail::swar_parse_1_to_8_digits_le(wi, 8u) * num::detail::kPow10U64_8[r2] +
                                                        num::detail::swar_parse_1_to_8_digits_le(wi2, r2);
                                     cur.set_ptr(p + 8u + r2);
@@ -1350,7 +1372,7 @@ template <typename Sink>
                         const uint64_t noni = (wi | (wi - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi)) & 0x8080808080808080ULL;
                         if (noni != 0ULL) [[likely]] {
                             const size_t r = static_cast<size_t>(std::countr_zero(noni) >> 3);
-                            if (detail::kJsonStopLut[static_cast<uint8_t>(p[neg + r])]) [[likely]] {
+                            if (Spec.stop_lut[static_cast<uint8_t>(p[neg + r])]) [[likely]] {
                                 const int64_t v = static_cast<int64_t>(num::detail::swar_parse_1_to_8_digits_le(wi, r));
                                 const int64_t sv = neg ? -v : v;
                                 if (sv >= static_cast<int64_t>(std::numeric_limits<Target>::min()) &&
@@ -1364,16 +1386,16 @@ template <typename Sink>
                 }
             }
         }
-        return scan_json_number_cold(cur, sink, err);
+        return scan_number_cold<Spec>(cur, sink, err);
     } else if constexpr ((std::same_as<Target, double> || std::same_as<Target, float>) &&
                          std::numeric_limits<Target>::is_iec559 && FLT_EVAL_METHOD == 0) {
         if constexpr (std::endian::native == std::endian::little) {
             if (p < safe_end) [[likely]] {
                 double dval = 0.0;
-                if (scan_safe_f64_fast(p, dval)) [[likely]] {
+                if (scan_safe_f64<Spec.stop_lut>(p, dval)) [[likely]] {
                     if constexpr (std::same_as<Target, float>) {
                         if (!std::isfinite(static_cast<float>(dval))) [[unlikely]] {
-                            return scan_json_number_cold(cur, sink, err);
+                            return scan_number_cold<Spec>(cur, sink, err);
                         }
                     }
                     cur.set_ptr(p);
@@ -1381,9 +1403,42 @@ template <typename Sink>
                 }
             }
         }
-        return scan_json_number_cold(cur, sink, err);
+        return scan_number_cold<Spec>(cur, sink, err);
     } else {
-        return scan_json_number_cold(cur, sink, err);
+        if constexpr (std::endian::native == std::endian::little) {
+            if (p < safe_end) [[likely]] {
+                constexpr uint64_t kZero = 0x3030303030303030ULL;
+                constexpr uint64_t kNine = 0x3939393939393939ULL;
+                constexpr uint64_t kHi   = 0x8080808080808080ULL;
+                const uint32_t neg = (*p == '-') ? 1u : 0u;
+                const uint64_t wi = flexser::detail::load_u64_le(p + neg);
+                const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
+                if (noni != 0ULL) [[likely]] {
+                    const uint32_t ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
+                    if (ri > 0u && !(ri > 1u && p[neg] == '0')) [[likely]] {
+                        const uint32_t ilen = neg + ri;
+                        const char nc = p[ilen];
+                        if (Spec.stop_lut[static_cast<uint8_t>(nc)]) [[likely]] {
+                            cur.set_ptr(p + ilen);
+                            return sink.on_number(NumberToken{std::string_view(p, ilen), start_off, NodeKind::Int}, err);
+                        }
+                        if (nc == '.') [[likely]] {
+                            const uint64_t wf = flexser::detail::load_u64_le(p + ilen + 1u);
+                            const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & kHi;
+                            if (nonf != 0ULL) [[likely]] {
+                                const uint32_t rf = static_cast<uint32_t>(std::countr_zero(nonf) >> 3);
+                                const uint32_t flen = ilen + 1u + rf;
+                                if (rf > 0u && Spec.stop_lut[static_cast<uint8_t>(p[flen])]) [[likely]] {
+                                    cur.set_ptr(p + flen);
+                                    return sink.on_number(NumberToken{std::string_view(p, flen), start_off, NodeKind::Float}, err);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return scan_number_cold<Spec>(cur, sink, err);
     }
 }
 
