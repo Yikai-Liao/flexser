@@ -147,10 +147,16 @@ struct ValidateSink {
     [[nodiscard]] constexpr uint32_t next_node_index() const noexcept { return 0u; }
 
 
-    template <typename BodyFn>
+    template <bool Append = false, typename BodyFn>
     [[nodiscard]] FLEXSER_AINLINE bool enter_array(size_t, size_t, BodyFn&& body, Error& err) noexcept {
         ArrayScope scope{};
         return body(scope, err);
+    }
+
+    template <typename BodyFn>
+    [[nodiscard]] FLEXSER_AINLINE bool enter_last_element(size_t, BodyFn&& body, Error& err) noexcept {
+        ValidateSink sub{};
+        return body(sub, err);
     }
 
     template <bool Merge = false, typename BodyFn>
@@ -434,7 +440,7 @@ public:
         return true;
     }
 
-    template <typename BodyFn>
+    template <bool Append = false, typename BodyFn>
     [[nodiscard]] FLEXSER_AINLINE bool enter_array(size_t, size_t, BodyFn&& body, Error& err) {
         const uint32_t idx = st_.open_container_raw(NodeKind::Array, parent_, koff_, klen_, karena_);
         ArrayScope scope{st_, idx};
@@ -821,12 +827,12 @@ public:
         }
     }
 
-    template <typename BodyFn>
+    template <bool Append = false, typename BodyFn>
     [[nodiscard]] FLEXSER_AINLINE bool enter_array(size_t size_hint, size_t off, BodyFn&& body, Error& err) {
         if constexpr (reflect::is_optional_v<Clean>) {
             if (!out_.has_value()) out_.emplace();
             DirectSink<typename Clean::value_type> sub(*out_, forbid_views_);
-            return sub.enter_array(size_hint, off, std::forward<BodyFn>(body), err);
+            return sub.template enter_array<Append>(size_hint, off, std::forward<BodyFn>(body), err);
         } else if constexpr (reflect::is_tuple_like_v<Clean>) {
             size_t idx = 0;
             TupleScope<Clean> scope{out_, idx, forbid_views_};
@@ -837,7 +843,7 @@ public:
             }
             return true;
         } else if constexpr (reflect::SetContainerLike<Clean>) {
-            out_.clear();
+            if constexpr (!Append) out_.clear();
             SetScope<Clean> scope{out_, forbid_views_};
             return body(scope, err);
         } else if constexpr (reflect::is_std_array_v<Clean>) {
@@ -856,21 +862,44 @@ public:
                               out_.resize(size_t{});
                               out_.emplace_back();
                           }) {
-                // In-place slot reuse: preserves nested `std::vector` & `std::string` capacities (`0` heap churn)!
                 if constexpr (requires { out_.reserve(size_t{}); }) {
                     if (size_hint > out_.capacity() && size_hint <= 65536u) out_.reserve(size_hint);
                 }
-                ReuseSeqScope<Clean> scope{out_, 0u, forbid_views_};
+                const size_t start_idx = Append ? out_.size() : 0u;
+                ReuseSeqScope<Clean> scope{out_, start_idx, forbid_views_};
                 if (!body(scope, err)) return false;
                 if (out_.size() > scope.idx) out_.resize(scope.idx);
                 return true;
             } else {
-                out_.clear();
+                if constexpr (!Append) out_.clear();
                 SeqScope<Clean> scope{out_, forbid_views_};
                 return body(scope, err);
             }
         } else {
             err = Error{ErrorCode::TypeMismatch, off, "expected sequence container target"};
+            return false;
+        }
+    }
+
+    template <typename BodyFn>
+    [[nodiscard]] FLEXSER_AINLINE bool enter_last_element(size_t off, BodyFn&& body, Error& err) {
+        if constexpr (reflect::is_optional_v<Clean>) {
+            if (!out_.has_value()) {
+                err = Error{ErrorCode::InvalidSyntax, off, "uninitialized optional sequence"};
+                return false;
+            }
+            DirectSink<typename Clean::value_type> sub(*out_, forbid_views_);
+            return sub.enter_last_element(off, std::forward<BodyFn>(body), err);
+        } else if constexpr (reflect::SequenceContainerLike<Clean> && !reflect::is_byte_vector_v<Clean> &&
+                             requires { out_.back(); }) {
+            if (out_.empty()) {
+                err = Error{ErrorCode::InvalidSyntax, off, "empty array of tables"};
+                return false;
+            }
+            DirectSink<typename Clean::value_type> sub(out_.back(), forbid_views_);
+            return body(sub, err);
+        } else {
+            err = Error{ErrorCode::TypeMismatch, off, "expected sequence container for array-of-tables"};
             return false;
         }
     }
@@ -899,8 +928,12 @@ public:
                         if (!body(scope, err)) return false;
                         if (scope.reused_count != init_sz) [[unlikely]] {
                             for (auto it = out_.begin(); it != out_.end(); ) {
-                                if (it->second.data() == &unvisited_tag) it = out_.erase(it);
-                                else ++it;
+                                if (it->second.data() == &unvisited_tag) {
+                                    if constexpr (std::is_void_v<decltype(out_.erase(it))>) out_.erase(it++);
+                                    else it = out_.erase(it);
+                                } else {
+                                    ++it;
+                                }
                             }
                         }
                         return true;
@@ -992,6 +1025,23 @@ public:
         } else {
             err = Error{ErrorCode::TypeMismatch, off, "expected Record or struct target"};
             return false;
+        }
+    }
+
+    [[nodiscard]] constexpr bool is_forbid_views() const noexcept { return forbid_views_; }
+
+    void reset_sequence_for_reopened() noexcept {
+        if constexpr (reflect::SequenceContainerLike<Clean> && !reflect::is_byte_vector_v<Clean>) {
+            out_.clear();
+        }
+    }
+
+    [[nodiscard]] FLEXSER_AINLINE auto* direct_sequence_ptr() noexcept {
+        if constexpr (reflect::SequenceContainerLike<Clean> && !reflect::is_byte_vector_v<Clean> &&
+                      requires { out_[size_t{}]; out_.resize(size_t{}); out_.data(); }) {
+            return &out_;
+        } else {
+            return static_cast<void*>(nullptr);
         }
     }
 
@@ -2656,7 +2706,7 @@ public:
         return true;
     }
 
-    template <typename BodyFn>
+    template <bool Append = false, typename BodyFn>
     [[nodiscard]] bool enter_array(size_t size_hint, size_t, BodyFn&& body, Error& err) {
         if constexpr (Emitter::kNeedsExactContainerCount) {
             if (size_hint > 0u) {
@@ -2786,6 +2836,40 @@ template <typename SrcDialect, typename DstEmitter>
     TranscodeSink<DstEmitter> sink(out);
     if (!SrcDialect::parse_root(input, sink, err)) return err;
     return out.to_string();
+}
+
+// Dispatches a prototype/merge-inherited field (`<<`, defaults, etc.) into `scope` ONLY if `key`
+// has not already been explicitly populated in the current object scope.
+template <typename ScopeT, typename ValueFn, typename SkipFn>
+[[nodiscard]] FLEXSER_AINLINE bool dispatch_merged_key(
+    ScopeT& scope, const StringToken& key, ValueFn&& parse_val, SkipFn&& skip_val, Error& e) {
+    if constexpr (ScopeT::kIsStructScope) {
+        scope.ordered = false;
+        const int fidx = ScopeT::KeyMap::lookup(key.bytes, false);
+        if (fidx < 0) return skip_val(e);
+        if (static_cast<unsigned>(fidx) < 64u) {
+            const uint64_t bit = uint64_t{1} << static_cast<unsigned>(fidx);
+            if ((scope.seen_mask & bit) != 0ULL) return skip_val(e);
+            scope.seen_mask |= bit;
+        }
+        return reflect::dispatch_field(scope.obj, fidx, [&](auto& fref, auto) {
+            DirectSink<std::remove_reference_t<decltype(fref)>> fsink(fref, scope.forbid_views);
+            return parse_val(fsink, e);
+        });
+    } else if constexpr (requires { scope.map; }) {
+        using MapT = std::remove_cvref_t<decltype(scope.map)>;
+        using KeyT = typename MapT::key_type;
+        const KeyT kobj(key.bytes.empty() ? std::string_view{} : key.bytes);
+        const auto it = scope.map.find(kobj);
+        if constexpr (requires { scope.unvisited_tag; }) {
+            if (it != scope.map.end() && it->second.data() != scope.unvisited_tag) return skip_val(e);
+        } else {
+            if (it != scope.map.end()) return skip_val(e);
+        }
+        return scope.on_key(key, std::forward<ValueFn>(parse_val), std::forward<SkipFn>(skip_val), e);
+    } else {
+        return scope.on_key(key, std::forward<ValueFn>(parse_val), std::forward<SkipFn>(skip_val), e);
+    }
 }
 
 } // namespace dialect

@@ -332,6 +332,37 @@ b = 123
 )");
     check(toml_doc && toml_doc->root()["a"].text() == "raw\ntext" &&
           toml_doc->root()["b"].as<int>() == 123, "TOML escape fallback preserves the prefix");
+
+    // Verify single-pass zero-veto Mixed YAML (directives, anchors, merge, escapes, block scalar + clean runs)
+    constexpr std::string_view mixed_yaml_src =
+        "%YAML 1.2\n---\n"
+        "_defs: &defs\n  port: 8443\n  tls: true\n"
+        "nodes:\n"
+        "  - host: clean-0.dev\n    port: 8080\n    tls: false\n"
+        "  - <<: *defs\n    host: \"esc\\thost.dev\"\n"
+        "  - host: clean-2.dev\n    port: 9090\n    tls: true\n";
+    auto my_doc = yaml::parse(mixed_yaml_src);
+    check(my_doc && my_doc->root()["nodes"][0]["host"].text() == "clean-0.dev" &&
+          my_doc->root()["nodes"][1]["host"].text() == "esc\thost.dev" &&
+          my_doc->root()["nodes"][1]["port"].as<int>() == 8443 &&
+          my_doc->root()["nodes"][2]["port"].as<int>() == 9090,
+          "unified single-pass mixed YAML DOM");
+
+    // Verify single-pass Mixed TOML + duplicate detection + non-contiguous table promotion
+    constexpr std::string_view mixed_toml_src =
+        "[nodes.n0]\nhost = \"a.dev\"\nport = 80\ntls = true\n"
+        "# mid-stream comment + hex literal\n"
+        "[nodes.n1]\nhost = \"b.dev\"\nport = 0x1bb\ntls = false\n"
+        "[nodes.n2]\nhost = \"c.dev\"\nport = 8080\ntls = true\n"
+        "[extra]\nok = true\n"
+        "[nodes.n0.sub]\ntag = 7\n";
+    auto mt_doc = toml::parse(mixed_toml_src);
+    check(mt_doc && mt_doc->root()["nodes"]["n1"]["port"].as<int>() == 443 &&
+          mt_doc->root()["nodes"]["n2"]["port"].as<int>() == 8080 &&
+          mt_doc->root()["nodes"]["n0"]["sub"]["tag"].as<int>() == 7,
+          "unified single-pass mixed TOML DOM with mid-stream staging promotion");
+    check(!toml::parse("[nodes.n0]\nhost = \"a\"\nport = 1\n[nodes.n0]\nhost = \"b\"\nport = 2\n"),
+          "duplicate TOML subtable rejected");
 }
 
 } // namespace

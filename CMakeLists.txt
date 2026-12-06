@@ -40,8 +40,8 @@ add_library(flexser STATIC
     src/core/line_runtime.cpp
     src/core/markup_runtime.cpp
     src/core/xpath.cpp
-    src/formats/toml.cpp
     src/formats/xml.cpp
+    src/formats/toml.cpp
     src/formats/yaml.cpp
 )
 add_library(flexser::flexser ALIAS flexser)

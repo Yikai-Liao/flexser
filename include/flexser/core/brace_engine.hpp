@@ -20,6 +20,7 @@
 #include "dsl.hpp"
 #include "escape.hpp"
 #include "facade.hpp"
+#include "shape_cache.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -377,6 +378,22 @@ template <uint8_t QuoteByte>
     }
     return false;
 }
+
+[[nodiscard]] inline bool is_quoteless_brace_plain_string(const char* s0, uint32_t len) noexcept {
+    const char c0 = *s0;
+    if (static_cast<uint8_t>(c0 - '0') <= 9u || c0 == '-') [[unlikely]] return false;
+    if (len == 4u && (c0 == 't' || c0 == 'n')) {
+        const uint32_t w = flexser::detail::load_u32_le(s0);
+        if (w == flexser::detail::load_u32_le("true") || w == flexser::detail::load_u32_le("null")) return false;
+    } else if (len == 5u && c0 == 'f') {
+        if (flexser::detail::load_u32_le(s0 + 1u) == flexser::detail::load_u32_le("alse")) return false;
+    }
+    return true;
+}
+
+inline constexpr PlainScalarSpec kQuotelessBracePlainSpec{
+    true, 0x2Fu, &is_quoteless_brace_plain_string
+};
 
 } // namespace brace_detail
 
@@ -1054,6 +1071,97 @@ private:
                     arr.idx = idx_local;
                     return cur.fail(ae, cur.eof() ? ErrorCode::UnexpectedEof : ErrorCode::InvalidSyntax,
                                     "expected ',' or ']' in struct array");
+                }
+            }
+
+            // 4. Newline-separated / quoteless struct array (`Hjson`) via shared `RuntimeStructShape`
+            else if constexpr (requires { typename ArrScopeT::elem_type; arr.seq; } &&
+                               ArrScopeT::kIsReflectableStructSeqScope && Spec::kAllowNewlineSep) {
+                using ElemT = typename ArrScopeT::elem_type;
+                if constexpr (can_stamp_flat_struct<ElemT>()) {
+                    bool lead_nl = false;
+                    if (!dsl::skip_trivia<Spec::kTrivia>(cur, ae, &lead_nl)) return false;
+                    if (cur.consume_if(']')) return true;
+                    const char* p = cur.ptr();
+                    const char* const safe_end = cur.safe_end_ptr();
+                    if (p < safe_end && p[0] == '{' && p[1] == '\n') [[likely]] {
+                        size_t ind = 0u;
+                        while (ind <= 14u && p[2u + ind] == ' ') ++ind;
+                        constexpr std::string_view kName0 = reflect::field_names_v<ElemT>[0];
+                        const size_t cpos = 2u + ind + kName0.size();
+                        const std::string_view kv_sep =
+                            (cpos + 1u < 64u && p[cpos] == ':' && p[cpos + 1u] == ' ') ? ": " : ":";
+                        char fbuf[24]{}, nbuf[24]{};
+                        fbuf[0] = '{'; fbuf[1] = '\n';
+                        if (ind > 0u) std::memset(fbuf + 2u, ' ', ind);
+                        nbuf[0] = '\n';
+                        if (ind > 0u) std::memset(nbuf + 1u, ' ', ind);
+                        constexpr PlainScalarSpec kSpec = Spec::kAllowQuotelessStrings
+                            ? brace_detail::kQuotelessBracePlainSpec
+                            : kQuotedScalarOnly;
+                        RuntimeStructShape<ElemT, kSpec, kNewlineBraceStopLut> shape{};
+                        shape.stamp(std::string_view(fbuf, 2u + ind), kv_sep, std::string_view(nbuf, 1u + ind));
+                        if (shape.valid && match_wire_prefix(p, shape.fields[0])) [[likely]] {
+                            size_t idx_local = arr.idx, seq_sz = arr.seq.size();
+                            ElemT* seq_data = arr.seq.data();
+                            bool dummy_u8 = false;
+                            while (p < safe_end && match_wire_prefix(p, shape.fields[0])) {
+                                const char* q = p;
+                                bool ok_i = false;
+                                if (idx_local < seq_sz) [[likely]] {
+                                    ok_i = shape.try_decode(q, safe_end, arr.forbid_views, dummy_u8, seq_data[idx_local]);
+                                } else {
+                                    ElemT tmp{};
+                                    if (shape.try_decode(q, safe_end, arr.forbid_views, dummy_u8, tmp)) [[likely]] {
+                                        arr.seq.push_back(std::move(tmp));
+                                        seq_sz = arr.seq.size(); seq_data = arr.seq.data(); ok_i = true;
+                                    }
+                                }
+                                if (!ok_i) [[unlikely]] {
+                                    if (idx_local < seq_sz) seq_data[idx_local] = ElemT{};
+                                    break;
+                                }
+                                if (*q == ',') ++q;
+                                if (*q != '\n') [[unlikely]] {
+                                    if (idx_local < seq_sz) seq_data[idx_local] = ElemT{};
+                                    break;
+                                }
+                                ++q;
+                                while (q < safe_end && *q == ' ') ++q;
+                                if (q >= safe_end || *q != '}') [[unlikely]] {
+                                    if (idx_local < seq_sz) seq_data[idx_local] = ElemT{};
+                                    break;
+                                }
+                                ++q;
+                                if (*q == ']') {
+                                    arr.idx = idx_local + 1u;
+                                    cur.set_ptr(q + 1u);
+                                    return true;
+                                }
+                                bool ok_sep = false;
+                                if (*q == ',') { ++q; ok_sep = true; }
+                                while (q < safe_end && (*q == ' ' || *q == '\n')) {
+                                    if (*q == '\n') ok_sep = true;
+                                    ++q;
+                                }
+                                if (*q == ']') {
+                                    arr.idx = idx_local + 1u;
+                                    cur.set_ptr(q + 1u);
+                                    return true;
+                                }
+                                if (!ok_sep) [[unlikely]] {
+                                    if (idx_local < seq_sz) seq_data[idx_local] = ElemT{};
+                                    break;
+                                }
+                                ++idx_local;
+                                p = q;
+                            }
+                            if (idx_local > arr.idx) [[likely]] {
+                                arr.idx = idx_local;
+                                cur.set_ptr(p);
+                            }
+                        }
+                    }
                 }
             }
 

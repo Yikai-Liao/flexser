@@ -55,10 +55,14 @@
                 return parse_into(d, sv);                                                          \
             });                                                                                    \
     }                                                                                              \
-    template <typename T>                                                                          \
+    template <typename T, typename D = DialectT>                                                   \
     [[nodiscard]] Result<void> read_direct_into(                                                   \
         std::string_view input, T& out, bool forbid_views = false) {                               \
-        return ::flexser::dialect::read_direct_into<DialectT, T>(input, out, forbid_views);        \
+        if constexpr (requires { D::template read_direct_compiled<T>(input, out, forbid_views); }) { \
+            return D::template read_direct_compiled<T>(input, out, forbid_views);                  \
+        } else {                                                                                   \
+            return ::flexser::dialect::read_direct_into<D, T>(input, out, forbid_views);           \
+        }                                                                                          \
     }                                                                                              \
     template <typename T>                                                                          \
     [[nodiscard]] Result<T> read_direct(std::string_view input, bool forbid_views = false) {       \
@@ -111,15 +115,22 @@
                 return parse_into(d, sv, opts);                                                    \
             });                                                                                    \
     }                                                                                              \
-    template <typename T>                                                                          \
+    template <typename T, typename D = DialectT>                                                   \
     [[nodiscard]] Result<void> read_direct_into(                                                   \
         std::string_view input, T& out, OptsT opts = (DefaultOpts), bool forbid_views = false) {   \
-        return ::flexser::dialect::read_direct_into<DialectT, T>(input, out, forbid_views, opts);  \
+        if constexpr (requires { D::template read_direct_compiled<T>(input, out, forbid_views, opts); }) { \
+            return D::template read_direct_compiled<T>(input, out, forbid_views, opts);            \
+        } else {                                                                                   \
+            return ::flexser::dialect::read_direct_into<D, T>(input, out, forbid_views, opts);     \
+        }                                                                                          \
     }                                                                                              \
     template <typename T>                                                                          \
     [[nodiscard]] Result<T> read_direct(                                                           \
         std::string_view input, OptsT opts = (DefaultOpts), bool forbid_views = false) {           \
-        return ::flexser::dialect::read_direct<DialectT, T>(input, forbid_views, opts);            \
+        T out{};                                                                                   \
+        auto r = read_direct_into<T>(input, out, opts, forbid_views);                              \
+        if (!r) return r.error();                                                                  \
+        return out;                                                                                \
     }
 
 #define FLEXSER_DEFINE_EMITTER_API(EmitterT)                                                       \

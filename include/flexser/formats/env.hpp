@@ -100,7 +100,7 @@ inline void write_string_into(const Document& doc, std::string& out) {
         if (c.is_container() || c.is_null()) continue;
         flexser::detail::cfg::put_env_key(sink, c.name()); sink.put_char('=');
         if (c.is_string()) flexser::detail::cfg::put_env_string(sink, c.text());
-        else flexser::detail::cfg::write_dom_scalar_cfg(sink, c, false, true);
+        else flexser::detail::cfg::write_dom_scalar_cfg(sink, c);
         sink.put_char('\n');
     }
     sink.finish_into_target();

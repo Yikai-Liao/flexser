@@ -2,6 +2,7 @@
 #include "simd_hwy_internal.hpp"
 
 #include <flexser/core/brace_engine.hpp>
+#include <flexser/core/shape_cache.hpp>
 #include <flexser/core/escape.hpp>
 #include <flexser/core/small_stack.hpp>
 #include <flexser/core/utf8_dfa.hpp>
@@ -367,30 +368,10 @@ enum class SimdDomStatus : uint8_t {
     FallbackScalar = 2,
 };
 
-struct ShapeFieldPred {
-    uint64_t w0 = 0;
-    uint64_t mask0 = 0;
-    uint64_t w_tail = 0;
-    uint64_t w1 = 0;
-    uint64_t w2 = 0;
-    uint8_t tail_off = 0;
-    uint8_t wire_len = 0;
-    uint8_t key_rel = 0;
-    uint8_t key_len = 0;
-    uint8_t sub_slot_or_len = 0;
-    NodeKind kind_hint = NodeKind::Null;
-};
-
-struct DepthShape {
-    ShapeFieldPred fields[8]{};
-    uint64_t close_w = 0;
-    uint8_t count = 0;
-    uint8_t close_len = 0;
-    uint8_t miss_streak = 0;
-    bool sealed = false;
-    bool all_scalars = false;
-    bool can_fast_exec = false;
-};
+using core::ShapeFieldPred;
+using core::DepthShape;
+using core::match_wire_prefix;
+using core::record_wire_prefix;
 
 struct FastDomFrame {
     uint32_t container_idx = 0u;
@@ -403,150 +384,19 @@ struct FastDomFrame {
     bool has_complex_nested = false;
 };
 
-[[nodiscard]] FLEXSER_AINLINE bool match_wire_prefix(const char* p, const ShapeFieldPred& fp) noexcept {
-    if (fp.wire_len <= 8u) [[likely]] {
-        return ((flexser::detail::load_u64_le(p) ^ fp.w0) & fp.mask0) == 0ULL;
-    }
-    if (fp.wire_len <= 16u) [[likely]] {
-        return flexser::detail::load_u64_le(p) == fp.w0 &&
-               flexser::detail::load_u64_le(p + fp.tail_off) == fp.w_tail;
-    }
-    if (fp.wire_len <= 24u) [[likely]] {
-        return flexser::detail::load_u64_le(p) == fp.w0 &&
-               flexser::detail::load_u64_le(p + 8u) == fp.w1 &&
-               flexser::detail::load_u64_le(p + fp.tail_off) == fp.w_tail;
-    }
-    return flexser::detail::load_u64_le(p) == fp.w0 &&
-           flexser::detail::load_u64_le(p + 8u) == fp.w1 &&
-           flexser::detail::load_u64_le(p + 16u) == fp.w2 &&
-           flexser::detail::load_u64_le(p + fp.tail_off) == fp.w_tail;
-}
-
-FLEXSER_AINLINE void record_wire_prefix(
-    const char* prefix_p, uint8_t wlen, uint8_t krel, uint8_t klen, ShapeFieldPred& fp) noexcept {
-    fp.w0 = flexser::detail::load_u64_le(prefix_p);
-    if (wlen <= 8u) {
-        fp.mask0 = (wlen == 8u) ? ~0ULL : ((1ULL << (wlen * 8u)) - 1ULL);
-        fp.tail_off = 0u;
-        fp.w_tail = 0ULL;
-    } else {
-        fp.mask0 = ~0ULL;
-        fp.tail_off = static_cast<uint8_t>(wlen - 8u);
-        fp.w_tail = flexser::detail::load_u64_le(prefix_p + fp.tail_off);
-        if (wlen > 16u) fp.w1 = flexser::detail::load_u64_le(prefix_p + 8u);
-        if (wlen > 24u) fp.w2 = flexser::detail::load_u64_le(prefix_p + 16u);
-    }
-    fp.wire_len = wlen;
-    fp.key_rel = krel;
-    fp.key_len = klen;
-    fp.sub_slot_or_len = 0u;
-}
-
 [[nodiscard]] FLEXSER_AINLINE bool scan_int_safe_inline(
     const char*& __restrict p, uint32_t& out_len) noexcept {
-    constexpr uint64_t kZero = 0x3030303030303030ULL;
-    constexpr uint64_t kNine = 0x3939393939393939ULL;
-    constexpr uint64_t kHi   = 0x8080808080808080ULL;
-    const uint32_t neg = (*p == '-') ? 1u : 0u;
-    const uint64_t wi = flexser::detail::load_u64_le(p + neg);
-    const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
-    uint32_t ri = 0u;
-    if (noni != 0ULL) [[likely]] {
-        ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
-    } else {
-        if (p[neg] == '0') [[unlikely]] return false;
-        const uint64_t wi2 = flexser::detail::load_u64_le(p + neg + 8u);
-        const uint64_t noni2 = (wi2 | (wi2 - kZero) | (kNine - wi2)) & kHi;
-        if (noni2 == 0ULL) [[unlikely]] return false;
-        ri = 8u + static_cast<uint32_t>(std::countr_zero(noni2) >> 3);
-    }
-    if (ri == 0u || (ri > 1u && p[neg] == '0')) [[unlikely]] return false;
-    const uint32_t ilen = neg + ri;
-    if (!dsl::kDefaultStopLut[static_cast<uint8_t>(p[ilen])]) [[unlikely]] return false;
-    out_len = ilen;
-    p += ilen;
-    return true;
+    return core::scan_int_span_swar<>(p, out_len);
 }
 
 [[nodiscard]] FLEXSER_AINLINE bool scan_float_safe_inline(
     const char*& __restrict p, uint32_t& out_len, NodeKind& out_kind) noexcept {
-    constexpr uint64_t kZero = 0x3030303030303030ULL;
-    constexpr uint64_t kNine = 0x3939393939393939ULL;
-    constexpr uint64_t kHi   = 0x8080808080808080ULL;
-    const uint32_t neg = (*p == '-') ? 1u : 0u;
-    const uint64_t wi = flexser::detail::load_u64_le(p + neg);
-    const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
-    if (noni == 0ULL) [[unlikely]] return false;
-    const uint32_t ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
-    if (ri == 0u || (ri > 1u && p[neg] == '0')) [[unlikely]] return false;
-    const uint32_t ilen = neg + ri;
-    const char nc = p[ilen];
-    if (nc == '.') [[likely]] {
-        const uint64_t wf = flexser::detail::load_u64_le(p + ilen + 1u);
-        const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & kHi;
-        if (nonf == 0ULL) [[unlikely]] return false;
-        const uint32_t rf = static_cast<uint32_t>(std::countr_zero(nonf) >> 3);
-        if (rf == 0u) [[unlikely]] return false;
-        const uint32_t flen = ilen + 1u + rf;
-        if (dsl::kDefaultStopLut[static_cast<uint8_t>(p[flen])]) [[likely]] {
-            out_len = flen;
-            out_kind = NodeKind::Float;
-            p += flen;
-            return true;
-        }
-        return false;
-    }
-    if (dsl::kDefaultStopLut[static_cast<uint8_t>(nc)]) {
-        out_len = ilen;
-        out_kind = NodeKind::Int;
-        p += ilen;
-        return true;
-    }
-    return false;
+    return core::scan_float_span_swar<>(p, out_len, out_kind);
 }
 
 [[nodiscard]] FLEXSER_AINLINE bool scan_num_safe_inline(
     const char*& __restrict p, uint32_t& out_len, NodeKind& out_kind) noexcept {
-    constexpr uint64_t kZero = 0x3030303030303030ULL;
-    constexpr uint64_t kNine = 0x3939393939393939ULL;
-    constexpr uint64_t kHi   = 0x8080808080808080ULL;
-    const uint32_t neg = (*p == '-') ? 1u : 0u;
-    const uint64_t wi = flexser::detail::load_u64_le(p + neg);
-    const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
-    uint32_t ri = 0u;
-    if (noni != 0ULL) [[likely]] {
-        ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
-    } else {
-        if (p[neg] == '0') [[unlikely]] return false;
-        const uint64_t wi2 = flexser::detail::load_u64_le(p + neg + 8u);
-        const uint64_t noni2 = (wi2 | (wi2 - kZero) | (kNine - wi2)) & kHi;
-        if (noni2 == 0ULL) [[unlikely]] return false;
-        ri = 8u + static_cast<uint32_t>(std::countr_zero(noni2) >> 3);
-    }
-    if (ri == 0u || (ri > 1u && p[neg] == '0')) [[unlikely]] return false;
-    const uint32_t ilen = neg + ri;
-    const char nc = p[ilen];
-    if (dsl::kDefaultStopLut[static_cast<uint8_t>(nc)]) [[likely]] {
-        out_len = ilen;
-        out_kind = NodeKind::Int;
-        p += ilen;
-        return true;
-    }
-    if (nc == '.') [[likely]] {
-        const uint64_t wf = flexser::detail::load_u64_le(p + ilen + 1u);
-        const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & kHi;
-        if (nonf == 0ULL) [[unlikely]] return false;
-        const uint32_t rf = static_cast<uint32_t>(std::countr_zero(nonf) >> 3);
-        if (rf == 0u) [[unlikely]] return false;
-        const uint32_t flen = ilen + 1u + rf;
-        if (dsl::kDefaultStopLut[static_cast<uint8_t>(p[flen])]) [[likely]] {
-            out_len = flen;
-            out_kind = NodeKind::Float;
-            p += flen;
-            return true;
-        }
-    }
-    return false;
+    return core::scan_num_span_swar<>(p, out_len, out_kind);
 }
 
 template <bool BuildTape>

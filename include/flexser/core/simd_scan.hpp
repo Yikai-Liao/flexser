@@ -189,14 +189,7 @@ template <bool Copy, uint8_t CtrlLimit, uint8_t Stop0, uint8_t Stop1>
     return i;
 }
 
-// Compiled Highway SIMD kernels (`src/core/core_runtime.cpp`)
-struct ConfigTextScan {
-    bool clean_streaming = false;
-    bool has_non_ascii = false;
-    bool has_comments = false;
-    bool has_quotes = false;
-};
-
+// Compiled Highway SIMD kernels (`src/core/core_runtime.cpp` & `src/core/block_runtime.cpp`)
 struct BlockLineScan64 {
     uint64_t lf = 0;
     uint64_t colon = 0;
@@ -212,8 +205,8 @@ struct BlockLineScan64 {
 [[nodiscard]] size_t find_byte4(const char* buf, size_t len, char c0, char c1, char c2, char c3) noexcept;
 [[nodiscard]] size_t ident_prefix(std::string_view text) noexcept;
 [[nodiscard]] size_t scan_escaped_copy_wide(const char* buf, size_t len, char* out) noexcept;
-[[nodiscard]] ConfigTextScan scan_config_text(std::string_view sv, bool allow_brackets) noexcept;
 [[nodiscard]] BlockLineScan64 scan_block_lines64(const char* first, size_t valid_len) noexcept;
+[[nodiscard]] size_t find_forbidden_block_ctrl(const char* buf, size_t len) noexcept;
 
 // Inline 32-byte SWAR delimiter finder (`0` `<hwy/highway.h>` inclusion, ~2 cycles on `<32B` lines!)
 [[nodiscard]] FLEXSER_AINLINE size_t find_byte_fast(const char* buf, size_t len, char target) noexcept {
