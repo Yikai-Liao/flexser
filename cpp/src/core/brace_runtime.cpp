@@ -170,13 +170,13 @@ template <bool BuildTape>
 [[nodiscard]] bool run_brace_untyped_scalar(
     std::string_view input, size_t bom, uint32_t max_depth, bool validate_utf8,
     TapeBuilder* __restrict tb, Error& err) {
-    const char* __restrict p = input.data();
+    const char* p = input.data();
     const char* const base_in = p;
     const char* const end_in = p + input.size();
     const char* const safe_end = input.size() >= 64u ? (end_in - 64u) : base_in;
     uint32_t depth_rem = max_depth;
 
-    TapeNode* __restrict out = nullptr;
+    TapeNode* out = nullptr;
     TapeNode* __restrict tape_base = nullptr;
     StringArena* __restrict arena = nullptr;
     PodBuffer<OverflowSpan>* __restrict overflows = nullptr;
@@ -732,14 +732,14 @@ template <bool BuildTape>
 [[nodiscard]] SimdDomStatus run_brace_simd_dom(
     std::string_view input, size_t bom, uint32_t max_depth, bool validate_utf8,
     TapeBuilder* __restrict tb, Error& err) {
-    const char* __restrict p = input.data();
+    const char* p = input.data();
     const char* const base_in = p;
     const size_t len = input.size();
     const char* const end_in = p + len;
     const char* const safe_end = (len >= 64u) ? (end_in - 64u) : base_in;
     uint32_t depth_rem = max_depth;
 
-    TapeNode* __restrict out = nullptr;
+    TapeNode* out = nullptr;
     TapeNode* __restrict tape_base = nullptr;
     StringArena* __restrict arena = nullptr;
     PodBuffer<OverflowSpan>* __restrict overflows = nullptr;

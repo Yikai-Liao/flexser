@@ -1944,7 +1944,7 @@ void emit_reflected(flexser::detail::ByteSink& sink, const T& raw_val) {
             Emitter::begin_array(sink, n);
             if (n > 0u) {
                 sink.ensure(n * 42u + 8u);
-                char* __restrict p = sink.raw_cursor();
+                char* p = sink.raw_cursor();
                 size_t idx = 0;
                 for (const auto& item : val) {
                     if (idx++ > 0u) Emitter::write_elem_sep_unchecked(p);
@@ -1959,7 +1959,7 @@ void emit_reflected(flexser::detail::ByteSink& sink, const T& raw_val) {
             const size_t n = val.size();
             Emitter::begin_array(sink, n);
             if (n > 0u) {
-                char* __restrict p = sink.raw_cursor();
+                char* p = sink.raw_cursor();
                 char* __restrict pend = sink.raw_end();
                 size_t idx = 0;
                 for (const auto& item : val) {
@@ -2014,7 +2014,7 @@ void emit_reflected(flexser::detail::ByteSink& sink, const T& raw_val) {
         if constexpr (detail::is_fast_batch_struct<Emitter, Clean>()) {
             const size_t bound = detail::compute_fast_max_bytes<Emitter>(val);
             sink.ensure(bound);
-            char* __restrict p = sink.raw_cursor();
+            char* p = sink.raw_cursor();
             detail::write_fast_field_unchecked<Emitter>(sink, p, val, bound);
             sink.set_raw_cursor(p);
         } else {
@@ -2331,7 +2331,7 @@ inline void write_brace_tape_linear(flexser::detail::ByteSink& sink, const Docum
     const char* __restrict const arena_base = tv.arena_base();
 
     sink.ensure(doc.raw_input().size() + 64u);
-    char* __restrict p = sink.raw_cursor();
+    char* p = sink.raw_cursor();
     char* __restrict pend = sink.raw_end();
 
     struct DomWriteFrame {
