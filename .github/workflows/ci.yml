@@ -9,8 +9,8 @@ on:
 
 permissions:
   contents: write
+  checks: write
   pull-requests: write
-  issues: write
 
 jobs:
   governance:
@@ -55,6 +55,19 @@ jobs:
           cmake -B build-san -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFLEXSER_BUILD_TESTS=ON -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
           cmake --build build-san -j 4
           ctest --test-dir build-san --output-on-failure
+
+  ci-ok:
+    if: always()
+    needs: [governance, test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required CI lanes succeeded
+        env:
+          GOV_RESULT: ${{ needs.governance.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          echo "governance=$GOV_RESULT test=$TEST_RESULT"
+          test "$GOV_RESULT" = "success" && test "$TEST_RESULT" = "success"
 
   pr-benchmarks:
     if: github.event_name == 'pull_request'
