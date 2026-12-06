@@ -25,6 +25,10 @@ jobs:
             name: macOS (ARM64)
           - os: ubuntu-latest
             name: Linux (x86_64 + ASan/UBSan)
+            asan: true
+          - os: ubuntu-24.04-arm
+            name: Linux (ARM64)
+            asan: false
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     steps:
@@ -36,7 +40,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang pkg-config libhwy-dev libyyjson-dev libpugixml-dev
+          sudo apt-get install -y --no-install-recommends clang pkg-config libhwy-dev libpugixml-dev
       - name: Release Build, CTest & Worker Smoke Check
         env:
           CC: clang
@@ -47,7 +51,7 @@ jobs:
           ctest --test-dir build --output-on-failure
           ./build/flexser_bench_worker
       - name: AddressSanitizer + UndefinedBehaviorSanitizer Suite (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.asan
         env:
           CC: clang
           CXX: clang++
