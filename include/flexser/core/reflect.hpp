@@ -273,8 +273,8 @@ struct ExternalHolder { T value; };
 
 #if defined(__clang__)
 #pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wundefined-var-template"
-#pragma clang diagnostic ignored "-Wundefined-internal"
+#pragma clang diagnostic ignored "-Wundefined-var-template" // unevaluated constexpr field-name reflection
+#pragma clang diagnostic ignored "-Wundefined-internal" // unevaluated constexpr field-name reflection
 #endif
 
 template <typename T>

@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: MIT
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  governance:
+    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@main
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: macOS (ARM64)
+          - os: ubuntu-latest
+            name: Linux (x86_64 + ASan/UBSan)
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Google Highway (macOS)
+        if: runner.os == 'macOS'
+        run: brew install highway yyjson pugixml
+      - name: Install Google Highway & Peers (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang pkg-config libhwy-dev libyyjson-dev libpugixml-dev
+      - name: Release Build, CTest & Worker Smoke Check
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DFLEXSER_NATIVE_ARCH=ON -DFLEXSER_BUILD_TESTS=ON -DFLEXSER_BUILD_BENCHMARKS=ON
+          cmake --build build -j 4
+          ctest --test-dir build --output-on-failure
+          ./build/flexser_bench_worker
+      - name: AddressSanitizer + UndefinedBehaviorSanitizer Suite (Linux)
+        if: runner.os == 'Linux'
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake -B build-san -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFLEXSER_BUILD_TESTS=ON -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build-san -j 4
+          ctest --test-dir build-san --output-on-failure
+
+  pr-benchmarks:
+    if: github.event_name == 'pull_request'
+    needs: [governance, test]
+    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
+    with:
+      runner: ubuntu-24.04-arm
+      apt-packages: libhwy-dev libyyjson-dev libpugixml-dev
+
+  main-benchmarks:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [governance, test]
+    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
+    with:
+      runner: ubuntu-24.04-arm
+      apt-packages: libhwy-dev libyyjson-dev libpugixml-dev

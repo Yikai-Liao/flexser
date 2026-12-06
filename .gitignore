@@ -1,2 +1,6 @@
+build/
 build-*/
+target/
+node_modules/
+bench/results/
 .DS_Store

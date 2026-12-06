@@ -50,11 +50,13 @@ cmake -S . -B /tmp/flexser-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
 cmake --build /tmp/flexser-asan -j
 ctest --test-dir /tmp/flexser-asan --output-on-failure
 
-# 3. Verify zero Highway header leakage outside src/core/
-! grep -rnE "hwy/highway\\.h|simd_hwy_internal" include/ src/formats/
+# 3. Run Foundry AST governance gates & Core Engine LOC delta
+bun run --silent tools check
+bun run --silent tools code HEAD
 
-# 4. Run paired throughput benchmarks against baseline
-/tmp/flexser-build/flexser_bench 150
+# 4. Run paired A/B regression gate vs HEAD & peer anchors vs yyjson / pugixml
+bun run --silent tools compare commit HEAD --pairs 12
+bun run --silent tools compare peers --blocks 4
 ```
 
-Use Conventional Commits (`refactor(core): ...`, `perf(core): ...`, `docs: ...`) and keep structural unifications cleanly attributable.
+Use Conventional Commits (`refactor(core): ...`, `perf(core): ...`, `docs: ...`) with DCO sign-off (`git commit -s`) and keep structural unifications cleanly attributable.

@@ -19,7 +19,7 @@
 
 #if defined(__clang__)
 #pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wshift-count-overflow"
+#pragma clang diagnostic ignored "-Wshift-count-overflow" // upstream highway.h template warning
 #endif
 #include <hwy/highway.h>
 #if defined(__clang__)

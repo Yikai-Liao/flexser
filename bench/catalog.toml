@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: MIT
+schema = 1
+
+[project]
+id = "flexser"
+title = "Flexser"
+repo = "Yikai-Liao/flexser"
+primary = "flexser"
+language = "cpp"
+library_paths = ["include", "src"]
+
+[build]
+type = "cmake"
+worker_relpath = "flexser_bench_worker"
+cmake_target = "flexser_bench_worker"
+cmake_flags = ["-DFLEXSER_NATIVE_ARCH=ON", "-DFLEXSER_BUILD_TESTS=OFF", "-DFLEXSER_BUILD_BENCHMARKS=ON"]
+
+[[axes]]
+id = "workload"
+label = "Workload"
+
+[[implementations]]
+id = "flexser"
+label = "Flexser"
+role = "primary"
+language = "cpp"
+
+[[implementations]]
+id = "yyjson"
+label = "yyjson (malloc)"
+role = "reference"
+language = "cpp"
+
+[[implementations]]
+id = "yyjson-pool"
+label = "yyjson (pool)"
+role = "peer"
+language = "cpp"
+
+[[implementations]]
+id = "pugixml"
+label = "pugixml"
+role = "reference"
+language = "cpp"
+
+[[operations]]
+id = "json_read"
+label = "JSON Parse (DOM & Zero-Staging Typed)"
+reference = "yyjson"
+unit = "bytes"
+primary_display = "throughput"
+
+[[operations]]
+id = "json_write"
+label = "JSON Serialize (DOM & Typed)"
+reference = "yyjson"
+unit = "bytes"
+primary_display = "throughput"
+
+[[operations]]
+id = "xml_markup"
+label = "Strict XML / SVG DOM Parse"
+reference = "pugixml"
+unit = "bytes"
+primary_display = "throughput"
+
+[[operations]]
+id = "multi_dialect"
+label = "TOML, YAML, MsgPack & Arrow Columnar"
+reference = "yyjson"
+unit = "bytes"
+primary_display = "throughput"
