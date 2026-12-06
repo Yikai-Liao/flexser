@@ -7,7 +7,7 @@ title = "Flexser"
 repo = "Yikai-Liao/flexser"
 primary = "flexser"
 language = "cpp"
-library_paths = ["include", "src"]
+library_paths = ["cpp/include", "cpp/src"]
 
 [build]
 type = "cmake"

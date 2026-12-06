@@ -1,0 +1,16 @@
+# TODO: Enable readability-identifier-naming after existing code finishes migrating.
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-macro-parentheses,
+  clang-analyzer-*,
+  cppcoreguidelines-avoid-non-const-global-variables,
+  cppcoreguidelines-owning-memory,
+  cppcoreguidelines-pro-type-cstyle-cast,
+  google-explicit-constructor,
+  modernize-use-nodiscard,
+  performance-*,
+  -performance-enum-size
+WarningsAsErrors: ''
+HeaderFilterRegex: '.*/(cpp/include|cpp/src|cpp/tests)/.*'

@@ -5,7 +5,7 @@ schema = 1
 spdx = "MIT"
 include = [
   "policy.toml",
-  "bench/worker.cpp",
+  "bench/cpp/worker.cpp",
   "bench/catalog.toml",
   "bench/plans/*.toml",
   ".github/workflows/*.yml",
@@ -13,58 +13,104 @@ include = [
 
 [symlinks]
 "CLAUDE.md" = "AGENTS.md"
+"cpp/CLAUDE.md" = "AGENTS.md"
 
 [pins]
 bun_package_manager = true
 
 [code]
-core = ["include/flexser/**/*.hpp", "src/**/*.cpp", "src/**/*.hpp"]
+core = [
+  "cpp/include/flexser/core/**/*.hpp",
+  "cpp/src/core/**/*.cpp",
+  "cpp/src/core/**/*.hpp",
+]
 
 [code.subsystems]
-core_engine = ["include/flexser/flexser.hpp", "include/flexser/core/**/*.hpp", "src/core/**/*"]
-format_bindings = ["include/flexser/formats/*.hpp", "src/formats/*.cpp"]
+headers = ["cpp/include/flexser/core/**/*.hpp"]
+runtime_simd = [
+  "cpp/src/core/core_runtime.cpp",
+  "cpp/src/core/brace_runtime.cpp",
+  "cpp/src/core/block_runtime.cpp",
+  "cpp/src/core/line_runtime.cpp",
+  "cpp/src/core/simd_hwy_internal.hpp",
+]
+xpath_and_markup = [
+  "cpp/src/core/markup_runtime.cpp",
+  "cpp/src/core/xpath.cpp",
+]
+
+[code.languages.cpp]
+core = [
+  "cpp/include/flexser/core/**/*.hpp",
+  "cpp/src/core/**/*.cpp",
+  "cpp/src/core/**/*.hpp",
+]
+
+[code.languages.cpp.subsystems]
+headers = ["cpp/include/flexser/core/**/*.hpp"]
+runtime_simd = [
+  "cpp/src/core/core_runtime.cpp",
+  "cpp/src/core/brace_runtime.cpp",
+  "cpp/src/core/block_runtime.cpp",
+  "cpp/src/core/line_runtime.cpp",
+  "cpp/src/core/simd_hwy_internal.hpp",
+]
+xpath_and_markup = [
+  "cpp/src/core/markup_runtime.cpp",
+  "cpp/src/core/xpath.cpp",
+]
 
 [[boundaries]]
 name = "strict-simd-containment"
-files = ["include/**/*.hpp", "src/formats/**/*.cpp"]
+files = ["cpp/include/**/*.hpp", "cpp/src/formats/**/*.cpp"]
 forbid_imports = ["^hwy/", "simd_hwy_internal"]
-reason = "Zero Google Highway SIMD header leakage outside src/core/."
+reason = "Zero Google Highway SIMD header leakage outside cpp/src/core/."
 
 [[boundaries]]
 name = "format-header-purity"
-files = ["include/flexser/formats/*.hpp"]
+files = ["cpp/include/flexser/formats/*.hpp"]
 forbid_patterns = ["kIsStructScope", "RuntimeStructShape", "try_open_struct_reg", "parse_fast_"]
 reason = "Format headers must stay thin declarative dialect bindings over shared core/ engines without bespoke struct-scope fast paths."
 
 [[boundaries]]
 name = "portable-build-paths"
-files = ["CMakeLists.txt", "include/**/*.hpp", "src/**/*.cpp", "bench/*.cpp", "tests/**/*.cpp"]
+files = [
+  "CMakeLists.txt",
+  "cpp/CMakeLists.txt",
+  "cpp/include/**/*.hpp",
+  "cpp/src/**/*.cpp",
+  "bench/cpp/*.cpp",
+  "bench/cpp/*.hpp",
+  "cpp/tests/**/*.cpp",
+  "conformance/cpp/**/*.cpp",
+  "conformance/*.py",
+]
 forbid_patterns = ["/opt/homebrew", "/Users/", "/home/"]
 reason = "Use CMake config packages, PkgConfig, or FetchContent without machine-local paths."
 
 [[directory_allowlists]]
 name = "formats-cpp-allowlist"
-dir = "src/formats"
+dir = "cpp/src/formats"
 extensions = [".cpp", ".hpp", ".h", ".c"]
 allow_files = ["toml.cpp", "xml.cpp", "yaml.cpp"]
-reason = "Only non-streaming specifications (TOML, XML, YAML) may carry out-of-line src/formats/*.cpp units."
+reason = "Only non-streaming specifications (TOML, XML, YAML) may carry out-of-line cpp/src/formats/*.cpp units."
 
 [[max_loc]]
 name = "streaming-format-headers-concise"
 files = [
-  "include/flexser/formats/arrow.hpp",
-  "include/flexser/formats/bencode.hpp",
-  "include/flexser/formats/csv.hpp",
-  "include/flexser/formats/deb822.hpp",
-  "include/flexser/formats/env.hpp",
-  "include/flexser/formats/gitconfig.hpp",
-  "include/flexser/formats/hjson.hpp",
-  "include/flexser/formats/ini.hpp",
-  "include/flexser/formats/json.hpp",
-  "include/flexser/formats/json5.hpp",
-  "include/flexser/formats/msgpack.hpp",
-  "include/flexser/formats/properties.hpp",
-  "include/flexser/formats/xml.hpp",
+  "cpp/include/flexser/formats/arrow.hpp",
+  "cpp/include/flexser/formats/bencode.hpp",
+  "cpp/include/flexser/formats/csv.hpp",
+  "cpp/include/flexser/formats/deb822.hpp",
+  "cpp/include/flexser/formats/env.hpp",
+  "cpp/include/flexser/formats/gitconfig.hpp",
+  "cpp/include/flexser/formats/hjson.hpp",
+  "cpp/include/flexser/formats/ini.hpp",
+  "cpp/include/flexser/formats/json.hpp",
+  "cpp/include/flexser/formats/json5.hpp",
+  "cpp/include/flexser/formats/msgpack.hpp",
+  "cpp/include/flexser/formats/properties.hpp",
+  "cpp/include/flexser/formats/xml.hpp",
 ]
 max_lines = 260
-reason = "Streaming format bindings must stay thin declarative specifications (~25-250 lines); push shared mechanics into core/."
+reason = "Streaming format bindings must stay thin declarative specifications (~25-250 production SLOC); push shared mechanics into core/."
