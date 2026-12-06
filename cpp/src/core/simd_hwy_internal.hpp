@@ -41,9 +41,7 @@ template <class D, class M>
 #if HWY_TARGET == HWY_SCALAR
     return hn::GetLane(hn::VecFromMask(d, m)) ? 1ULL : 0ULL;
 #else
-    if constexpr (requires { hn::BitsFromMask(d, m); }) {
-        return hn::BitsFromMask(d, m);
-    } else if constexpr (hn::MaxLanes(d) <= 16) {
+    if constexpr (hn::MaxLanes(d) <= 16) {
         uint16_t bits = 0;
         hn::StoreMaskBits(d, m, reinterpret_cast<uint8_t*>(&bits));
         return bits;
