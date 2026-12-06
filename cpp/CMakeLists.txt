@@ -7,7 +7,7 @@ option(FLEXSER_NATIVE_ARCH "Tune the build for the host CPU microarchitecture" O
 option(FLEXSER_BUILD_TESTS "Build Flexser unit, regression, and conformance suites" OFF)
 option(FLEXSER_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 
-find_package(hwy CONFIG QUIET)
+find_package(hwy 1.2.0 CONFIG QUIET)
 if(NOT hwy_FOUND)
     include(FetchContent)
     set(HWY_ENABLE_TESTS OFF CACHE BOOL "" FORCE)

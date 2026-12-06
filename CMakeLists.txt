@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(flexser VERSION 1.0.0 LANGUAGES CXX)
+project(flexser VERSION 1.0.0 LANGUAGES C CXX)
 
 option(FLEXSER_NATIVE_ARCH "Tune the build for the host CPU microarchitecture" OFF)
 option(FLEXSER_BUILD_TESTS "Build Flexser unit, regression, and conformance suites" OFF)

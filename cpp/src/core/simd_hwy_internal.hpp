@@ -48,7 +48,7 @@ template <class D, class M>
         hn::StoreMaskBits(d, m, reinterpret_cast<uint8_t*>(&bits));
         return bits;
     } else {
-        alignas(8) uint8_t bits[8]{};
+        alignas(8) uint8_t bits[32]{};
         hn::StoreMaskBits(d, m, bits);
         return flexser::detail::load_u64_le(bits);
     }
@@ -60,7 +60,7 @@ template <class D, class M>
     D d, M m0, M m1, M m2, M m3) noexcept {
     namespace hn = hwy::HWY_NAMESPACE;
 #if HWY_TARGET != HWY_SCALAR
-    if constexpr (hn::MaxLanes(d) == 16 && !HWY_ARCH_X86) {
+    if constexpr (!HWY_HAVE_SCALABLE && hn::MaxLanes(d) == 16 && !HWY_ARCH_X86) {
         const auto w = hn::Dup128VecFromValues(
             d, 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128);
         auto padd = [&](auto a, auto b) __attribute__((always_inline)) {
@@ -86,7 +86,7 @@ template <class D, class M>
 [[nodiscard]] HWY_ATTR FLEXSER_AINLINE uint64_t prefix_xor64(uint64_t bitmask) noexcept {
 #if defined(HWY_NATIVE_AES) && HWY_TARGET != HWY_SCALAR
     namespace hn = hwy::HWY_NAMESPACE;
-    if constexpr (hn::MaxLanes(hn::CappedTag<uint8_t, 64>()) >= 32) {
+    if constexpr (!HWY_HAVE_SCALABLE && hn::MaxLanes(hn::CappedTag<uint8_t, 64>()) >= 32) {
         const hn::FixedTag<uint64_t, 2> d64;
         return hn::GetLane(hn::CLMulLower(hn::Set(d64, bitmask), hn::Set(d64, ~uint64_t{0})));
     }
