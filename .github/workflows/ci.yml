@@ -75,7 +75,7 @@ jobs:
     uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
     with:
       runner: ubuntu-24.04-arm
-      apt-packages: libhwy-dev libyyjson-dev libpugixml-dev
+      apt-packages: libhwy-dev libpugixml-dev
 
   main-benchmarks:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -83,4 +83,4 @@ jobs:
     uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
     with:
       runner: ubuntu-24.04-arm
-      apt-packages: libhwy-dev libyyjson-dev libpugixml-dev
+      apt-packages: libhwy-dev libpugixml-dev
