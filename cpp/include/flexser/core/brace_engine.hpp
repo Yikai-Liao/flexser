@@ -35,6 +35,14 @@ struct BraceParseOptions {
 
 namespace brace_detail {
 
+// Exact worst-case TapeNode upper bound for any valid or unclosed JSON input:
+// up to `d <= min(len, max_depth)` unclosed containers (1B/node) + `(len - d)/2` closed nodes + root/slack.
+inline constexpr size_t BRACE_DOM_SAFE_MARGIN = 72u;
+[[nodiscard]] constexpr size_t max_brace_tape_nodes(size_t len, uint32_t max_depth) noexcept {
+    const size_t unclosed = (len < max_depth) ? len : static_cast<size_t>(max_depth);
+    return ((len + unclosed) / 2u) + 16u;
+}
+
 [[nodiscard]] Result<void> validate_strict_brace(std::string_view raw_input, BraceParseOptions opts) noexcept;
 [[nodiscard]] Result<void> parse_strict_brace_dom(
     Document& doc, std::string_view raw_input, BraceParseOptions opts, Format fmt);

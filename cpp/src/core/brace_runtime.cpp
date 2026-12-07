@@ -457,14 +457,6 @@ template <bool BuildTape, bool AllowNested>
     return true;
 }
 
-// Exact worst-case TapeNode upper bound for any valid or unclosed JSON input:
-// up to `d <= min(len, max_depth)` unclosed containers (1B/node) + `(len - d)/2` closed nodes + root/slack.
-constexpr size_t BRACE_DOM_SAFE_MARGIN = 72u;
-[[nodiscard]] constexpr size_t max_brace_tape_nodes(size_t len, uint32_t max_depth) noexcept {
-    const size_t unclosed = (len < max_depth) ? len : static_cast<size_t>(max_depth);
-    return ((len + unclosed) / 2u) + 16u;
-}
-
 template <bool BuildTape>
 [[nodiscard]] bool run_brace_dom(
     std::string_view input, size_t bom, uint32_t max_depth, bool validate_utf8,

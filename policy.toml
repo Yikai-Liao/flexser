@@ -8,6 +8,7 @@ include = [
   "bench/cpp/worker.cpp",
   "bench/catalog.toml",
   "bench/plans/*.toml",
+  "conformance/formal/*.py",
   ".github/workflows/*.yml",
 ]
 
@@ -84,6 +85,7 @@ files = [
   "cpp/tests/**/*.cpp",
   "conformance/cpp/**/*.cpp",
   "conformance/*.py",
+  "conformance/formal/*.py",
 ]
 forbid_patterns = ["/opt/homebrew", "/Users/", "/home/"]
 reason = "Use CMake config packages, PkgConfig, or FetchContent without machine-local paths."
