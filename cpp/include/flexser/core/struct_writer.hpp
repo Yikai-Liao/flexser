@@ -55,7 +55,7 @@ struct KeyFrameSpec {
     }
 };
 
-inline constexpr size_t kMaxFramedKeyBytes = 56u;
+inline constexpr size_t MAX_FRAMED_KEY_BYTES = 56u;
 
 struct FramedKeyEntry {
     alignas(8) std::array<char, 64> bytes{};

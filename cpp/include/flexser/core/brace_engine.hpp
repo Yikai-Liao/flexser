@@ -272,7 +272,7 @@ struct BraceDialect {
         ",", ":", '\0', brace_detail::is_ecma_ident_cont, KeyLenMode::None, brace_detail::is_ecma_ident_start};
 
     static constexpr size_t kSafeFieldMargin = 64u;
-    static_assert(kSafeFieldMargin >= core::kMaxFramedKeyBytes + 2u,
+    static_assert(kSafeFieldMargin >= core::MAX_FRAMED_KEY_BYTES + 2u,
                   "BraceDialect::kSafeFieldMargin must cover PreFormattedKeys + quote/space lead");
 
     template <size_t>
