@@ -409,43 +409,94 @@ def run_all_proofs(contract: dict) -> list[tuple[str, float]]:
 
     add_proof("T12_arrow_c_abi_slice_bounds_safety", p_arrow_bounds)
 
-    # 13. Bit-vector proof: swar_parse_1_to_8_digits_le exact decimal folding for r in 0..8 (no r==0 <<64 UB)
-    def p_swar_parse_digits(s: Solver) -> None:
-        raw_le = BitVec("raw_le", 64)
-        bs = [Extract(8 * i + 7, 8 * i, raw_le) for i in range(8)]
-        align_bad = []
-        for r in range(0, 9):
-            valid_prefix = (
-                BoolVal(True)
-                if r == 0
-                else And(*[And(UGE(bs[i], BitVecVal(0x30, 8)), ULE(bs[i], BitVecVal(0x39, 8))) for i in range(r)])
-            )
-            aligned = (
-                BitVecVal(0, 64)
-                if r == 0
-                else ((raw_le & BitVecVal(0x0F0F0F0F0F0F0F0F, 64)) << BitVecVal((8 - r) * 8, 64))
-            )
-            expected_bytes = [BitVecVal(0, 8) for _ in range(8 - r)] + [bs[i] - BitVecVal(0x30, 8) for i in range(r)]
-            # Concat takes MSB..LSB (byte 7 down to byte 0)
-            expected_v = Concat(*reversed(expected_bytes))
-            align_bad.append(And(valid_prefix, aligned != expected_v))
+    # 13. Compositional bit-vector proof: swar_parse_1_to_8_digits_le exact decimal folding for r in 0..8
+    def prove_swar_parse_digits() -> float:
+        dt = 0.0
 
-        ds = [BitVec(f"d_{i}", 8) for i in range(8)]
-        for d in ds:
-            s.add(ULE(d, BitVecVal(9, 8)))
-        v = Concat(*reversed(ds))
-        v1 = ((v & BitVecVal(0x00FF00FF00FF00FF, 64)) * BitVecVal(10, 64)) + (
-            LShR(v, 8) & BitVecVal(0x00FF00FF00FF00FF, 64)
-        )
-        v2 = ((v1 & BitVecVal(0x0000FFFF0000FFFF, 64)) * BitVecVal(100, 64)) + (
-            LShR(v1, 16) & BitVecVal(0x0000FFFF0000FFFF, 64)
-        )
-        swar_fold = ((v2 & BitVecVal(0x00000000FFFFFFFF, 64)) * BitVecVal(10000, 64)) + LShR(v2, 32)
-        weights = (10000000, 1000000, 100000, 10000, 1000, 100, 10, 1)
-        spec_fold = sum((ZeroExt(56, ds[i]) * BitVecVal(weights[i], 64) for i in range(8)), BitVecVal(0, 64))
-        s.add(Or(Or(*align_bad), swar_fold != spec_fold))
+        # 13a: Alignment & r==0 guard places [0]*(8-r) + [bs[0]-'0', ..., bs[r-1]-'0'] into bytes 0..7
+        def s_align(s: Solver) -> None:
+            raw_le = BitVec("raw_le", 64)
+            bs = [Extract(8 * i + 7, 8 * i, raw_le) for i in range(8)]
+            bad = []
+            for r in range(0, 9):
+                valid_prefix = (
+                    BoolVal(True)
+                    if r == 0
+                    else And(*[And(UGE(bs[i], BitVecVal(0x30, 8)), ULE(bs[i], BitVecVal(0x39, 8))) for i in range(r)])
+                )
+                aligned = (
+                    BitVecVal(0, 64)
+                    if r == 0
+                    else ((raw_le & BitVecVal(0x0F0F0F0F0F0F0F0F, 64)) << BitVecVal((8 - r) * 8, 64))
+                )
+                expected_lanes = [BitVecVal(0, 8) for _ in range(8 - r)] + [bs[i] - BitVecVal(0x30, 8) for i in range(r)]
+                bad.append(
+                    And(
+                        valid_prefix,
+                        Or(
+                            aligned != Concat(*reversed(expected_lanes)),
+                            *[UGT(lane, BitVecVal(9, 8)) for lane in expected_lanes],
+                        ),
+                    )
+                )
+            s.add(Or(*bad))
 
-    add_proof("T13_swar_parse_digits_0_to_8_exact_decimal", p_swar_parse_digits)
+        dt += prove_unsat("T13a_swar_digits_align", s_align)
+
+        # 13b: Stage 1 (* 10) folds 8 nibbles (<=9) into four 16-bit pairs (<=99)
+        def s_fold10(s: Solver) -> None:
+            ds = [BitVec(f"d_{i}", 8) for i in range(8)]
+            for d in ds:
+                s.add(ULE(d, BitVecVal(9, 8)))
+            v0 = Concat(*reversed(ds))
+            v1 = ((v0 & BitVecVal(0x00FF00FF00FF00FF, 64)) * BitVecVal(10, 64)) + (
+                LShR(v0, 8) & BitVecVal(0x00FF00FF00FF00FF, 64)
+            )
+            ps = [ZeroExt(8, ds[2 * k]) * BitVecVal(10, 16) + ZeroExt(8, ds[2 * k + 1]) for k in range(4)]
+            s.add(Or(v1 != Concat(*reversed(ps)), *[UGT(p, BitVecVal(99, 16)) for p in ps]))
+
+        dt += prove_unsat("T13b_swar_digits_fold10", s_fold10)
+
+        # 13c: Stage 2 (* 100) folds four 16-bit pairs (<=99) into two 32-bit quads (<=9999)
+        def s_fold100(s: Solver) -> None:
+            ps = [BitVec(f"p_{i}", 16) for i in range(4)]
+            for p in ps:
+                s.add(ULE(p, BitVecVal(99, 16)))
+            v1 = Concat(*reversed(ps))
+            v2 = ((v1 & BitVecVal(0x0000FFFF0000FFFF, 64)) * BitVecVal(100, 64)) + (
+                LShR(v1, 16) & BitVecVal(0x0000FFFF0000FFFF, 64)
+            )
+            qs = [ZeroExt(16, ps[2 * k]) * BitVecVal(100, 32) + ZeroExt(16, ps[2 * k + 1]) for k in range(2)]
+            s.add(Or(v2 != Concat(qs[1], qs[0]), UGT(qs[0], BitVecVal(9999, 32)), UGT(qs[1], BitVecVal(9999, 32))))
+
+        dt += prove_unsat("T13c_swar_digits_fold100", s_fold100)
+
+        # 13d: Stage 3 (* 10000) folds two 32-bit quads (<=9999) into exact r-digit decimal value
+        def s_fold10000(s: Solver) -> None:
+            q0 = BitVec("q0", 32)
+            q1 = BitVec("q1", 32)
+            s.add(ULE(q0, BitVecVal(9999, 32)), ULE(q1, BitVecVal(9999, 32)))
+            v2 = Concat(q1, q0)
+            v3 = ((v2 & BitVecVal(0x00000000FFFFFFFF, 64)) * BitVecVal(10000, 64)) + LShR(v2, 32)
+            expected64 = ZeroExt(32, q0) * BitVecVal(10000, 64) + ZeroExt(32, q1)
+
+            di = [Int(f"di_{i}") for i in range(8)]
+            for d in di:
+                s.add(d >= 0, d <= 9)
+            poly_bad = []
+            for r in range(0, 9):
+                lanes = [0] * (8 - r) + di[:r]
+                tree_sum = ((lanes[0] * 10 + lanes[1]) * 100 + (lanes[2] * 10 + lanes[3])) * 10000 + (
+                    (lanes[4] * 10 + lanes[5]) * 100 + (lanes[6] * 10 + lanes[7])
+                )
+                r_sum = sum(di[i] * (10 ** (r - 1 - i)) for i in range(r))
+                poly_bad.append(tree_sum != r_sum)
+            s.add(Or(v3 != expected64, *poly_bad))
+
+        dt += prove_unsat("T13d_swar_digits_fold10000", s_fold10000)
+        return dt
+
+    results.append(("T13_swar_parse_digits_0_to_8_exact_decimal", prove_swar_parse_digits()))
 
     return results
 
