@@ -32,12 +32,6 @@
 
 namespace flexser::core {
 
-enum class KeyCheckResult : uint8_t {
-    Unique = 0,
-    DuplicateExact = 1,
-    PossibleLongDuplicate = 2,
-};
-
 struct ScopeKeyGuard {
     static constexpr uint8_t kPromoted = 5u;
     uint32_t scope_id = 0u;
@@ -50,12 +44,15 @@ struct ScopeKeyGuard {
     }
 
     [[nodiscard]] FLEXSER_AINLINE bool contains(
-        const char* kptr, size_t klen, const char* end_guard,
+        uint32_t koff, uint32_t klen, bool karena,
+        const char* src_base, const char* src_end, const StringArena& arena,
         const FastKeyDedupTable& table) const noexcept {
         if (inline_cnt == kPromoted) {
-            return table.contains_key(scope_id, kptr, klen, end_guard);
+            return table.contains_key(scope_id, koff, klen, karena, src_base, src_end, arena);
         }
         if (klen > 7u || inline_cnt == 0u) return false;
+        const char* kptr = (karena ? arena.base() : src_base) + koff;
+        const char* end_guard = karena ? (arena.base() + arena.size()) : src_end;
         const uint64_t raw = (static_cast<size_t>(end_guard - kptr) >= 8u)
             ? (flexser::detail::load_u64_le(kptr) & ((uint64_t{1} << (klen * 8u)) - 1ULL))
             : flexser::detail::pack_first8(kptr, klen);
@@ -66,32 +63,32 @@ struct ScopeKeyGuard {
         return false;
     }
 
-    [[nodiscard]] FLEXSER_AINLINE KeyCheckResult insert_unique(
-        const char* kptr, size_t klen, const char* end_guard,
+    [[nodiscard]] FLEXSER_AINLINE bool insert_unique(
+        uint32_t koff, uint32_t klen, bool karena,
+        const char* src_base, const char* src_end, const StringArena& arena,
         FastKeyDedupTable& table, bool& table_initialized, size_t hint_input_bytes) {
         if (inline_cnt == kPromoted) {
-            if (!table.insert_unique(scope_id, kptr, klen, end_guard)) [[unlikely]] {
-                return (klen <= 8u) ? KeyCheckResult::DuplicateExact
-                                    : KeyCheckResult::PossibleLongDuplicate;
-            }
-            return KeyCheckResult::Unique;
+            return table.insert_unique(scope_id, koff, klen, karena, src_base, src_end, arena);
         }
         if (inline_cnt < 4u && klen <= 7u) [[likely]] {
+            const char* kptr = (karena ? arena.base() : src_base) + koff;
+            const char* end_guard = karena ? (arena.base() + arena.size()) : src_end;
             const uint64_t raw = (static_cast<size_t>(end_guard - kptr) >= 8u)
                 ? (flexser::detail::load_u64_le(kptr) & ((uint64_t{1} << (klen * 8u)) - 1ULL))
                 : flexser::detail::pack_first8(kptr, klen);
             const uint64_t kw = (raw << 8) | static_cast<uint64_t>(klen);
             for (uint8_t i = 0; i < inline_cnt; ++i) {
-                if (inline_kw[i] == kw) [[unlikely]] return KeyCheckResult::DuplicateExact;
+                if (inline_kw[i] == kw) [[unlikely]] return false;
             }
             inline_kw[inline_cnt++] = kw;
-            return KeyCheckResult::Unique;
+            return true;
         }
-        return insert_unique_cold(kptr, klen, end_guard, table, table_initialized, hint_input_bytes);
+        return insert_unique_cold(koff, klen, karena, src_base, src_end, arena, table, table_initialized, hint_input_bytes);
     }
 
-    [[nodiscard]] FLEXSER_NOINLINE_COLD KeyCheckResult insert_unique_cold(
-        const char* kptr, size_t klen, const char* end_guard,
+    [[nodiscard]] FLEXSER_NOINLINE_COLD bool insert_unique_cold(
+        uint32_t koff, uint32_t klen, bool karena,
+        const char* src_base, const char* src_end, const StringArena& arena,
         FastKeyDedupTable& table, bool& table_initialized, size_t hint_input_bytes) {
         if (!table_initialized) {
             table_initialized = true;
@@ -100,19 +97,11 @@ struct ScopeKeyGuard {
         if (inline_cnt < kPromoted) {
             for (uint8_t i = 0; i < inline_cnt; ++i) {
                 const uint64_t kw = inline_kw[i];
-                const size_t ilen = static_cast<size_t>(kw & 0xFFu);
-                char kbuf[8];
-                const uint64_t raw = kw >> 8;
-                std::memcpy(kbuf, &raw, 8u);
-                (void)table.insert_unique(scope_id, kbuf, ilen, kbuf + 8u);
+                table.insert_short_word(scope_id, kw >> 8, static_cast<uint32_t>(kw & 0xFFu));
             }
             inline_cnt = kPromoted;
         }
-        if (!table.insert_unique(scope_id, kptr, klen, end_guard)) [[unlikely]] {
-            return (klen <= 8u) ? KeyCheckResult::DuplicateExact
-                                : KeyCheckResult::PossibleLongDuplicate;
-        }
-        return KeyCheckResult::Unique;
+        return table.insert_unique(scope_id, koff, klen, karena, src_base, src_end, arena);
     }
 };
 
@@ -188,8 +177,6 @@ struct RawTapeEmitter {
 
     [[nodiscard]] uint32_t resolve_key_len(uint32_t idx) const noexcept;
     [[nodiscard]] uint32_t resolve_val_len(uint32_t idx) const noexcept;
-    [[nodiscard]] std::string_view node_key_view(uint32_t idx, const char* input_base) const noexcept;
-    [[nodiscard]] bool has_open_child_key(uint32_t open_obj_idx, std::string_view key, const char* input_base) const noexcept;
 
     [[nodiscard]] bool clone_subtree(
         uint32_t src_idx, uint32_t new_parent_idx,

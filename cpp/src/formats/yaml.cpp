@@ -728,14 +728,10 @@ private:
     }
 
     [[nodiscard]] bool check_and_insert_map_key(
-        uint32_t open_map_idx, core::ScopeKeyGuard& guard,
+        uint32_t, core::ScopeKeyGuard& guard,
         uint32_t koff, uint32_t klen, bool karena, size_t err_off, Error& err) {
-        const char* kptr = karena ? (tb_.arena().base() + koff) : (src_.data() + koff);
-        const char* kend = karena ? (tb_.arena().base() + tb_.arena().size()) : (src_.data() + src_.size());
-        const auto res = guard.insert_unique(kptr, klen, kend, dedup_, dedup_init_, src_.size());
-        if (res == core::KeyCheckResult::DuplicateExact ||
-            (res == core::KeyCheckResult::PossibleLongDuplicate &&
-             emit_.has_open_child_key(open_map_idx, std::string_view(kptr, klen), src_.data()))) {
+        if (!guard.insert_unique(koff, klen, karena, src_.data(), src_.data() + src_.size(),
+                                 tb_.arena(), dedup_, dedup_init_, src_.size())) {
             err = Error{ErrorCode::InvalidSyntax, err_off, "duplicate YAML mapping key"};
             return false;
         }
@@ -985,10 +981,8 @@ private:
                 } else {
                     uint32_t mk_off = 0, mk_len = 0; bool mk_arena = false;
                     resolve_tok_span(ktok, mk_off, mk_len, mk_arena);
-                    const char* kptr = mk_arena ? (tb_.arena().base() + mk_off) : (src_.data() + mk_off);
-                    const char* kend = mk_arena ? (tb_.arena().base() + tb_.arena().size()) : (src_.data() + src_.size());
-                    if (is_merge_replay && guard.contains(kptr, mk_len, kend, dedup_) &&
-                        (mk_len <= 8u || emit_.has_open_child_key(map_idx, std::string_view(kptr, mk_len), src_.data()))) {
+                    if (is_merge_replay && guard.contains(mk_off, mk_len, mk_arena, src_.data(),
+                                                          src_.data() + src_.size(), tb_.arena(), dedup_)) {
                         if (has_colon && peek() != ',' && peek() != '}' && !skip_one_flow_val(err)) return false;
                     } else {
                         if (!check_and_insert_map_key(map_idx, guard, mk_off, mk_len, mk_arena, ktok.src_off, err)) return false;

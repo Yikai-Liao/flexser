@@ -71,36 +71,63 @@ public:
         }
     };
 
+    struct LongSpan {
+        uint32_t scope_id = 0;
+        uint32_t off = 0;
+        uint32_t len = 0;
+        bool in_arena = false;
+    };
+
     void reset(size_t min_cap = 256) {
-        set_.clear();
-        if (set_.capacity() < min_cap) set_.reserve(min_cap);
+        short_set_.clear();
+        long_map_.clear();
+        if (short_set_.capacity() < min_cap) short_set_.reserve(min_cap);
     }
     void release_if_huge(size_t max_slots = 262144u) noexcept {
-        if (set_.capacity() > max_slots) set_ = Set{};
+        if (short_set_.capacity() > max_slots) short_set_ = ShortSet{};
+        if (long_map_.capacity() > max_slots) long_map_ = LongMap{};
     }
 
-    [[nodiscard]] static FLEXSER_AINLINE ScopedKey make_scoped_key(
-        uint32_t scope_id, const char* kptr, size_t klen, const char* buf_end) noexcept {
-        const uint64_t w = (klen <= 8u)
-            ? flexser::detail::pack_first8_fast(kptr, klen, buf_end)
-            : (flexser::detail::load_u64_le(kptr) ^
-               (flexser::detail::load_u64_le(kptr + klen - 8u) * 0x9E3779B97F4A7C15ULL));
-        return ScopedKey{w, scope_id, static_cast<uint32_t>(klen)};
+    FLEXSER_AINLINE void insert_short_word(uint32_t scope_id, uint64_t w, uint32_t len) {
+        (void)short_set_.insert(ScopedKey{w, scope_id, len});
     }
 
     [[nodiscard]] FLEXSER_AINLINE bool insert_unique(
-        uint32_t scope_id, const char* kptr, size_t klen, const char* buf_end) {
-        return set_.insert(make_scoped_key(scope_id, kptr, klen, buf_end)).second;
+        uint32_t scope_id, uint32_t koff, uint32_t klen, bool karena,
+        const char* src_base, const char* src_end, const StringArena& arena) {
+        if (klen <= 8u) [[likely]] {
+            const char* kptr = (karena ? arena.base() : src_base) + koff;
+            const char* end_guard = karena ? (arena.base() + arena.size()) : src_end;
+            const uint64_t w = flexser::detail::pack_first8_fast(kptr, klen, end_guard);
+            return short_set_.insert(ScopedKey{w, scope_id, klen}).second;
+        }
+        return insert_long_cold(scope_id, koff, klen, karena, src_base, arena);
     }
 
     [[nodiscard]] FLEXSER_AINLINE bool contains_key(
-        uint32_t scope_id, const char* kptr, size_t klen, const char* buf_end) const noexcept {
-        return set_.contains(make_scoped_key(scope_id, kptr, klen, buf_end));
+        uint32_t scope_id, uint32_t koff, uint32_t klen, bool karena,
+        const char* src_base, const char* src_end, const StringArena& arena) const noexcept {
+        if (klen <= 8u) [[likely]] {
+            const char* kptr = (karena ? arena.base() : src_base) + koff;
+            const char* end_guard = karena ? (arena.base() + arena.size()) : src_end;
+            const uint64_t w = flexser::detail::pack_first8_fast(kptr, klen, end_guard);
+            return short_set_.contains(ScopedKey{w, scope_id, klen});
+        }
+        return contains_long_cold(scope_id, koff, klen, karena, src_base, arena);
     }
 
 private:
-    using Set = stria::flat_set<ScopedKey, ScopedKeyHash>;
-    Set set_;
+    [[nodiscard]] bool insert_long_cold(
+        uint32_t scope_id, uint32_t koff, uint32_t klen, bool karena,
+        const char* src_base, const StringArena& arena);
+    [[nodiscard]] bool contains_long_cold(
+        uint32_t scope_id, uint32_t koff, uint32_t klen, bool karena,
+        const char* src_base, const StringArena& arena) const noexcept;
+
+    using ShortSet = stria::flat_set<ScopedKey, ScopedKeyHash>;
+    using LongMap = stria::flat_map<uint64_t, LongSpan>;
+    ShortSet short_set_;
+    LongMap long_map_;
 };
 
 class GenerationKeyTable {

@@ -384,6 +384,21 @@ b = 123
     check(!yaml::parse("k0: 1\nk1: 2\nk2: 3\nk3: 4\nk4: 5\nabcdefghi: 6\nabcdefghi: 7\n"),
           "promoted YAML ScopeKeyGuard rejects duplicate long key");
 
+    constexpr std::string_view yaml_long_collision_src =
+        "k0: 1\nk1: 2\nk2: 3\nk3: 4\nk4: 5\n"
+        "prefix00_middleA_suffix99: 21\n"
+        "prefix00_middleB_suffix99: 22\n"
+        "\"prefix00_mid\\x43le_suffix99\": 23\n";
+    auto y_lcol_doc = yaml::parse(yaml_long_collision_src);
+    check(y_lcol_doc &&
+          y_lcol_doc->root()["prefix00_middleA_suffix99"].as<int>() == 21 &&
+          y_lcol_doc->root()["prefix00_middleB_suffix99"].as<int>() == 22 &&
+          y_lcol_doc->root()["prefix00_midCle_suffix99"].as<int>() == 23,
+          "promoted YAML ScopeKeyGuard preserves long keys with identical prefix and suffix");
+    check(!yaml::parse("k0: 1\nk1: 2\nk2: 3\nk3: 4\nk4: 5\n"
+                       "prefix00_middleA_suffix99: 21\nprefix00_middleB_suffix99: 22\nprefix00_middleA_suffix99: 23\n"),
+          "promoted YAML ScopeKeyGuard rejects repeated long key after prefix/suffix sibling");
+
     constexpr std::string_view json_num_subarrays_src =
         "[[1], [2.5, -3.75], [4, 5, 6], [-7.125, 8.0, 9, -10]]";
     check(json::validate(json_num_subarrays_src).has_value(), "arbitrary-arity numeric subarrays validate");

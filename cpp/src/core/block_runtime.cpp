@@ -79,29 +79,6 @@ uint32_t RawTapeEmitter::resolve_val_len(uint32_t idx) const noexcept {
     return ov ? ov->val_len : 0u;
 }
 
-std::string_view RawTapeEmitter::node_key_view(uint32_t idx, const char* input_base) const noexcept {
-    const TapeNode& n = tape_base[idx];
-    const uint32_t klen = resolve_key_len(idx);
-    if (klen == 0u) return {};
-    const char* p = n.has_key_in_arena() ? (tb.arena().base() + n.key_or_len) : (input_base + n.key_or_len);
-    return std::string_view(p, klen);
-}
-
-bool RawTapeEmitter::has_open_child_key(
-    uint32_t open_obj_idx, std::string_view key, const char* input_base) const noexcept {
-    const uint32_t end = cur_idx();
-    const size_t tlen = key.size();
-    uint32_t cur = open_obj_idx + 1u;
-    while (cur < end) {
-        const TapeNode& cn = tape_base[cur];
-        if (cn.might_match_key_len(tlen) && flexser::detail::fast_eq(node_key_view(cur, input_base), key)) {
-            return true;
-        }
-        cur = cn.is_container() ? cn.val_or_end : (cur + 1u);
-    }
-    return false;
-}
-
 bool RawTapeEmitter::clone_subtree(
     uint32_t src_idx, uint32_t new_parent_idx,
     uint32_t koff, uint32_t klen, bool karena,
@@ -164,15 +141,8 @@ bool RawTapeEmitter::merge_object_children(
         const uint32_t klen = resolve_key_len(cur);
         const bool karena = cn.has_key_in_arena();
         const uint32_t koff = cn.key_or_len;
-        const char* kptr = karena ? (tb.arena().base() + koff) : (input_base + koff);
-        const char* kend_guard = karena ? (tb.arena().base() + tb.arena().size()) : input_end;
-        const std::string_view ksv(kptr, klen);
-        bool exists = dst_guard.contains(kptr, klen, kend_guard, dedup);
-        if (exists && klen > 8u) {
-            exists = has_open_child_key(open_dst_obj_idx, ksv, input_base);
-        }
-        if (!exists) {
-            (void)dst_guard.insert_unique(kptr, klen, kend_guard, dedup, dedup_init, hint_bytes);
+        if (!dst_guard.contains(koff, klen, karena, input_base, input_end, tb.arena(), dedup)) {
+            (void)dst_guard.insert_unique(koff, klen, karena, input_base, input_end, tb.arena(), dedup, dedup_init, hint_bytes);
             if (!clone_subtree(cur, open_dst_obj_idx, koff, klen, karena, byte_budget)) return false;
         }
         cur = next_cur;

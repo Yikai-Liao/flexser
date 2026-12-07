@@ -612,6 +612,39 @@ void ByteSink::put_backslash_escaped(std::string_view sv) {
 
 namespace flexser::core {
 
+bool FastKeyDedupTable::insert_long_cold(
+    uint32_t scope_id, uint32_t koff, uint32_t klen, bool karena,
+    const char* src_base, const StringArena& arena) {
+    const std::string_view sv((karena ? arena.base() : src_base) + koff, klen);
+    const uint64_t h = GenerationKeyTable::hash_key(scope_id, sv);
+    for (uint64_t q = h;; ++q) {
+        auto [it, inserted] = long_map_.try_emplace(q, LongSpan{scope_id, koff, klen, karena});
+        if (inserted) return true;
+        const LongSpan& e = it->second;
+        if (e.scope_id == scope_id && e.len == klen &&
+            flexser::detail::fast_eq(std::string_view((e.in_arena ? arena.base() : src_base) + e.off, e.len), sv)) {
+            return false;
+        }
+    }
+}
+
+bool FastKeyDedupTable::contains_long_cold(
+    uint32_t scope_id, uint32_t koff, uint32_t klen, bool karena,
+    const char* src_base, const StringArena& arena) const noexcept {
+    if (long_map_.empty()) return false;
+    const std::string_view sv((karena ? arena.base() : src_base) + koff, klen);
+    const uint64_t h = GenerationKeyTable::hash_key(scope_id, sv);
+    for (uint64_t q = h;; ++q) {
+        auto it = long_map_.find(q);
+        if (it == long_map_.end()) return false;
+        const LongSpan& e = it->second;
+        if (e.scope_id == scope_id && e.len == klen &&
+            flexser::detail::fast_eq(std::string_view((e.in_arena ? arena.base() : src_base) + e.off, e.len), sv)) {
+            return true;
+        }
+    }
+}
+
 MapReuseScratch& MapReuseScratch::tls() noexcept {
     thread_local MapReuseScratch sc;
     return sc;
