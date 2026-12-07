@@ -301,25 +301,28 @@ private:
     bool karena_ = false;
 };
 
+template <typename T>
+concept ReusableSeqContainer = requires(T& c, size_t n) {
+    c[n]; c.resize(n); c.data(); c.emplace_back(); c.pop_back();
+};
+
+template <typename T>
+concept ErasableMapContainer = requires(T& m) { m.erase(m.begin()); };
+
 template <typename RawT>
 class DirectSink {
     using UnwrappedRef = decltype(serde::detail::unwrap_all(std::declval<RawT&>()));
     using Clean = std::remove_cvref_t<UnwrappedRef>;
 
-    template <typename Fn>
-    [[nodiscard]] FLEXSER_AINLINE bool with_val(Fn&& fn) {
-        if constexpr (reflect::is_optional_v<Clean>) {
-            if (!out_.has_value()) out_.emplace();
-            DirectSink<typename Clean::value_type> sub(*out_, forbid_views_);
-            return fn(sub);
-        } else {
-            return fn(*this);
-        }
+    [[nodiscard]] FLEXSER_AINLINE auto sub_opt() requires reflect::is_optional_v<Clean> {
+        if (!out_.has_value()) out_.emplace();
+        return DirectSink<typename Clean::value_type>(*out_, forbid_views_);
     }
 
     template <typename IntT>
     [[nodiscard]] FLEXSER_AINLINE bool assign_int(IntT v, size_t off, Error& err) {
-        if constexpr (std::is_integral_v<Clean> && !std::same_as<Clean, bool>) {
+        if constexpr (reflect::is_optional_v<Clean>) return sub_opt().assign_int(v, off, err);
+        else if constexpr (std::is_integral_v<Clean> && !std::same_as<Clean, bool>) {
             if (!std::in_range<Clean>(v)) [[unlikely]] {
                 err = Error{ErrorCode::TypeMismatch, off, "integer out of range"};
                 return false;
@@ -353,38 +356,28 @@ public:
     }
 
     [[nodiscard]] FLEXSER_AINLINE bool on_bool(bool v, size_t off, Error& err) {
-        return with_val([&](auto& s) -> bool {
-            using T = typename std::remove_cvref_t<decltype(s)>::target_type;
-            if constexpr (std::same_as<T, bool>) { s.out_ = v; return true; }
-            err = Error{ErrorCode::TypeMismatch, off, "expected boolean target"};
-            return false;
-        });
+        if constexpr (reflect::is_optional_v<Clean>) return sub_opt().on_bool(v, off, err);
+        else if constexpr (std::same_as<Clean, bool>) { out_ = v; return true; }
+        err = Error{ErrorCode::TypeMismatch, off, "expected boolean target"};
+        return false;
     }
 
-    [[nodiscard]] FLEXSER_AINLINE bool on_i64(int64_t v, size_t off, Error& err) {
-        return with_val([&](auto& s) { return s.assign_int(v, off, err); });
-    }
-    [[nodiscard]] FLEXSER_AINLINE bool on_u64(uint64_t v, size_t off, Error& err) {
-        return with_val([&](auto& s) { return s.assign_int(v, off, err); });
-    }
+    [[nodiscard]] FLEXSER_AINLINE bool on_i64(int64_t v, size_t off, Error& err) { return assign_int(v, off, err); }
+    [[nodiscard]] FLEXSER_AINLINE bool on_u64(uint64_t v, size_t off, Error& err) { return assign_int(v, off, err); }
 
     [[nodiscard]] FLEXSER_AINLINE bool on_f64(double v, size_t off, Error& err) {
-        return with_val([&](auto& s) -> bool {
-            using T = typename std::remove_cvref_t<decltype(s)>::target_type;
-            if constexpr (std::is_floating_point_v<T>) { s.out_ = static_cast<T>(v); return true; }
-            err = Error{ErrorCode::TypeMismatch, off, "expected floating-point target"};
-            return false;
-        });
+        if constexpr (reflect::is_optional_v<Clean>) return sub_opt().on_f64(v, off, err);
+        else if constexpr (std::is_floating_point_v<Clean>) { out_ = static_cast<Clean>(v); return true; }
+        err = Error{ErrorCode::TypeMismatch, off, "expected floating-point target"};
+        return false;
     }
 
     [[nodiscard]] FLEXSER_AINLINE bool on_number(const NumberToken& tok, Error& err) {
-        return with_val([&](auto& s) -> bool {
-            using T = typename std::remove_cvref_t<decltype(s)>::target_type;
-            if constexpr (std::is_arithmetic_v<T> && !std::same_as<T, bool>)
-                return serde::detail::decode_strict_number(tok.raw, tok.offset, s.out_, err);
-            err = Error{ErrorCode::TypeMismatch, tok.offset, "expected numeric target"};
-            return false;
-        });
+        if constexpr (reflect::is_optional_v<Clean>) return sub_opt().on_number(tok, err);
+        else if constexpr (std::is_arithmetic_v<Clean> && !std::same_as<Clean, bool>)
+            return serde::detail::decode_strict_number(tok.raw, tok.offset, out_, err);
+        err = Error{ErrorCode::TypeMismatch, tok.offset, "expected numeric target"};
+        return false;
     }
 
     [[nodiscard]] FLEXSER_AINLINE bool on_borrowed_string(const char* ptr, size_t len, size_t off, Error& err) {
@@ -400,44 +393,42 @@ public:
     }
 
     [[nodiscard]] FLEXSER_AINLINE bool on_string(const StringToken& tok, Error& err) {
-        return with_val([&](auto& s) -> bool {
-            using T = typename std::remove_cvref_t<decltype(s)>::target_type;
-            if constexpr (std::same_as<T, std::string_view>) {
-                if (!tok.bytes.empty() && (s.forbid_views_ || tok.origin != StringOrigin::InputBorrowed)) [[unlikely]] {
-                    err = Error{ErrorCode::UnbufferedEscapeInView, tok.offset, "string_view requires retained Document"};
-                    return false;
-                }
-                s.out_ = tok.bytes.empty() ? std::string_view{} : tok.bytes;
-                return true;
-            } else if constexpr (std::same_as<T, std::string>) {
-                const size_t n = tok.bytes.size();
-                if (s.out_.size() == n) [[likely]] {
-                    if (n >= 8u && n <= 16u) [[likely]] {
-                        std::memcpy(s.out_.data(), tok.bytes.data(), 8u);
-                        std::memcpy(s.out_.data() + n - 8u, tok.bytes.data() + n - 8u, 8u);
-                        return true;
-                    }
-                    if (n > 0u) std::memcpy(s.out_.data(), tok.bytes.data(), n);
-                    return true;
-                }
-                s.out_.assign(tok.bytes.data(), n);
-                return true;
-            } else if constexpr (reflect::is_byte_span_v<T>) {
-                if (!tok.bytes.empty() && (s.forbid_views_ || tok.origin != StringOrigin::InputBorrowed)) [[unlikely]] {
-                    err = Error{ErrorCode::UnbufferedEscapeInView, tok.offset, "byte span requires persistent buffer"};
-                    return false;
-                }
-                s.out_ = T(reinterpret_cast<typename T::element_type*>(tok.bytes.data()), tok.bytes.size());
-                return true;
-            } else if constexpr (reflect::is_byte_vector_v<T>) {
-                const auto* p = reinterpret_cast<const typename T::value_type*>(tok.bytes.data());
-                s.out_.assign(p, p + tok.bytes.size());
-                return true;
-            } else {
-                err = Error{ErrorCode::TypeMismatch, tok.offset, "expected string target"};
+        if constexpr (reflect::is_optional_v<Clean>) return sub_opt().on_string(tok, err);
+        else if constexpr (std::same_as<Clean, std::string_view>) {
+            if (!tok.bytes.empty() && (forbid_views_ || tok.origin != StringOrigin::InputBorrowed)) [[unlikely]] {
+                err = Error{ErrorCode::UnbufferedEscapeInView, tok.offset, "string_view requires retained Document"};
                 return false;
             }
-        });
+            out_ = tok.bytes.empty() ? std::string_view{} : tok.bytes;
+            return true;
+        } else if constexpr (std::same_as<Clean, std::string>) {
+            const size_t n = tok.bytes.size();
+            if (out_.size() == n) [[likely]] {
+                if (n >= 8u && n <= 16u) [[likely]] {
+                    std::memcpy(out_.data(), tok.bytes.data(), 8u);
+                    std::memcpy(out_.data() + n - 8u, tok.bytes.data() + n - 8u, 8u);
+                    return true;
+                }
+                if (n > 0u) std::memcpy(out_.data(), tok.bytes.data(), n);
+                return true;
+            }
+            out_.assign(tok.bytes.data(), n);
+            return true;
+        } else if constexpr (reflect::is_byte_span_v<Clean>) {
+            if (!tok.bytes.empty() && (forbid_views_ || tok.origin != StringOrigin::InputBorrowed)) [[unlikely]] {
+                err = Error{ErrorCode::UnbufferedEscapeInView, tok.offset, "byte span requires persistent buffer"};
+                return false;
+            }
+            out_ = Clean(reinterpret_cast<typename Clean::element_type*>(tok.bytes.data()), tok.bytes.size());
+            return true;
+        } else if constexpr (reflect::is_byte_vector_v<Clean>) {
+            const auto* bp = reinterpret_cast<const typename Clean::value_type*>(tok.bytes.data());
+            out_.assign(bp, bp + tok.bytes.size());
+            return true;
+        } else {
+            err = Error{ErrorCode::TypeMismatch, tok.offset, "expected string target"};
+            return false;
+        }
     }
 
     [[nodiscard]] FLEXSER_AINLINE bool on_bytes(const BytesToken& tok, Error& err) {
@@ -447,73 +438,70 @@ public:
 
     template <bool Append = false, typename BodyFn>
     [[nodiscard]] FLEXSER_AINLINE bool enter_array(size_t size_hint, size_t off, BodyFn&& body, Error& err) {
-        return with_val([&](auto& s) -> bool {
-            using T = typename std::remove_cvref_t<decltype(s)>::target_type;
-            if constexpr (reflect::is_std_array_v<T>) {
-                size_t idx = 0;
-                FixedArrScope<T> scope{s.out_, idx, s.forbid_views_};
-                if (!body(scope, err)) return false;
-                if (idx != std::tuple_size_v<T>) {
-                    err = Error{ErrorCode::TypeMismatch, off, "fixed std::array length mismatch"};
-                    return false;
-                }
-                return true;
-            } else if constexpr (reflect::SequenceContainerLike<T> && !reflect::is_byte_vector_v<T>) {
-                constexpr bool kReuse = requires { s.out_[size_t{}]; s.out_.resize(size_t{}); s.out_.data(); s.out_.emplace_back(); s.out_.pop_back(); };
-                if constexpr (kReuse) {
-                    const size_t start_idx = Append ? s.out_.size() : 0u;
-                    if (size_hint > 0u && s.out_.capacity() < start_idx + size_hint)
-                        s.out_.reserve(start_idx + std::min<size_t>(size_hint, 65536u));
-                    SeqScope<T, true> scope{s.out_, start_idx, s.forbid_views_};
-                    if (!body(scope, err)) return false;
-                    if (s.out_.size() > scope.idx) s.out_.resize(scope.idx);
-                    return true;
-                } else {
-                    if constexpr (!Append) s.out_.clear();
-                    SeqScope<T, false> scope{s.out_, 0u, s.forbid_views_};
-                    return body(scope, err);
-                }
-            } else {
-                err = Error{ErrorCode::TypeMismatch, off, "expected sequence container target"};
+        if constexpr (reflect::is_optional_v<Clean>) {
+            return sub_opt().template enter_array<Append>(size_hint, off, std::forward<BodyFn>(body), err);
+        } else if constexpr (reflect::is_std_array_v<Clean>) {
+            size_t idx = 0;
+            FixedArrScope<Clean> scope{out_, idx, forbid_views_};
+            if (!body(scope, err)) return false;
+            if (idx != std::tuple_size_v<Clean>) {
+                err = Error{ErrorCode::TypeMismatch, off, "fixed std::array length mismatch"};
                 return false;
             }
-        });
+            return true;
+        } else if constexpr (reflect::SequenceContainerLike<Clean> && !reflect::is_byte_vector_v<Clean>) {
+            if constexpr (ReusableSeqContainer<Clean>) {
+                const size_t start_idx = Append ? out_.size() : 0u;
+                if (size_hint > 0u && out_.capacity() < start_idx + size_hint)
+                    out_.reserve(start_idx + std::min<size_t>(size_hint, 65536u));
+                SeqScope<Clean, true> scope{out_, start_idx, forbid_views_};
+                if (!body(scope, err)) return false;
+                if (out_.size() > scope.idx) out_.resize(scope.idx);
+                return true;
+            } else {
+                if constexpr (!Append) out_.clear();
+                SeqScope<Clean, false> scope{out_, 0u, forbid_views_};
+                return body(scope, err);
+            }
+        } else {
+            err = Error{ErrorCode::TypeMismatch, off, "expected sequence container target"};
+            return false;
+        }
     }
 
     template <bool Merge = false, typename BodyFn>
     [[nodiscard]] FLEXSER_AINLINE bool enter_object(size_t, size_t off, BodyFn&& body, Error& err) {
-        return with_val([&](auto& s) -> bool {
-            using T = typename std::remove_cvref_t<decltype(s)>::target_type;
-            if constexpr (reflect::StringMapLike<T>) {
-                core::MapReuseScratch local_sc;
-                core::MapReuseScratch* sc_ptr = nullptr;
-                bool owns_tls = false;
-                MapScope<T, Merge> scope{s.out_, nullptr, 0u, false, s.forbid_views_};
-                if constexpr (!Merge && MapScope<T, Merge>::kRefIter && requires { s.out_.erase(s.out_.begin()); }) {
-                    auto& tls_sc = core::MapReuseScratch::tls();
-                    if (!s.out_.empty()) [[likely]] {
-                        if (!tls_sc.in_use) [[likely]] { tls_sc.in_use = true; owns_tls = true; sc_ptr = &tls_sc; }
-                        else sc_ptr = &local_sc;
-                        scope.init_reuse(*sc_ptr);
-                    } else if (tls_sc.cached_map == &s.out_) tls_sc.cached_map = nullptr;
-                } else if constexpr (!Merge) {
-                    s.out_.clear();
-                }
-                const bool ok = body(scope, err);
-                if (ok && scope.reuse_active && scope.visited_unique < s.out_.size()) [[unlikely]]
-                    scope.flush_unvisited();
-                if (owns_tls) sc_ptr->in_use = false;
-                return ok;
-            } else if constexpr (reflect::ReflectableAggregate<T>) {
-                StructScope<T, Merge> scope{s.out_, s.forbid_views_};
-                if (!body(scope, err)) return false;
-                scope.finalize_omitted_fields();
-                return true;
-            } else {
-                err = Error{ErrorCode::TypeMismatch, off, "expected struct or map target for object"};
-                return false;
+        if constexpr (reflect::is_optional_v<Clean>) {
+            return sub_opt().template enter_object<Merge>(0u, off, std::forward<BodyFn>(body), err);
+        } else if constexpr (reflect::StringMapLike<Clean>) {
+            core::MapReuseScratch local_sc;
+            core::MapReuseScratch* sc_ptr = nullptr;
+            bool owns_tls = false;
+            MapScope<Clean, Merge> scope{out_, nullptr, 0u, false, forbid_views_};
+            if constexpr (!Merge && MapScope<Clean, Merge>::kRefIter && ErasableMapContainer<Clean>) {
+                auto& tls_sc = core::MapReuseScratch::tls();
+                if (!out_.empty()) [[likely]] {
+                    if (!tls_sc.in_use) [[likely]] { tls_sc.in_use = true; owns_tls = true; sc_ptr = &tls_sc; }
+                    else sc_ptr = &local_sc;
+                    scope.init_reuse(*sc_ptr);
+                } else if (tls_sc.cached_map == &out_) tls_sc.cached_map = nullptr;
+            } else if constexpr (!Merge) {
+                out_.clear();
             }
-        });
+            const bool ok = body(scope, err);
+            if (ok && scope.reuse_active && scope.visited_unique < out_.size()) [[unlikely]]
+                scope.flush_unvisited();
+            if (owns_tls) sc_ptr->in_use = false;
+            return ok;
+        } else if constexpr (reflect::ReflectableAggregate<Clean>) {
+            StructScope<Clean, Merge> scope{out_, forbid_views_};
+            if (!body(scope, err)) return false;
+            scope.finalize_omitted_fields();
+            return true;
+        } else {
+            err = Error{ErrorCode::TypeMismatch, off, "expected struct or map target for object"};
+            return false;
+        }
     }
 
 private:
