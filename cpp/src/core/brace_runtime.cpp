@@ -457,15 +457,24 @@ template <bool BuildTape, bool AllowNested>
     return true;
 }
 
+// Exact worst-case TapeNode upper bound for any valid or unclosed JSON input:
+// up to `d <= min(len, max_depth)` unclosed containers (1B/node) + `(len - d)/2` closed nodes + root/slack.
+constexpr size_t BRACE_DOM_SAFE_MARGIN = 72u;
+[[nodiscard]] constexpr size_t max_brace_tape_nodes(size_t len, uint32_t max_depth) noexcept {
+    const size_t unclosed = (len < max_depth) ? len : static_cast<size_t>(max_depth);
+    return ((len + unclosed) / 2u) + 16u;
+}
+
 template <bool BuildTape>
 [[nodiscard]] bool run_brace_dom(
     std::string_view input, size_t bom, uint32_t max_depth, bool validate_utf8,
     TapeBuilder* __restrict tb, Error& err) {
-    const char* p = input.data();
-    const char* const base_in = p;
-    const size_t len = input.size();
-    const char* const end_in = p + len;
-    const char* const safe_end = (len >= 72u) ? (end_in - 72u) : base_in;
+    const auto win = dsl::SafeInputWindow::from_stripped(input, bom, BRACE_DOM_SAFE_MARGIN);
+    const char* p = win.base;
+    const char* const base_in = win.base;
+    const size_t len = win.size();
+    const char* const end_in = win.end;
+    const char* const safe_end = win.safe_end;
     uint32_t depth_rem = max_depth;
 
     TapeNode* out = nullptr;
@@ -473,7 +482,7 @@ template <bool BuildTape>
     StringArena* __restrict arena = nullptr;
     PodBuffer<OverflowSpan>* __restrict overflows = nullptr;
     if constexpr (BuildTape) {
-        out = tb->reserve_raw_batch((len / 2u) + max_depth + 16u);
+        out = tb->reserve_raw_batch(max_brace_tape_nodes(len, max_depth));
         tape_base = tb->nodes().data();
         arena = &tb->arena();
         overflows = &tb->overflows();
@@ -976,7 +985,7 @@ Result<void> parse_strict_brace_dom(
     if (!TapeBuilder::check_input_size(raw_input.size(), err)) return err;
     std::string_view input = raw_input;
     const size_t bom = flexser::detail::strip_utf8_bom(input);
-    TapeBuilder tb(doc, fmt, input.data(), input.size(), (input.size() / 2u) + opts.max_depth + 16u);
+    TapeBuilder tb(doc, fmt, input.data(), input.size(), max_brace_tape_nodes(input.size(), opts.max_depth));
     if (!run_brace_dom<true>(input, bom, opts.max_depth, opts.validate_utf8, &tb, err)) return err;
     return {};
 }

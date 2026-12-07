@@ -43,12 +43,13 @@ template <typename T>
     hard_err = false;
     using Clean = std::remove_cvref_t<decltype(serde::detail::unwrap_all(out))>;
     if constexpr (reflect::ReflectableAggregate<Clean>) {
-        std::string_view sv = raw_input;
-        const size_t bom = flexser::detail::strip_utf8_bom(sv);
-        if (sv.size() < core::SAFE_SHAPE_READ_MARGIN) return false;
-        const char* const base = sv.data();
-        const char* const end = base + sv.size();
-        const char* const safe_end = end - core::SAFE_SHAPE_READ_MARGIN;
+        const auto win = dsl::SafeInputWindow::from_raw(raw_input, core::SAFE_SHAPE_READ_MARGIN);
+        if (!win.has_safe_zone()) return false;
+        const std::string_view sv = win.view();
+        const size_t bom = win.bom;
+        const char* const base = win.base;
+        const char* const end = win.end;
+        const char* const safe_end = win.safe_end;
         const char* p = base;
         if ((static_cast<uint8_t>((*p | 0x20) - 'a') > 25u) && *p != '_') return false;
         while (p < safe_end && core::kIdentByteLut[static_cast<uint8_t>(*p)]) ++p;

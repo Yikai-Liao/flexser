@@ -63,6 +63,7 @@ struct OverflowSpan {
 class Document;
 class TapeBuilder;
 class DocumentStorage;
+namespace core { struct RawTapeEmitter; }
 
 struct alignas(16) TapeNode {
     uint32_t key_or_len;
@@ -95,12 +96,7 @@ struct alignas(16) TapeNode {
         return kind() == NodeKind::Element && (meta & kValArenaFlag) != 0;
     }
 
-    [[nodiscard]] FLEXSER_AINLINE uint32_t raw_key_len() const noexcept {
-        return (meta >> kKeyLenShift) & kKeySentinel;
-    }
-    [[nodiscard]] FLEXSER_AINLINE uint32_t raw_val_len() const noexcept {
-        return (meta >> kValLenShift) & kValSentinel;
-    }
+    [[nodiscard]] FLEXSER_AINLINE bool has_key() const noexcept { return raw_key_len() > 0u; }
     [[nodiscard]] FLEXSER_AINLINE bool has_len_overflow() const noexcept {
         return raw_key_len() == kKeySentinel || raw_val_len() == kValSentinel;
     }
@@ -149,8 +145,18 @@ private:
     static constexpr uint32_t kKeyLenShift     = 8u;
     static constexpr uint32_t kValLenShift     = 18u;
 
+    // Private packed-bitfield accessors: raw fields may hold kKeySentinel/kValSentinel
+    // on overflow, so all external consumers must resolve lengths via `TapeView::key_len/val_len`.
+    [[nodiscard]] FLEXSER_AINLINE uint32_t raw_key_len() const noexcept {
+        return (meta >> kKeyLenShift) & kKeySentinel;
+    }
+    [[nodiscard]] FLEXSER_AINLINE uint32_t raw_val_len() const noexcept {
+        return (meta >> kValLenShift) & kValSentinel;
+    }
+
     friend class TapeBuilder;
     friend class DocumentStorage;
+    friend struct core::RawTapeEmitter;
 };
 
 static_assert(sizeof(TapeNode) == 16, "TapeNode must be strictly 16 bytes");

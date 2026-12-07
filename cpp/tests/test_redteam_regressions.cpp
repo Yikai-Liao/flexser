@@ -297,6 +297,30 @@ int main() {
         assert(!flexser::arrow::import_view_from_c<ArrowRow>(sc.ref(), bad_buf).has_value());
     }
 
-    std::cout << "ALL 18 RED-TEAM REGRESSION SUITES PASSED!\n";
+    // 19. Architectural invariant authorities: SafeInputWindow, StringArena::realloc_slice, private TapeNode raw bitfields, tight depth reservation!
+    {
+        auto has_public_raw_key = []<typename T>() consteval { return requires(const T& n) { n.raw_key_len(); }; };
+        auto has_public_raw_val = []<typename T>() consteval { return requires(const T& n) { n.raw_val_len(); }; };
+        static_assert(!has_public_raw_key.template operator()<flexser::TapeNode>(),
+                      "TapeNode::raw_key_len() must stay private; resolve via TapeView::key_len");
+        static_assert(!has_public_raw_val.template operator()<flexser::TapeNode>(),
+                      "TapeNode::raw_val_len() must stay private; resolve via TapeView::val_len");
+
+        std::string bom_short = "\xEF\xBB\xBF" + std::string(103, 'x');
+        const auto win = flexser::dsl::SafeInputWindow::from_raw(bom_short, flexser::core::SAFE_SHAPE_READ_MARGIN);
+        assert(win.bom == 3u && win.size() == 103u && !win.has_safe_zone() && win.safe_end == win.base);
+
+        flexser::StringArena arena;
+        uint32_t off = 0u;
+        char* p = arena.alloc_raw(64u, off);
+        std::memset(p, 'Z', 40u);
+        char* p2 = arena.realloc_slice(off, 40u, 32768u);
+        assert(std::string_view(p2, 40u) == std::string(40, 'Z'));
+
+        auto tiny = flexser::json::parse("[1,2,3]", {.max_depth = 1000000u}).value();
+        assert(tiny.memory_bytes_used() < 4096u);
+    }
+
+    std::cout << "ALL 19 RED-TEAM REGRESSION SUITES PASSED!\n";
     return 0;
 }
