@@ -56,35 +56,51 @@ struct MapReuseScratch {
 
 class FastKeyDedupTable {
 public:
+    struct ScopedKey {
+        uint64_t w = 0;
+        uint32_t scope_id = 0;
+        uint32_t len = 0;
+        constexpr bool operator==(const ScopedKey&) const noexcept = default;
+    };
+
+    struct ScopedKeyHash {
+        [[nodiscard]] FLEXSER_AINLINE size_t operator()(const ScopedKey& k) const noexcept {
+            const uint64_t meta = (static_cast<uint64_t>(k.scope_id) << 32) | k.len;
+            const uint64_t x = (k.w ^ (meta * 0x9E3779B97F4A7C15ULL)) * 0xBF58476D1CE4E5B9ULL;
+            return static_cast<size_t>(x ^ (x >> 31));
+        }
+    };
+
     void reset(size_t min_cap = 256) {
         set_.clear();
         if (set_.capacity() < min_cap) set_.reserve(min_cap);
     }
     void release_if_huge(size_t max_slots = 262144u) noexcept {
-        if (set_.capacity() > max_slots) set_ = stria::flat_set<uint64_t>{};
+        if (set_.capacity() > max_slots) set_ = Set{};
     }
 
-    [[nodiscard]] static FLEXSER_AINLINE uint64_t pack_scoped(
+    [[nodiscard]] static FLEXSER_AINLINE ScopedKey make_scoped_key(
         uint32_t scope_id, const char* kptr, size_t klen, const char* buf_end) noexcept {
         const uint64_t w = (klen <= 8u)
             ? flexser::detail::pack_first8_fast(kptr, klen, buf_end)
             : (flexser::detail::load_u64_le(kptr) ^
                (flexser::detail::load_u64_le(kptr + klen - 8u) * 0x9E3779B97F4A7C15ULL));
-        return w ^ ((static_cast<uint64_t>(scope_id) * 0xBF58476D1CE4E5B9ULL) + (static_cast<uint64_t>(klen) << 40));
+        return ScopedKey{w, scope_id, static_cast<uint32_t>(klen)};
     }
 
     [[nodiscard]] FLEXSER_AINLINE bool insert_unique(
         uint32_t scope_id, const char* kptr, size_t klen, const char* buf_end) {
-        return set_.insert(pack_scoped(scope_id, kptr, klen, buf_end)).second;
+        return set_.insert(make_scoped_key(scope_id, kptr, klen, buf_end)).second;
     }
 
     [[nodiscard]] FLEXSER_AINLINE bool contains_key(
         uint32_t scope_id, const char* kptr, size_t klen, const char* buf_end) const noexcept {
-        return set_.contains(pack_scoped(scope_id, kptr, klen, buf_end));
+        return set_.contains(make_scoped_key(scope_id, kptr, klen, buf_end));
     }
 
 private:
-    stria::flat_set<uint64_t> set_;
+    using Set = stria::flat_set<ScopedKey, ScopedKeyHash>;
+    Set set_;
 };
 
 class GenerationKeyTable {

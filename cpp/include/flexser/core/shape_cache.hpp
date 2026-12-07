@@ -121,14 +121,15 @@ template <char Delim>
     const uint8_t sep = static_cast<uint8_t>(wi >> (ri * 8u));
     const uint32_t ilen = neg + ri;
     if (sep == static_cast<uint8_t>('.')) [[likely]] {
-        const uint64_t wf = flexser::detail::load_u64_le(p + ilen + 1u);
+        const char* const pf = p + ilen + 1u;
+        const uint64_t wf = flexser::detail::load_u64_le(pf);
         const uint64_t nonf = ((wf - kZero) | (wf + kGt9)) & kHi;
         if (nonf == 0ULL) [[unlikely]] return false;
         const uint32_t rf = static_cast<uint32_t>(std::countr_zero(nonf) >> 3);
         if (rf > 0u && static_cast<uint8_t>(wf >> (rf * 8u)) == static_cast<uint8_t>(Delim)) [[likely]] {
             out_len = ilen + 1u + rf;
             out_kind = NodeKind::Float;
-            p += out_len + 1u;
+            p = pf + rf + 1u;
             return true;
         }
         return false;
@@ -152,55 +153,42 @@ template <const auto& StopLut = dsl::kDefaultStopLut>
     const uint64_t wi = flexser::detail::load_u64_le(p + neg);
     const uint64_t noni = ((wi - kZero) | (wi + kGt9)) & kHi;
     uint32_t ri = 0u;
+    uint8_t nc = 0u;
     if (noni != 0ULL) [[likely]] {
         ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
+        nc = static_cast<uint8_t>(wi >> (ri * 8u));
     } else {
         if (static_cast<uint8_t>(wi) == '0') [[unlikely]] return false;
         const uint64_t wi2 = flexser::detail::load_u64_le(p + neg + 8u);
         const uint64_t noni2 = ((wi2 - kZero) | (wi2 + kGt9)) & kHi;
         if (noni2 == 0ULL) [[unlikely]] return false;
-        ri = 8u + static_cast<uint32_t>(std::countr_zero(noni2) >> 3);
+        const uint32_t ri2 = static_cast<uint32_t>(std::countr_zero(noni2) >> 3);
+        ri = 8u + ri2;
+        nc = static_cast<uint8_t>(wi2 >> (ri2 * 8u));
     }
     if (ri == 0u || (ri > 1u && static_cast<uint8_t>(wi) == '0')) [[unlikely]] return false;
     const uint32_t ilen = neg + ri;
-    const char nc = p[ilen];
-    if (nc == '.') {
+    if (nc == static_cast<uint8_t>('.')) {
         const uint64_t wf = flexser::detail::load_u64_le(p + ilen + 1u);
         const uint64_t nonf = ((wf - kZero) | (wf + kGt9)) & kHi;
         if (nonf == 0ULL) [[unlikely]] return false;
         const uint32_t rf = static_cast<uint32_t>(std::countr_zero(nonf) >> 3);
-        const uint32_t flen = ilen + 1u + rf;
-        if (rf > 0u && StopLut[static_cast<uint8_t>(p[flen])]) [[likely]] {
-            out_len = flen;
+        const uint8_t ncf = static_cast<uint8_t>(wf >> (rf * 8u));
+        if (rf > 0u && StopLut[ncf]) [[likely]] {
+            out_len = ilen + 1u + rf;
             out_kind = NodeKind::Float;
-            p += flen;
+            p += out_len;
             return true;
         }
         return false;
     }
-    if (StopLut[static_cast<uint8_t>(nc)]) [[likely]] {
+    if (StopLut[nc]) [[likely]] {
         out_len = ilen;
         out_kind = NodeKind::Int;
         p += ilen;
         return true;
     }
     return false;
-}
-
-template <const auto& StopLut = dsl::kDefaultStopLut>
-[[nodiscard]] FLEXSER_AINLINE bool scan_int_span_swar(
-    const char*& __restrict p, uint32_t& out_len) noexcept {
-    NodeKind k = NodeKind::Null;
-    const char* q = p;
-    if (!scan_num_span_swar<StopLut>(q, out_len, k) || k != NodeKind::Int) [[unlikely]] return false;
-    p = q;
-    return true;
-}
-
-template <const auto& StopLut = dsl::kDefaultStopLut>
-[[nodiscard]] FLEXSER_AINLINE bool scan_float_span_swar(
-    const char*& __restrict p, uint32_t& out_len, NodeKind& out_kind) noexcept {
-    return scan_num_span_swar<StopLut>(p, out_len, out_kind);
 }
 
 template <char QuoteChar>

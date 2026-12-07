@@ -265,6 +265,42 @@ template <bool BuildTape>
     return true;
 }
 
+template <bool BuildTape, bool AllowEmpty>
+[[nodiscard]] FLEXSER_AINLINE bool try_scan_num_array(
+    const char*& __restrict p, const char* const base_in, const char* const safe_end,
+    uint32_t parent_idx, const RawSpan& key,
+    TapeNode*& __restrict out, TapeNode* const tape_base, uint32_t* out_arity = nullptr) noexcept {
+    const char* q = p;
+    TapeNode* const saved_out = out;
+    const uint32_t arr_idx = BuildTape ? static_cast<uint32_t>(out - tape_base) : 0u;
+    if constexpr (BuildTape) {
+        *out++ = TapeNode::make_container(NodeKind::Array, parent_idx, key.off, key.len, arr_idx + 1u, key.in_arena);
+    }
+    if constexpr (AllowEmpty) {
+        if (*q == ']') { ++q; p = q; return true; }
+    }
+    uint32_t cnt = 0u;
+    for (;;) {
+        if (q >= safe_end) [[unlikely]] { out = saved_out; return false; }
+        const uint32_t voff = static_cast<uint32_t>(q - base_in);
+        uint32_t nlen = 0u;
+        NodeKind nk = NodeKind::Float;
+        if (!core::scan_num_span_swar(q, nlen, nk)) [[unlikely]] { out = saved_out; return false; }
+        if constexpr (BuildTape) {
+            *out++ = TapeNode::make_fast_leaf(nk, arr_idx, 0u, 0u, voff, nlen, false, false, false);
+        }
+        ++cnt;
+        if (*q == ',') [[likely]] { ++q; q += (*q == ' '); continue; }
+        if (*q == ']') [[likely]] { ++q; break; }
+        out = saved_out;
+        return false;
+    }
+    if constexpr (BuildTape) tape_base[arr_idx].val_or_end = static_cast<uint32_t>(out - tape_base);
+    if (out_arity) *out_arity = cnt;
+    p = q;
+    return true;
+}
+
 template <bool BuildTape, bool AllowNested>
 [[nodiscard]] FLEXSER_AINLINE bool try_exec_predicted_object(
     const char*& __restrict p, const char* const base_in, const char* const safe_end, const char* const end_in,
@@ -379,27 +415,8 @@ template <bool BuildTape, bool AllowNested>
             if (fp.kind_hint == NodeKind::Array) {
                 if (vc != '[') [[unlikely]] return false;
                 ++q;
-                uint32_t sub_idx = 0u;
-                if constexpr (BuildTape) {
-                    sub_idx = static_cast<uint32_t>(out - tape_base);
-                    *out++ = TapeNode::make_container(NodeKind::Array, obj_idx, koff, fp.key_len, sub_idx + 1u, false);
-                }
-                if (*q == ']') { ++q; return true; }
-                for (;;) {
-                    if (q >= safe_end) [[unlikely]] return false;
-                    const uint32_t voff = static_cast<uint32_t>(q - base_in);
-                    uint32_t nlen = 0u;
-                    NodeKind nk = NodeKind::Int;
-                    if (!core::scan_num_span_swar(q, nlen, nk)) [[unlikely]] return false;
-                    if constexpr (BuildTape) {
-                        *out++ = TapeNode::make_fast_leaf(nk, sub_idx, 0u, 0u, voff, nlen, false, false, false);
-                    }
-                    if (*q == ',') { ++q; q += (*q == ' '); continue; }
-                    if (*q == ']') { ++q; break; }
-                    return false;
-                }
-                if constexpr (BuildTape) tape_base[sub_idx].val_or_end = static_cast<uint32_t>(out - tape_base);
-                return true;
+                return try_scan_num_array<BuildTape, true>(
+                    q, base_in, safe_end, obj_idx, RawSpan{koff, fp.key_len, false}, out, tape_base);
             }
         }
         if (vc != 't' && vc != 'f') [[unlikely]] return false;
@@ -677,70 +694,62 @@ template <bool BuildTape>
                 }
             }
             if (depth_rem > 0u) [[likely]] {
-                uint32_t pred_arity = frame.field_idx;
+                uint32_t pred_cnt = frame.field_idx;
                 uint32_t cur_idx = BuildTape ? static_cast<uint32_t>(out - tape_base) : 0u;
                 while (p < safe_end && *p == '[') {
-                    if (pred_arity == 2u) [[likely]] {
+                    if (pred_cnt > 0u) [[likely]] {
                         const char* q = p + 1u;
-                        const uint32_t off0 = static_cast<uint32_t>(q - base_in);
-                        uint32_t len0 = 0u;
-                        NodeKind k0 = NodeKind::Float;
-                        if (core::scan_num_delim_swar<','>(q, len0, k0)) [[likely]] {
+                        TapeNode* dst = out;
+                        if constexpr (BuildTape) {
+                            *dst++ = TapeNode::make_container(
+                                NodeKind::Array, frame.container_idx, 0u, 0u, cur_idx + 1u + pred_cnt, false);
+                        }
+                        bool pred_ok = true;
+                        for (uint32_t i = 1u; i < pred_cnt; ++i) {
+                            const uint32_t off_i = static_cast<uint32_t>(q - base_in);
+                            uint32_t len_i = 0u;
+                            NodeKind kind_i = NodeKind::Float;
+                            if (q >= safe_end || !core::scan_num_delim_swar<','>(q, len_i, kind_i)) [[unlikely]] {
+                                pred_ok = false;
+                                break;
+                            }
+                            if constexpr (BuildTape) {
+                                *dst++ = TapeNode::make_fast_leaf(kind_i, cur_idx, 0u, 0u, off_i, len_i, false, false, false);
+                            }
                             q += (*q == ' ');
-                            const uint32_t off1 = static_cast<uint32_t>(q - base_in);
-                            uint32_t len1 = 0u;
-                            NodeKind k1 = NodeKind::Float;
-                            if (core::scan_num_delim_swar<']'>(q, len1, k1)) [[likely]] {
+                        }
+                        if (pred_ok && q < safe_end) [[likely]] {
+                            const uint32_t off_n = static_cast<uint32_t>(q - base_in);
+                            uint32_t len_n = 0u;
+                            NodeKind kind_n = NodeKind::Float;
+                            if (core::scan_num_delim_swar<']'>(q, len_n, kind_n)) [[likely]] {
                                 if constexpr (BuildTape) {
-                                    out[0] = TapeNode::make_container(NodeKind::Array, frame.container_idx, 0u, 0u, cur_idx + 3u, false);
-                                    out[1] = TapeNode::make_fast_leaf(k0, cur_idx, 0u, 0u, off0, len0, false, false, false);
-                                    out[2] = TapeNode::make_fast_leaf(k1, cur_idx, 0u, 0u, off1, len1, false, false, false);
-                                    out += 3;
-                                    cur_idx += 3u;
+                                    *dst++ = TapeNode::make_fast_leaf(kind_n, cur_idx, 0u, 0u, off_n, len_n, false, false, false);
+                                    out = dst;
+                                    cur_idx += pred_cnt + 1u;
                                 }
                                 p = q;
                                 if (*p == ',') [[likely]] { ++p; p += (*p == ' '); continue; }
-                                frame.field_idx = 2u;
+                                frame.field_idx = static_cast<uint8_t>(pred_cnt);
                                 goto after_val;
                             }
                         }
-                        pred_arity = 0u;
+                        pred_cnt = 0u;
                     }
                     const char* q = p + 1u;
                     if (*q != '-' && static_cast<uint8_t>(*q - '0') > 9u) break;
-                    TapeNode* const saved_sub = out;
-                    const uint32_t sub_idx = cur_idx;
-                    if constexpr (BuildTape) {
-                        *out++ = TapeNode::make_container(NodeKind::Array, frame.container_idx, 0u, 0u, sub_idx + 1u, false);
-                    }
-                    bool sub_ok = true;
-                    uint32_t cur_arity = 0u;
-                    for (;;) {
-                        if (q >= safe_end) { sub_ok = false; break; }
-                        const uint32_t voff = static_cast<uint32_t>(q - base_in);
-                        uint32_t nlen = 0u;
-                        NodeKind nk = NodeKind::Float;
-                        if (!core::scan_num_span_swar(q, nlen, nk)) { sub_ok = false; break; }
-                        if constexpr (BuildTape) {
-                            *out++ = TapeNode::make_fast_leaf(nk, sub_idx, 0u, 0u, voff, nlen, false, false, false);
-                        }
-                        ++cur_arity;
-                        if (*q == ',') [[likely]] { ++q; q += (*q == ' '); continue; }
-                        if (*q == ']') [[likely]] { ++q; break; }
-                        sub_ok = false; break;
-                    }
-                    if (!sub_ok) { out = saved_sub; break; }
-                    if constexpr (BuildTape) {
-                        cur_idx = static_cast<uint32_t>(out - tape_base);
-                        tape_base[sub_idx].val_or_end = cur_idx;
-                    }
-                    if (cur_arity > 0u && cur_arity <= 64u) pred_arity = cur_arity;
+                    uint32_t cur_cnt = 0u;
+                    if (!try_scan_num_array<BuildTape, false>(
+                            q, base_in, safe_end, frame.container_idx, RawSpan{}, out, tape_base, &cur_cnt))
+                        break;
+                    if constexpr (BuildTape) cur_idx = static_cast<uint32_t>(out - tape_base);
+                    if (cur_cnt <= 64u) pred_cnt = cur_cnt;
                     p = q;
                     if (*p == ',') [[likely]] { ++p; p += (*p == ' '); continue; }
-                    frame.field_idx = static_cast<uint8_t>(pred_arity);
+                    frame.field_idx = static_cast<uint8_t>(pred_cnt);
                     goto after_val;
                 }
-                frame.field_idx = static_cast<uint8_t>(pred_arity);
+                frame.field_idx = static_cast<uint8_t>(pred_cnt);
             }
         }
 
@@ -798,33 +807,12 @@ template <bool BuildTape>
                 } else if (!is_obj && p < safe_end && key.len <= TapeNode::kMaxFastKey &&
                            (p[1] == '-' || static_cast<uint8_t>(p[1] - '0') <= 9u)) {
                     const char* q = p + 1u;
-                    TapeNode* const saved_out = out;
-                    uint32_t arr_idx = 0u;
-                    if constexpr (BuildTape) {
-                        arr_idx = static_cast<uint32_t>(out - tape_base);
-                        *out++ = TapeNode::make_container(NodeKind::Array, frame.container_idx, key.off, key.len, arr_idx + 1u, key.in_arena);
-                    }
-                    bool ok_1d = true;
-                    for (;;) {
-                        if (q >= safe_end) { ok_1d = false; break; }
-                        const uint32_t voff = static_cast<uint32_t>(q - base_in);
-                        uint32_t nlen = 0u;
-                        NodeKind nk = NodeKind::Int;
-                        if (!core::scan_num_span_swar(q, nlen, nk)) { ok_1d = false; break; }
-                        if constexpr (BuildTape) {
-                            *out++ = TapeNode::make_fast_leaf(nk, arr_idx, 0u, 0u, voff, nlen, false, false, false);
-                        }
-                        if (*q == ',') { ++q; q += (*q == ' '); continue; }
-                        if (*q == ']') { ++q; break; }
-                        ok_1d = false; break;
-                    }
-                    if (ok_1d) [[likely]] {
-                        if constexpr (BuildTape) tape_base[arr_idx].val_or_end = static_cast<uint32_t>(out - tape_base);
+                    if (try_scan_num_array<BuildTape, false>(
+                            q, base_in, safe_end, frame.container_idx, key, out, tape_base)) [[likely]] {
                         frame.has_nested = true;
                         p = q;
                         goto after_val;
                     }
-                    out = saved_out;
                 }
                 frame.has_nested = true;
                 if (!is_obj) frame.has_complex_nested = true;

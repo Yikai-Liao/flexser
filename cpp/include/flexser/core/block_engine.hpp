@@ -9,10 +9,8 @@
 //       1. ScopeKeyGuard: 4-slot 64-bit SWAR inline key deduplication with
 //          automatic promotion to FastKeyDedupTable for O(1) duplicate checks.
 //       2. RawTapeEmitter: bounds-checked pre-reserved TapeNode* writer with
-//          zero-recursion flat subtree cloning (clone_subtree), priority-aware
-//          mapping inheritance (merge_object_children), and linear mid-stream
-//          promotion to CoreStagingTree (promote_to_staging) when non-contiguous
-//          section reopening occurs.
+//          zero-recursion flat subtree cloning (clone_subtree) and priority-aware
+//          mapping inheritance (merge_object_children).
 //   - Caller obligations: Format grammars (TOML, YAML, INI, KDL, HCL) drive
 //     their own lexical/structural rules and invoke ScopeKeyGuard /
 //     RawTapeEmitter / shape_cache.hpp primitives directly.
