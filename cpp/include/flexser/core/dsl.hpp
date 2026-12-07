@@ -153,7 +153,9 @@ struct SafeInputWindow {
         std::string_view raw, size_t margin) noexcept {
         std::string_view sv = raw;
         const size_t bom_off = flexser::detail::strip_utf8_bom(sv);
-        return from_stripped(sv, bom_off, margin);
+        const char* const p = sv.data();
+        const char* const e = p + sv.size();
+        return SafeInputWindow{p, e, (sv.size() >= margin) ? (e - margin) : p, bom_off};
     }
 
     [[nodiscard]] FLEXSER_AINLINE static SafeInputWindow from_stripped(

@@ -351,6 +351,12 @@ public:
         return s.nodes_.size() * sizeof(TapeNode) + s.arena_.size()
              + s.overflow_.size() * sizeof(OverflowSpan);
     }
+    [[nodiscard]] size_t memory_bytes_reserved() const noexcept {
+        if (!storage_) return 0;
+        const auto& s = *storage_;
+        return s.nodes_.capacity() * sizeof(TapeNode) + s.arena_.capacity()
+             + s.overflow_.capacity() * sizeof(OverflowSpan);
+    }
     [[nodiscard]] std::string_view raw_input() const noexcept {
         return storage_ && storage_->input_ ? std::string_view(storage_->input_, storage_->input_len_)
                                             : std::string_view{};

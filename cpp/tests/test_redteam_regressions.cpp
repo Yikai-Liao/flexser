@@ -318,7 +318,11 @@ int main() {
         assert(std::string_view(p2, 40u) == std::string(40, 'Z'));
 
         auto tiny = flexser::json::parse("[1,2,3]", {.max_depth = 1000000u}).value();
-        assert(tiny.memory_bytes_used() < 4096u);
+        assert(tiny.memory_bytes_reserved() <= 32768u);
+
+        flexser::Document reused_doc;
+        assert(flexser::json::parse_into(reused_doc, "[1,2,3]", {.max_depth = 1000000u}).has_value());
+        assert(reused_doc.memory_bytes_reserved() <= 32768u);
     }
 
     std::cout << "ALL 19 RED-TEAM REGRESSION SUITES PASSED!\n";
