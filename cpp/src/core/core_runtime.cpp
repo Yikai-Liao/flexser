@@ -896,7 +896,7 @@ HWY_ATTR ErrorCode scan_or_unescape_quoted_wide(
         if (using_arena) {
             uint32_t new_off = 0;
             char* nb = opt_arena->alloc_raw(next, new_off);
-            if (pos > 0u) std::memcpy(nb, buf, pos);
+            if (pos > 0u) std::memcpy(nb, opt_arena->base() + out_arena_off, pos);
             out_arena_off = new_off;
             buf = nb;
             cap = next;

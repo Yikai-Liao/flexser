@@ -150,7 +150,7 @@ template <typename T>
     if constexpr (reflect::ReflectableAggregate<Clean>) {
         const char* const base = sv.data();
         const char* const end = base + sv.size();
-        const char* const safe_end = (sv.size() >= 64u) ? (end - 64u) : base;
+        const char* const safe_end = (sv.size() >= core::kSafeShapeReadMargin) ? (end - core::kSafeShapeReadMargin) : base;
         const char* p = base;
         while (p < end && *p == '\n') ++p;
         if (p + 5 >= end || p[0] != '[' || p[1] == '[') return false;

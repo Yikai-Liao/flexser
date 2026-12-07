@@ -3,6 +3,7 @@
 
 #include <cassert>
 #include <iostream>
+#include <map>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -12,6 +13,27 @@ struct WideConfig20 {
     int f0=0, f1=1, f2=2, f3=3, f4=4, f5=5, f6=6, f7=7, f8=8, f9=9;
     int f10=10, f11=11, f12=12, f13=13, f14=14, f15=15, f16=16, f17=17, f18=18, f19=19;
     bool operator==(const WideConfig20&) const = default;
+};
+
+struct LongKeyRow {
+    int id = 0;
+    std::string very_long_reflected_field_name_exceeding_32b{};
+    bool operator==(const LongKeyRow&) const = default;
+};
+
+struct YamlTomlItem {
+    std::string name{};
+    int count = 0;
+};
+struct YamlRootSeq {
+    std::vector<YamlTomlItem> items{};
+};
+struct TomlRootMap {
+    std::map<std::string, YamlTomlItem> items{};
+};
+
+struct ArrowRow {
+    int32_t x = 0;
 };
 
 int main() {
@@ -141,6 +163,140 @@ int main() {
         }
     }
 
-    std::cout << "ALL 10 RED-TEAM REGRESSION SUITES PASSED!\n";
+    // 11. Formal invariant: unclosed deep JSON ('[' x 256 / 512) must never overflow TapeNode batch!
+    {
+        for (size_t n : {size_t{256}, size_t{512}, size_t{600}}) {
+            std::vector<char> unclosed(n, '[');
+            auto r = flexser::json::parse(std::string_view(unclosed.data(), unclosed.size()));
+            assert(!r.has_value());
+            assert(r.error().code == flexser::ErrorCode::UnexpectedEof ||
+                   r.error().code == flexser::ErrorCode::DepthLimitExceeded);
+        }
+    }
+
+    // 12. Formal invariant: escaped string crossing StringArena realloc in scan_or_unescape_quoted_wide (Zero UAF)!
+    {
+        std::string raw = "{\"s\":\"";
+        raw.append(1600, 'a');
+        for (int i = 0; i < 4000; ++i) raw += "\\n12345";
+        raw += "\"}";
+        auto doc = flexser::json::parse(raw).value();
+        std::string expected(1600, 'a');
+        for (int i = 0; i < 4000; ++i) expected += "\n12345";
+        assert(doc["s"].text() == expected);
+    }
+
+    // 13. Formal invariant: CSV with multiple escaped quoted headers (Zero vector-realloc UAF)!
+    {
+        const std::string csv = "\"a\"\"1\",\"b\"\"2\",\"c\"\"3\",\"d\"\"4\"\n10,20,30,40\n50,60,70,80\n";
+        auto doc = flexser::csv::parse(csv).value();
+        assert(doc.root().size() == 2);
+        assert(doc.root()[0]["a\"1"].text() == "10");
+        assert(doc.root()[0]["d\"4"].text() == "40");
+        assert(doc.root()[1]["b\"2"].text() == "60");
+    }
+
+    // 14. Formal invariant: JSON array-of-objects fast path with trailing spaces to exact EOF (Zero OOB read)!
+    {
+        std::string s = "[{\"a\":1,\"b\":2},\n{\"a\":3,\"b\":4},\n";
+        s.append(80, ' ');
+        std::vector<char> exact(s.begin(), s.end());
+        auto r = flexser::json::parse(std::string_view(exact.data(), exact.size()));
+        assert(!r.has_value());
+    }
+
+    // 15. Formal invariant: YAML BOM 64B & YAML/TOML shaped-struct safe_end margin (Zero OOB read / ptr underflow)!
+    {
+        std::string ybom = "\xEF\xBB\xBF";
+        ybom += "items:\n- name: alpha\n  count: 1\n- name: beta\n  count: 2\n";
+        while (ybom.size() < 64u) ybom.push_back(' ');
+        ybom.resize(64u);
+        std::vector<char> exact_bom(ybom.begin(), ybom.end());
+        auto r_bom = flexser::from_yaml<YamlRootSeq>(std::string_view(exact_bom.data(), exact_bom.size()));
+        assert(r_bom.has_value() && r_bom->items.size() == 2);
+
+        std::string ylong = "items:\n";
+        for (int i = 0; i < 4; ++i) ylong += "- name: \"short\"\n  count: 1\n";
+        ylong += "- name: \"" + std::string(45, 'z') + "\"\n  count: 9\n";
+        std::vector<char> exact_y(ylong.begin(), ylong.end());
+        auto yroot2 = flexser::from_yaml<YamlRootSeq>(std::string_view(exact_y.data(), exact_y.size()));
+        assert(yroot2.has_value() && yroot2->items.size() == 5 && yroot2->items[4].name == std::string(45, 'z'));
+
+        std::string tlong;
+        for (int i = 0; i < 4; ++i) {
+            tlong += "[items.k" + std::to_string(i) + "]\nname = \"v" + std::to_string(i) + "\"\ncount = 1\n";
+        }
+        tlong += "[items.last]\nname = \"" + std::string(48, 'q') + "\"\ncount = 7\n";
+        std::vector<char> exact_t(tlong.begin(), tlong.end());
+        auto troot = flexser::from_toml<TomlRootMap>(std::string_view(exact_t.data(), exact_t.size()));
+        assert(troot.has_value() && troot->items.at("last").name == std::string(48, 'q'));
+    }
+
+    // 16. Formal invariant: JSON typed struct seq with >32B field name near exact EOF (Zero OOB read)!
+    {
+        std::string j = "[";
+        for (int i = 0; i < 4; ++i) {
+            if (i > 0) j += ",";
+            j += "{\"id\":1,\"very_long_reflected_field_name_exceeding_32b\":\"" + std::string(45, 'x') + "\"}";
+        }
+        j += "]";
+        std::vector<char> exact(j.begin(), j.end());
+        auto rows = flexser::from_json<std::vector<LongKeyRow>>(std::string_view(exact.data(), exact.size())).value();
+        assert(rows.size() == 4 && rows[3].very_long_reflected_field_name_exceeding_32b == std::string(45, 'x'));
+    }
+
+    // 17. Formal invariant: write_brace_tape_linear preserves >1022B keys & >16382B values, and cross-format YAML->JSON has zero OOB read!
+    {
+        const std::string long_k(2000, 'k');
+        const std::string long_v(20000, 'v');
+        const std::string src = "{\"" + long_k + "\":\"" + long_v + "\"}";
+        auto doc = flexser::json::parse(src).value();
+        const std::string emitted = flexser::json::write_string(doc);
+        assert(emitted == src);
+        flexser::detail::ByteSink lin_sink(src.size() + 64u);
+        flexser::dialect::detail::write_brace_tape_linear(lin_sink, doc);
+        assert(lin_sink.to_string() == src);
+
+        const std::string y = "k: val";
+        std::vector<char> exact_y(y.begin(), y.end());
+        auto ydoc = flexser::yaml::parse(std::string_view(exact_y.data(), exact_y.size())).value();
+        assert(flexser::json::write_string(ydoc) == "{\"k\":\"val\"}");
+        flexser::detail::ByteSink y_lin_sink(64u);
+        flexser::dialect::detail::write_brace_tape_linear(y_lin_sink, ydoc);
+        assert(y_lin_sink.to_string() == "{\"k\":\"val\"}");
+    }
+
+    // 18. Formal invariant: Arrow import_view_from_c rejects negative offsets, null children, and short child arrays!
+    {
+        std::vector<ArrowRow> rows{{1}, {2}, {3}};
+        flexser::arrow::ScopedArrowSchema sc;
+        flexser::arrow::ScopedArrowArray arr;
+        flexser::arrow::to_c_batch<ArrowRow>(rows, sc.get(), arr.get());
+
+        ArrowArray bad_neg = arr.ref();
+        bad_neg.offset = -1;
+        assert(!flexser::arrow::import_view_from_c<ArrowRow>(sc.ref(), bad_neg).has_value());
+
+        ArrowArray bad_null_ch = arr.ref();
+        bad_null_ch.children = nullptr;
+        assert(!flexser::arrow::import_view_from_c<ArrowRow>(sc.ref(), bad_null_ch).has_value());
+
+        ArrowArray short_child = *arr.ref().children[0];
+        short_child.length = 1;
+        ArrowArray* ch_ptrs[1] = {&short_child};
+        ArrowArray bad_short = arr.ref();
+        bad_short.children = ch_ptrs;
+        assert(!flexser::arrow::import_view_from_c<ArrowRow>(sc.ref(), bad_short).has_value());
+
+        const void* null_bufs[2] = {nullptr, nullptr};
+        ArrowArray null_buf_child = *arr.ref().children[0];
+        null_buf_child.buffers = null_bufs;
+        ArrowArray* nb_ptrs[1] = {&null_buf_child};
+        ArrowArray bad_buf = arr.ref();
+        bad_buf.children = nb_ptrs;
+        assert(!flexser::arrow::import_view_from_c<ArrowRow>(sc.ref(), bad_buf).has_value());
+    }
+
+    std::cout << "ALL 18 RED-TEAM REGRESSION SUITES PASSED!\n";
     return 0;
 }

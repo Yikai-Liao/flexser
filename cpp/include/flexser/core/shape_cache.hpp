@@ -27,6 +27,10 @@
 
 namespace flexser::core {
 
+// Single authority for `RuntimeStructShape::try_decode` safe read-ahead margin:
+// max wire prefix (32B) + quote lead (1B) + 64B SWAR scan + 7B headroom = 104B.
+inline constexpr size_t kSafeShapeReadMargin = 104u;
+
 struct ShapeFieldPred {
     uint64_t w0 = 0;
     uint64_t mask0 = 0;
