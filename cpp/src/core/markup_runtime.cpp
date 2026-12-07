@@ -1004,8 +1004,9 @@ struct OpenElemFrame {
     const size_t len = sv.size();
     const char* const buf_end = buf + len;
 
-    TapeBuilder tb(doc, fmt, buf, len, (len / 2u) + 8u);
-    TapeNode* __restrict out = tb.reserve_raw_batch((len / 2u) + 8u);
+    const size_t est_nodes = max_markup_tape_nodes(len);
+    TapeBuilder tb(doc, fmt, buf, len, est_nodes);
+    TapeNode* __restrict out = tb.reserve_raw_batch(est_nodes);
     TapeNode* const tape_base = tb.nodes().data();
 
     flexser::detail::SmallStack<OpenElemFrame, 128> stack;

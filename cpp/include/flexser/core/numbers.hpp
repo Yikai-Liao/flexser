@@ -84,26 +84,32 @@ namespace detail {
     return true;
 }
 
+inline constexpr uint64_t SWAR_DIGIT_ZERO_U64 = 0x3030303030303030ULL;
+inline constexpr uint64_t SWAR_DIGIT_GT9_U64  = 0x4646464646464646ULL;
+inline constexpr uint64_t SWAR_MSB_MASK_U64   = 0x8080808080808080ULL;
+
+[[nodiscard]] FLEXSER_AINLINE constexpr uint64_t swar_non_digit_mask_u64(uint64_t w) noexcept {
+    return ((w - SWAR_DIGIT_ZERO_U64) | (w + SWAR_DIGIT_GT9_U64)) & SWAR_MSB_MASK_U64;
+}
+
 [[nodiscard]] FLEXSER_AINLINE uint32_t swar_digit_run8(const char* p) noexcept {
-    const uint64_t w = ::flexser::detail::load_u64_le(p);
-    const uint64_t d = w - 0x3030303030303030ULL;
-    const uint64_t gt9 = w + 0x4646464646464646ULL;
-    const uint64_t mask = (d | gt9) & 0x8080808080808080ULL;
-    return mask == 0 ? 8u : static_cast<uint32_t>(std::countr_zero(mask) >> 3);
+    const uint64_t mask = swar_non_digit_mask_u64(::flexser::detail::load_u64_le(p));
+    return mask == 0ULL ? 8u : static_cast<uint32_t>(std::countr_zero(mask) >> 3);
 }
 
 [[nodiscard]] FLEXSER_AINLINE uint64_t fold_8_digits_le(uint64_t w) noexcept {
-    uint64_t v = w - 0x3030303030303030ULL;
+    uint64_t v = w - SWAR_DIGIT_ZERO_U64;
     v = ((v * 2561ULL) >> 8) & 0x00FF00FF00FF00FFULL;
     v = ((v * 6553601ULL) >> 16) & 0x0000FFFF0000FFFFULL;
     return (v * 42949672960001ULL) >> 32;
 }
 
-[[nodiscard]] FLEXSER_AINLINE bool all_8_ascii_digits(uint64_t w) noexcept {
-    return (((w - 0x3030303030303030ULL) | (w + 0x4646464646464646ULL)) & 0x8080808080808080ULL) == 0;
+[[nodiscard]] FLEXSER_AINLINE constexpr bool all_8_ascii_digits(uint64_t w) noexcept {
+    return swar_non_digit_mask_u64(w) == 0ULL;
 }
 
-[[nodiscard]] FLEXSER_AINLINE uint64_t swar_parse_1_to_8_digits_le(uint64_t raw_le, size_t r) noexcept {
+[[nodiscard]] FLEXSER_AINLINE constexpr uint64_t swar_parse_1_to_8_digits_le(uint64_t raw_le, size_t r) noexcept {
+    if (r == 0u) return 0ULL;
     uint64_t v = (raw_le & 0x0F0F0F0F0F0F0F0FULL) << ((8u - r) * 8u);
     v = ((v & 0x00FF00FF00FF00FFULL) * 10ULL) + ((v >> 8) & 0x00FF00FF00FF00FFULL);
     v = ((v & 0x0000FFFF0000FFFFULL) * 100ULL) + ((v >> 16) & 0x0000FFFF0000FFFFULL);
@@ -117,9 +123,6 @@ inline constexpr std::array<uint64_t, 9> kPow10U64_8 = {
 // Shared safe-zone (`p < end - 64`) SWAR decimal integer reader parameterized by `StopLut` and `IntT`.
 template <const auto& StopLut, typename IntT>
 [[nodiscard]] FLEXSER_AINLINE bool scan_swar_int(const char*& __restrict p, IntT& out) noexcept {
-    constexpr uint64_t kZero = 0x3030303030303030ULL;
-    constexpr uint64_t kNine = 0x3939393939393939ULL;
-    constexpr uint64_t kHi   = 0x8080808080808080ULL;
     const uint32_t neg = (std::is_signed_v<IntT> && *p == '-') ? 1u : 0u;
     if (!neg && *p == '0') {
         if (!StopLut[static_cast<uint8_t>(p[1])]) [[unlikely]] return false;
@@ -129,7 +132,7 @@ template <const auto& StopLut, typename IntT>
     }
     if (static_cast<uint8_t>(p[neg] - '1') >= 9u) [[unlikely]] return false;
     const uint64_t wi = flexser::detail::load_u64_le(p + neg);
-    const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
+    const uint64_t noni = swar_non_digit_mask_u64(wi);
     if (noni != 0ULL) [[likely]] {
         const size_t r = static_cast<size_t>(std::countr_zero(noni) >> 3);
         if (!StopLut[static_cast<uint8_t>(p[neg + r])]) [[unlikely]] return false;
@@ -148,7 +151,7 @@ template <const auto& StopLut, typename IntT>
     }
     if constexpr (sizeof(IntT) == 8u) {
         const uint64_t wi2 = flexser::detail::load_u64_le(p + neg + 8u);
-        const uint64_t noni2 = (wi2 | (wi2 - kZero) | (kNine - wi2)) & kHi;
+        const uint64_t noni2 = swar_non_digit_mask_u64(wi2);
         if (noni2 != 0ULL) [[likely]] {
             const size_t r2 = static_cast<size_t>(std::countr_zero(noni2) >> 3);
             if (!StopLut[static_cast<uint8_t>(p[neg + 8u + r2])]) [[unlikely]] return false;

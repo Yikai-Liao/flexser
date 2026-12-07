@@ -99,13 +99,16 @@ ctest --test-dir build --output-on-failure
 # 2. Differential checks against Python's stdlib json and Expat XML oracles
 python3 conformance/check_against_oracles.py build/cpp/flexser_conformance
 
-# 3. Full upstream fixtures (JSONTestSuite, toml-test, yaml-test-suite, W3C XMLTS)
+# 3. Zero-drift Z3 SMT formal invariant proofs anchored to compiled C++ constants & SWAR kernels
+python3 conformance/formal/verify_invariants.py build/cpp/flexser_conformance
+
+# 4. Full upstream fixtures (JSONTestSuite, toml-test, yaml-test-suite, W3C XMLTS)
 xmllint --nonet --noent xmlconf/xmlconf.xml > xmlconf/catalog-expanded.xml
 python3 conformance/run_conformance.py build/cpp/flexser_conformance \
   --json JSONTestSuite --toml toml-test --yaml yaml-test-suite \
   --xml-catalog xmlconf/catalog-expanded.xml --output conformance.json
 
-# 4. Official toml-test Go harness against TOML 1.0.0
+# 5. Official toml-test Go harness against TOML 1.0.0
 go run ./cmd/toml-test test -toml=1.0.0 '-decoder=/path/to/build/cpp/flexser_conformance toml'
 ```
 

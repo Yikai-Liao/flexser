@@ -38,8 +38,9 @@ cmake -B build-san -DCMAKE_BUILD_TYPE=RelWithDebInfo \
 cmake --build build-san -j
 ctest --test-dir build-san --output-on-failure
 
-# 4. Differential conformance against Python json / Expat oracles
+# 4. Differential conformance & Z3 formal invariant proofs
 python3 conformance/check_against_oracles.py build/cpp/flexser_conformance
+python3 conformance/formal/verify_invariants.py build/cpp/flexser_conformance
 ```
 
 Remove local `build/`, `build-san/`, and `target/` directories before committing, and verify `git status -sb` is clean.

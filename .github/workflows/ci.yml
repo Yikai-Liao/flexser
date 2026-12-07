@@ -36,7 +36,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang pkg-config libhwy-dev libpugixml-dev
+          sudo apt-get install -y --no-install-recommends clang pkg-config libhwy-dev libpugixml-dev python3-z3
       - name: Release Build, CTest & Worker Smoke Check
         env:
           CC: clang
@@ -46,6 +46,10 @@ jobs:
           cmake --build build -j 4
           ctest --test-dir build --output-on-failure
           ./build/flexser_bench_worker
+          python3 conformance/check_against_oracles.py build/cpp/flexser_conformance
+      - name: Z3 Formal Invariant Proofs (Linux)
+        if: runner.os == 'Linux'
+        run: python3 conformance/formal/verify_invariants.py build/cpp/flexser_conformance
       - name: AddressSanitizer + UndefinedBehaviorSanitizer Suite (Linux)
         if: runner.os == 'Linux'
         env:

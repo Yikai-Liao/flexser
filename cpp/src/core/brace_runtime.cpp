@@ -162,10 +162,10 @@ template <bool BuildTape>
     RawSpan& span, const char*& out_after_q, Error& err) {
     const size_t prefix_len = static_cast<size_t>(first_bs - s_start);
     if constexpr (BuildTape) {
-        if (prefix_len < 1500u) [[likely]] {
+        if (prefix_len < BRACE_UNESCAPE_FAST_PREFIX_LIMIT) [[likely]] {
             uint64_t hi_post = 0ULL;
             uint32_t aoff = 0u;
-            char* const dst = arena->alloc_raw(2048u, aoff);
+            char* const dst = arena->alloc_raw(BRACE_UNESCAPE_FAST_BUF_BYTES, aoff);
             if (prefix_len > 0u) std::memcpy(dst, s_start, prefix_len);
             size_t wpos = prefix_len;
             const char* q = first_bs;
@@ -179,7 +179,7 @@ template <bool BuildTape>
                 }
                 const uint8_t esc = static_cast<uint8_t>(q[1]);
                 q += 2;
-                if (wpos >= 1980u) [[unlikely]] break;
+                if (wpos >= BRACE_UNESCAPE_FAST_ESC_LIMIT) [[unlikely]] break;
                 if (const char simple = escape::detail::kStandardBackslashLut[esc]; simple != 0) [[likely]] {
                     dst[wpos++] = simple;
                 } else if (esc == 'u') {
@@ -195,7 +195,7 @@ template <bool BuildTape>
                     err = Error{ErrorCode::InvalidEscape, bom + static_cast<size_t>(bs_ptr - base_in), "invalid escape"};
                     return false;
                 }
-                while (q <= safe16 && wpos <= 2016u) {
+                while (q <= safe16 && wpos <= BRACE_UNESCAPE_FAST_W16_MAX) {
                     const uint64_t w0 = flexser::detail::load_u64_le(q);
                     const uint64_t w1 = flexser::detail::load_u64_le(q + 8u);
                     std::memcpy(dst + wpos, &w0, 8u);
@@ -214,7 +214,7 @@ template <bool BuildTape>
                     if (validate_utf8) hi_post |= w1;
                     q += 16u; wpos += 16u;
                 }
-                while (q <= safe8 && wpos <= 2032u) {
+                while (q <= safe8 && wpos <= BRACE_UNESCAPE_FAST_W8_MAX) {
                     const uint64_t w = flexser::detail::load_u64_le(q);
                     std::memcpy(dst + wpos, &w, 8u);
                     const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
@@ -224,14 +224,14 @@ template <bool BuildTape>
                     q += hit; wpos += hit;
                     goto a_hit;
                 }
-                while (q < end_in && wpos < 2040u) {
+                while (q < end_in && wpos < BRACE_UNESCAPE_FAST_W1_LIMIT) {
                     const uint8_t b = static_cast<uint8_t>(*q);
                     if (b == '"' || b == '\\' || b < 0x20u) goto a_hit;
                     if (validate_utf8) hi_post |= (static_cast<uint64_t>(b) << 56);
                     dst[wpos++] = static_cast<char>(b);
                     ++q;
                 }
-                if (wpos >= 2040u) [[unlikely]] break;
+                if (wpos >= BRACE_UNESCAPE_FAST_W1_LIMIT) [[unlikely]] break;
                 err = Error{ErrorCode::UnclosedQuote, bom + static_cast<size_t>(end_in - base_in), "unclosed string"};
                 return false;
             a_hit:
@@ -455,14 +455,6 @@ template <bool BuildTape, bool AllowNested>
     if constexpr (BuildTape) tape_base[obj_idx].val_or_end = static_cast<uint32_t>(out - tape_base);
     p = q + sh.close_len;
     return true;
-}
-
-// Exact worst-case TapeNode upper bound for any valid or unclosed JSON input:
-// up to `d <= min(len, max_depth)` unclosed containers (1B/node) + `(len - d)/2` closed nodes + root/slack.
-constexpr size_t BRACE_DOM_SAFE_MARGIN = 72u;
-[[nodiscard]] constexpr size_t max_brace_tape_nodes(size_t len, uint32_t max_depth) noexcept {
-    const size_t unclosed = (len < max_depth) ? len : static_cast<size_t>(max_depth);
-    return ((len + unclosed) / 2u) + 16u;
 }
 
 template <bool BuildTape>
