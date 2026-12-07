@@ -155,6 +155,116 @@ template <bool BuildTape>
     return true;
 }
 
+template <bool BuildTape>
+[[nodiscard]] __attribute__((noinline)) bool unescape_quoted_to_arena_fast(
+    const char* s_start, const char* first_bs, const char* end_in, const char* base_in,
+    size_t bom, bool validate_utf8, StringArena* __restrict arena,
+    RawSpan& span, const char*& out_after_q, Error& err) {
+    const size_t prefix_len = static_cast<size_t>(first_bs - s_start);
+    if constexpr (BuildTape) {
+        if (prefix_len < 1500u) [[likely]] {
+            uint64_t hi_post = 0ULL;
+            uint32_t aoff = 0u;
+            char* const dst = arena->alloc_raw(2048u, aoff);
+            if (prefix_len > 0u) std::memcpy(dst, s_start, prefix_len);
+            size_t wpos = prefix_len;
+            const char* q = first_bs;
+            const char* const safe16 = (end_in - s_start >= 16) ? (end_in - 16) : s_start;
+            const char* const safe8  = (end_in - s_start >= 8)  ? (end_in - 8)  : s_start;
+            for (;;) {
+                const char* const bs_ptr = q;
+                if (q + 1 >= end_in) [[unlikely]] {
+                    err = Error{ErrorCode::UnclosedQuote, bom + static_cast<size_t>(end_in - base_in), "unclosed string"};
+                    return false;
+                }
+                const uint8_t esc = static_cast<uint8_t>(q[1]);
+                q += 2;
+                if (wpos >= 1980u) [[unlikely]] break;
+                if (const char simple = escape::detail::kStandardBackslashLut[esc]; simple != 0) [[likely]] {
+                    dst[wpos++] = simple;
+                } else if (esc == 'u') {
+                    char* up = dst + wpos;
+                    size_t rel = 0;
+                    if (!escape::detail::decode_u16_escape(q, static_cast<size_t>(end_in - q), rel, up)) [[unlikely]] {
+                        err = Error{ErrorCode::InvalidEscape, bom + static_cast<size_t>(bs_ptr - base_in), "invalid escape"};
+                        return false;
+                    }
+                    q += rel;
+                    wpos = static_cast<size_t>(up - dst);
+                } else [[unlikely]] {
+                    err = Error{ErrorCode::InvalidEscape, bom + static_cast<size_t>(bs_ptr - base_in), "invalid escape"};
+                    return false;
+                }
+                while (q <= safe16 && wpos <= 2016u) {
+                    const uint64_t w0 = flexser::detail::load_u64_le(q);
+                    const uint64_t w1 = flexser::detail::load_u64_le(q + 8u);
+                    std::memcpy(dst + wpos, &w0, 8u);
+                    std::memcpy(dst + wpos + 8u, &w1, 8u);
+                    if (const uint64_t m0 = simd::quote_bs_ctrl_mask_u64<'"'>(w0); m0 != 0ULL) {
+                        const size_t hit = static_cast<size_t>(std::countr_zero(m0) >> 3);
+                        if (validate_utf8 && hit > 0u) hi_post |= (w0 << ((8u - hit) * 8u));
+                        q += hit; wpos += hit; goto a_hit;
+                    }
+                    if (validate_utf8) hi_post |= w0;
+                    if (const uint64_t m1 = simd::quote_bs_ctrl_mask_u64<'"'>(w1); m1 != 0ULL) {
+                        const size_t hit = static_cast<size_t>(std::countr_zero(m1) >> 3);
+                        if (validate_utf8 && hit > 0u) hi_post |= (w1 << ((8u - hit) * 8u));
+                        q += 8u + hit; wpos += 8u + hit; goto a_hit;
+                    }
+                    if (validate_utf8) hi_post |= w1;
+                    q += 16u; wpos += 16u;
+                }
+                while (q <= safe8 && wpos <= 2032u) {
+                    const uint64_t w = flexser::detail::load_u64_le(q);
+                    std::memcpy(dst + wpos, &w, 8u);
+                    const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
+                    if (m == 0ULL) [[likely]] { if (validate_utf8) hi_post |= w; q += 8u; wpos += 8u; continue; }
+                    const size_t hit = static_cast<size_t>(std::countr_zero(m) >> 3);
+                    if (validate_utf8 && hit > 0u) hi_post |= (w << ((8u - hit) * 8u));
+                    q += hit; wpos += hit;
+                    goto a_hit;
+                }
+                while (q < end_in && wpos < 2040u) {
+                    const uint8_t b = static_cast<uint8_t>(*q);
+                    if (b == '"' || b == '\\' || b < 0x20u) goto a_hit;
+                    if (validate_utf8) hi_post |= (static_cast<uint64_t>(b) << 56);
+                    dst[wpos++] = static_cast<char>(b);
+                    ++q;
+                }
+                if (wpos >= 2040u) [[unlikely]] break;
+                err = Error{ErrorCode::UnclosedQuote, bom + static_cast<size_t>(end_in - base_in), "unclosed string"};
+                return false;
+            a_hit:
+                if (static_cast<uint8_t>(*q) < 0x20u) [[unlikely]] {
+                    err = Error{ErrorCode::InvalidSyntax, bom + static_cast<size_t>(q - base_in), "control char in string"};
+                    return false;
+                }
+                if (*q == '\\') continue;
+                if (validate_utf8 && (hi_post & 0x8080808080808080ULL) != 0ULL &&
+                    !simd::is_valid_utf8_l1(dst + prefix_len, wpos - prefix_len)) [[unlikely]] break;
+                arena->commit_used(aoff, wpos);
+                span = RawSpan{aoff, static_cast<uint32_t>(wpos), true};
+                out_after_q = q + 1u;
+                return true;
+            }
+            arena->commit_used(aoff, 0u);
+        }
+    }
+    uint32_t aoff = 0u;
+    const char* out_data = nullptr;
+    size_t out_len = 0, eoff = 0;
+    bool escaped = false;
+    const ErrorCode ec = dsl::detail::scan_or_unescape_quoted_wide(
+        s_start, first_bs, end_in, '"', escape::kEscapeStrict,
+        validate_utf8, false, BuildTape, arena, nullptr, aoff, out_data, out_len, escaped, out_after_q, eoff, base_in);
+    if (ec != ErrorCode::Ok) [[unlikely]] {
+        err = Error{ec, bom + eoff, "invalid string"};
+        return false;
+    }
+    if constexpr (BuildTape) span = RawSpan{aoff, static_cast<uint32_t>(out_len), true};
+    return true;
+}
+
 template <bool BuildTape, bool AllowNested>
 [[nodiscard]] FLEXSER_AINLINE bool try_exec_predicted_object(
     const char*& __restrict p, const char* const base_in, const char* const safe_end, const char* const end_in,
@@ -232,20 +342,18 @@ template <bool BuildTape, bool AllowNested>
                 }
                 if constexpr (AllowNested) {
                     if (ch == '\\') {
-                        uint32_t aoff = 0u;
-                        const char* odata = nullptr;
+                        if (validate_utf8 && (hi_acc & 0x8080808080808080ULL) != 0ULL &&
+                            !simd::is_valid_utf8_l1(s0, hit)) [[unlikely]] return false;
+                        RawSpan esc_sp{};
                         const char* after_q = nullptr;
-                        size_t olen = 0, eoff = 0;
-                        bool esc = false;
-                        if (dsl::detail::scan_or_unescape_quoted_wide(
-                                s0, s0 + hit, end_in, '"', escape::kEscapeStrict,
-                                validate_utf8, (hi_acc & 0x8080808080808080ULL) != 0ULL, BuildTape,
-                                arena, nullptr, aoff, odata, olen, esc, after_q, eoff, base_in) != ErrorCode::Ok) [[unlikely]]
+                        Error dummy_err{};
+                        if (!unescape_quoted_to_arena_fast<BuildTape>(
+                                s0, s0 + hit, end_in, base_in, bom, validate_utf8, arena, esc_sp, after_q, dummy_err)) [[unlikely]]
                             return false;
-                        if (BuildTape && olen > TapeNode::kMaxFastVal) [[unlikely]] return false;
+                        if (BuildTape && esc_sp.len > TapeNode::kMaxFastVal) [[unlikely]] return false;
                         if constexpr (BuildTape) {
                             *out++ = TapeNode::make_fast_leaf(
-                                NodeKind::String, obj_idx, koff, fp.key_len, aoff, static_cast<uint32_t>(olen), false, false, true);
+                                NodeKind::String, obj_idx, koff, fp.key_len, esc_sp.off, esc_sp.len, false, false, true);
                         }
                         q = after_q;
                         return true;
@@ -394,12 +502,23 @@ template <bool BuildTape>
                     }
                     return true;
                 }
-                if (static_cast<uint8_t>(ch) < 0x20u) [[unlikely]] {
-                    err = Error{ErrorCode::InvalidSyntax, bom + raw_off + hit, "unescaped control char in string"};
-                    return false;
+                if (ch == '\\') [[likely]] {
+                    if (validate_utf8 && (hi_acc & 0x8080808080808080ULL) != 0ULL &&
+                        !simd::is_valid_utf8_l1(s_start, hit)) [[unlikely]] {
+                        err = Error{ErrorCode::InvalidUtf8,
+                                    bom + raw_off + utf8::valid_up_to(std::string_view(s_start, hit)),
+                                    "invalid UTF-8 in string"};
+                        return false;
+                    }
+                    const char* after_q = nullptr;
+                    if (!unescape_quoted_to_arena_fast<BuildTape>(
+                            s_start, s_start + hit, end_in, base_in, bom, validate_utf8, arena, span, after_q, err))
+                        return false;
+                    p = after_q;
+                    return true;
                 }
-                resume = s_start + hit;
-                break;
+                err = Error{ErrorCode::InvalidSyntax, bom + raw_off + hit, "unescaped control char in string"};
+                return false;
             }
         }
         uint32_t aoff = 0;
