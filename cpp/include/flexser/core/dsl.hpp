@@ -674,10 +674,9 @@ template <const auto& StopLut = kDefaultStopLut>
             mant = mant * 10ULL + d;
             ++q;
             if (k == 2 && static_cast<uint8_t>(*q - '0') <= 9u) [[unlikely]] {
-                constexpr uint64_t kZero = 0x3030303030303030ULL, kNine = 0x3939393939393939ULL;
                 const char* const q0 = p + neg;
                 const uint64_t wi = flexser::detail::load_u64_le(q0);
-                const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & 0x8080808080808080ULL;
+                const uint64_t noni = num::detail::swar_non_digit_mask_u64(wi);
                 if (noni == 0ULL) [[unlikely]] return false;
                 const size_t ri5 = static_cast<size_t>(std::countr_zero(noni) >> 3);
                 if (ri5 > 7u) [[unlikely]] return false;
@@ -691,8 +690,7 @@ template <const auto& StopLut = kDefaultStopLut>
     if (*q == '.') [[likely]] {
         ++q;
         const uint64_t wf = flexser::detail::load_u64_le(q);
-        constexpr uint64_t kZero = 0x3030303030303030ULL, kNine = 0x3939393939393939ULL;
-        const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & 0x8080808080808080ULL;
+        const uint64_t nonf = num::detail::swar_non_digit_mask_u64(wf);
         if (nonf == 0ULL) [[unlikely]] return false;
         rf = static_cast<size_t>(std::countr_zero(nonf) >> 3);
         if (rf == 0u) [[unlikely]] return false;
@@ -968,10 +966,9 @@ template <NumSpec Spec = kStrictNumSpec, typename Sink>
                     return sink.on_f64(dval, start_off, err);
                 }
             } else {
-                constexpr uint64_t kZero = 0x3030303030303030ULL, kNine = 0x3939393939393939ULL, kHi = 0x8080808080808080ULL;
                 const uint32_t neg = (*p == '-') ? 1u : 0u;
                 const uint64_t wi = flexser::detail::load_u64_le(p + neg);
-                const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
+                const uint64_t noni = num::detail::swar_non_digit_mask_u64(wi);
                 if (noni != 0ULL) [[likely]] {
                     const uint32_t ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
                     if (ri > 0u && !(ri > 1u && p[neg] == '0')) [[likely]] {
@@ -983,7 +980,7 @@ template <NumSpec Spec = kStrictNumSpec, typename Sink>
                         }
                         if (nc == '.') [[likely]] {
                             const uint64_t wf = flexser::detail::load_u64_le(p + ilen + 1u);
-                            const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & kHi;
+                            const uint64_t nonf = num::detail::swar_non_digit_mask_u64(wf);
                             if (nonf != 0ULL) [[likely]] {
                                 const uint32_t rf = static_cast<uint32_t>(std::countr_zero(nonf) >> 3);
                                 const uint32_t flen = ilen + 1u + rf;

@@ -36,6 +36,12 @@ struct ArrowRow {
     int32_t x = 0;
 };
 
+struct SwarInt64Row {
+    int64_t a = 0;
+    uint64_t b = 0;
+    bool operator==(const SwarInt64Row&) const = default;
+};
+
 int main() {
     // 1. Unescaped >64B XML tag allocates ZERO arena bytes on const Document!
     {
@@ -325,6 +331,28 @@ int main() {
         assert(reused_doc.memory_bytes_reserved() <= 32768u);
     }
 
-    std::cout << "ALL 19 RED-TEAM REGRESSION SUITES PASSED!\n";
+    // 20. SWAR 64-bit integer scanner: exact 8-digit (`r2 == 0`) boundary without shift-by-64 UB + colon rejection!
+    {
+        const std::string pad(128, ' ');
+        auto rows = flexser::from_json<std::vector<SwarInt64Row>>(
+            R"([{"a":12345678,"b":87654321},{"a":-12345678,"b":99999999},{"a":123456789,"b":9876543210}])" + pad
+        ).value();
+        assert(rows.size() == 3u);
+        assert((rows[0] == SwarInt64Row{12345678LL, 87654321ULL}));
+        assert((rows[1] == SwarInt64Row{-12345678LL, 99999999ULL}));
+        assert((rows[2] == SwarInt64Row{123456789LL, 9876543210ULL}));
+
+        auto yrows = flexser::from_yaml<std::vector<SwarInt64Row>>(
+            "- a: 12345678\n  b: 87654321\n- a: -12345678\n  b: 99999999\n" + std::string(128, '\n')
+        ).value();
+        assert(yrows.size() == 2u);
+        assert((yrows[0] == SwarInt64Row{12345678LL, 87654321ULL}));
+        assert((yrows[1] == SwarInt64Row{-12345678LL, 99999999ULL}));
+
+        assert(!flexser::from_json<SwarInt64Row>(R"({"a":1:2,"b":3})" + pad).has_value());
+        assert(!flexser::from_json<SwarInt64Row>(R"({"a":12345678:2,"b":3})" + pad).has_value());
+    }
+
+    std::cout << "ALL 20 RED-TEAM REGRESSION SUITES PASSED!\n";
     return 0;
 }

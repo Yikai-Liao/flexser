@@ -11,21 +11,32 @@ namespace {
 
 void emit_formal_contract(std::ostream& os) {
     using JsonDialectT = flexser::json::JsonDialect;
+    namespace bd = flexser::core::brace_detail;
+    namespace nd = flexser::num::detail;
     os << "{\n"
        << "  \"constants\": {\n"
        << "    \"SAFE_SHAPE_READ_MARGIN\": " << flexser::core::SAFE_SHAPE_READ_MARGIN << ",\n"
+       << "    \"SHAPE_MAX_WIRE_PREFIX\": " << flexser::core::SHAPE_MAX_WIRE_PREFIX << ",\n"
+       << "    \"SHAPE_SWAR_SCAN_BYTES\": " << flexser::core::SHAPE_SWAR_SCAN_BYTES << ",\n"
        << "    \"MAX_FRAMED_KEY_BYTES\": " << flexser::core::MAX_FRAMED_KEY_BYTES << ",\n"
        << "    \"TEXT_CURSOR_SAFE_ZONE_MARGIN\": " << flexser::dsl::TextCursor::SAFE_ZONE_MARGIN << ",\n"
        << "    \"BRACE_SAFE_FIELD_MARGIN\": " << JsonDialectT::kSafeFieldMargin << ",\n"
-       << "    \"BRACE_DOM_SAFE_MARGIN\": " << flexser::core::brace_detail::BRACE_DOM_SAFE_MARGIN << ",\n"
+       << "    \"BRACE_DOM_SAFE_MARGIN\": " << bd::BRACE_DOM_SAFE_MARGIN << ",\n"
+       << "    \"BRACE_SWAR_QUOTED_SCAN_BYTES\": " << bd::BRACE_SWAR_QUOTED_SCAN_BYTES << ",\n"
+       << "    \"BRACE_UNESCAPE_FAST_BUF_BYTES\": " << bd::BRACE_UNESCAPE_FAST_BUF_BYTES << ",\n"
+       << "    \"BRACE_UNESCAPE_FAST_PREFIX_LIMIT\": " << bd::BRACE_UNESCAPE_FAST_PREFIX_LIMIT << ",\n"
+       << "    \"BRACE_UNESCAPE_FAST_ESC_LIMIT\": " << bd::BRACE_UNESCAPE_FAST_ESC_LIMIT << ",\n"
+       << "    \"BRACE_UNESCAPE_FAST_W16_MAX\": " << bd::BRACE_UNESCAPE_FAST_W16_MAX << ",\n"
+       << "    \"BRACE_UNESCAPE_FAST_W8_MAX\": " << bd::BRACE_UNESCAPE_FAST_W8_MAX << ",\n"
+       << "    \"BRACE_UNESCAPE_FAST_W1_LIMIT\": " << bd::BRACE_UNESCAPE_FAST_W1_LIMIT << ",\n"
+       << "    \"SWAR_DIGIT_ZERO_U64\": \"" << nd::SWAR_DIGIT_ZERO_U64 << "\",\n"
+       << "    \"SWAR_DIGIT_GT9_U64\": \"" << nd::SWAR_DIGIT_GT9_U64 << "\",\n"
+       << "    \"SWAR_MSB_MASK_U64\": \"" << nd::SWAR_MSB_MASK_U64 << "\",\n"
        << "    \"TAPE_NODE_BYTES\": " << sizeof(flexser::TapeNode) << ",\n"
        << "    \"TAPE_MAX_FAST_KEY\": " << flexser::TapeNode::kMaxFastKey << ",\n"
        << "    \"TAPE_MAX_FAST_VAL\": " << flexser::TapeNode::kMaxFastVal << ",\n"
        << "    \"TAPE_KEY_SENTINEL\": " << flexser::TapeNode::kKeySentinel << ",\n"
-       << "    \"TAPE_VAL_SENTINEL\": " << flexser::TapeNode::kValSentinel << ",\n"
-       << "    \"SHAPE_MAX_WIRE_PREFIX\": 32,\n"
-       << "    \"SWAR_QUOTED_SCAN_BYTES\": 64,\n"
-       << "    \"BRACE_UNESCAPE_FAST_BUF_BYTES\": 2048\n"
+       << "    \"TAPE_VAL_SENTINEL\": " << flexser::TapeNode::kValSentinel << "\n"
        << "  },\n";
 
     static constexpr uint64_t kSampleWords[] = {
@@ -54,7 +65,8 @@ void emit_formal_contract(std::ostream& os) {
         const uint64_t px0 = flexser::simd::prefix_xor_64_swar(w, carry0);
         const uint64_t px1 = flexser::simd::prefix_xor_64_swar(w, carry1);
         os << "    {\"w\": \"" << w << "\""
-           << ", \"digit_run8\": " << flexser::num::detail::swar_digit_run8(buf)
+           << ", \"non_digit_mask\": \"" << nd::swar_non_digit_mask_u64(w) << "\""
+           << ", \"digit_run8\": " << nd::swar_digit_run8(buf)
            << ", \"dq_mask\": \"" << flexser::simd::quote_bs_ctrl_mask_u64<uint8_t('"')>(w) << "\""
            << ", \"sq_mask\": \"" << flexser::simd::quote_bs_ctrl_mask_u64<uint8_t('\'')>(w) << "\""
            << ", \"pxor0\": \"" << px0 << "\", \"carry0\": \"" << carry0 << "\""
@@ -63,6 +75,70 @@ void emit_formal_contract(std::ostream& os) {
     }
     os << "  ],\n";
 
+    os << "  \"scan_swar_int_probes\": [\n";
+    for (uint32_t b = 0; b < 256u; ++b) {
+        alignas(8) char pbuf1[80];
+        alignas(8) char pbuf2[80];
+        std::memset(pbuf1, ' ', sizeof(pbuf1));
+        std::memset(pbuf2, ' ', sizeof(pbuf2));
+        pbuf1[0] = '1';
+        pbuf1[1] = static_cast<char>(b);
+        pbuf1[2] = '2';
+        pbuf1[3] = ',';
+        std::memcpy(pbuf2, "12345678", 8u);
+        pbuf2[8] = static_cast<char>(b);
+        pbuf2[9] = '2';
+        pbuf2[10] = ',';
+
+        const char* p1 = pbuf1;
+        int64_t v1 = 0;
+        const bool ok1 = nd::scan_swar_int<flexser::dsl::kDefaultStopLut, int64_t>(p1, v1);
+        const size_t adv1 = ok1 ? static_cast<size_t>(p1 - pbuf1) : 0u;
+
+        const char* p2 = pbuf2;
+        int64_t v2 = 0;
+        const bool ok2 = nd::scan_swar_int<flexser::dsl::kDefaultStopLut, int64_t>(p2, v2);
+        const size_t adv2 = ok2 ? static_cast<size_t>(p2 - pbuf2) : 0u;
+
+        os << "    {\"b\": " << b
+           << ", \"ok1\": " << (ok1 ? "true" : "false") << ", \"adv1\": " << adv1 << ", \"val1\": " << v1
+           << ", \"ok2\": " << (ok2 ? "true" : "false") << ", \"adv2\": " << adv2 << ", \"val2\": " << v2
+           << "}" << (b + 1u < 256u ? "," : "") << "\n";
+    }
+    os << "  ],\n";
+
+    constexpr size_t kInitialArenaCap = 16384u;
+    const size_t fast_buf = bd::BRACE_UNESCAPE_FAST_BUF_BYTES;
+    auto measure_fast_unescape_arena_cap = [&](size_t prefill_bytes) -> size_t {
+        std::string js = "[";
+        size_t rem = prefill_bytes;
+        while (rem > 0u) {
+            const size_t chunk = (rem > 1000u) ? 1000u : rem;
+            js.append("\"\\n");
+            js.append(chunk - 1u, 'a');
+            js.append("\",");
+            rem -= chunk;
+        }
+        js.append("\"\\nb\"]");
+        js.append(bd::BRACE_DOM_SAFE_MARGIN + 8u, ' ');
+        flexser::Document doc;
+        if (!bd::parse_strict_brace_dom(doc, js, {}, flexser::Format::Json)) return 0u;
+        std::string plain = "[\"" + std::string(js.size() - 4u, 'p') + "\"]";
+        flexser::Document plain_doc;
+        if (!bd::parse_strict_brace_dom(plain_doc, plain, {}, flexser::Format::Json)) return 0u;
+        return doc.memory_bytes_reserved() - plain_doc.memory_bytes_reserved();
+    };
+    const size_t arena_cap_exact =
+        (fast_buf > 0u && fast_buf < kInitialArenaCap) ? measure_fast_unescape_arena_cap(kInitialArenaCap - fast_buf) : 0u;
+    const size_t arena_cap_plus1 =
+        (fast_buf > 0u && fast_buf < kInitialArenaCap) ? measure_fast_unescape_arena_cap(kInitialArenaCap - fast_buf + 1u) : 0u;
+
+    os << "  \"unescape_fast_probe\": {\n"
+       << "    \"initial_arena_cap\": " << kInitialArenaCap << ",\n"
+       << "    \"arena_cap_at_exact_threshold\": " << arena_cap_exact << ",\n"
+       << "    \"arena_cap_past_threshold\": " << arena_cap_plus1 << "\n"
+       << "  },\n";
+
     static constexpr struct { size_t len; uint32_t max_depth; } kTapeBounds[] = {
         {0u, 512u}, {7u, 1000000u}, {256u, 512u}, {512u, 512u}, {1024u, 64u}
     };
@@ -70,7 +146,16 @@ void emit_formal_contract(std::ostream& os) {
     for (size_t i = 0; i < std::size(kTapeBounds); ++i) {
         const auto [len, md] = kTapeBounds[i];
         os << "    {\"len\": " << len << ", \"max_depth\": " << md
-           << ", \"reserved\": " << flexser::core::brace_detail::max_brace_tape_nodes(len, md) << "}"
+           << ", \"reserved\": " << bd::max_brace_tape_nodes(len, md) << "}"
+           << (i + 1u < std::size(kTapeBounds) ? "," : "") << "\n";
+    }
+    os << "  ],\n";
+
+    os << "  \"markup_tape_bounds\": [\n";
+    for (size_t i = 0; i < std::size(kTapeBounds); ++i) {
+        const size_t len = kTapeBounds[i].len;
+        os << "    {\"len\": " << len
+           << ", \"reserved\": " << flexser::core::markup::max_markup_tape_nodes(len) << "}"
            << (i + 1u < std::size(kTapeBounds) ? "," : "") << "\n";
     }
     os << "  ]\n}\n";

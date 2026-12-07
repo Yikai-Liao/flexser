@@ -38,6 +38,14 @@ namespace brace_detail {
 // Exact worst-case TapeNode upper bound for any valid or unclosed JSON input:
 // up to `d <= min(len, max_depth)` unclosed containers (1B/node) + `(len - d)/2` closed nodes + root/slack.
 inline constexpr size_t BRACE_DOM_SAFE_MARGIN = 72u;
+inline constexpr size_t BRACE_SWAR_QUOTED_SCAN_BYTES = 64u;
+inline constexpr size_t BRACE_UNESCAPE_FAST_BUF_BYTES = 2048u;
+inline constexpr size_t BRACE_UNESCAPE_FAST_PREFIX_LIMIT = 1500u;
+inline constexpr size_t BRACE_UNESCAPE_FAST_ESC_LIMIT = 1980u;
+inline constexpr size_t BRACE_UNESCAPE_FAST_W16_MAX = 2016u;
+inline constexpr size_t BRACE_UNESCAPE_FAST_W8_MAX = 2032u;
+inline constexpr size_t BRACE_UNESCAPE_FAST_W1_LIMIT = 2040u;
+
 [[nodiscard]] constexpr size_t max_brace_tape_nodes(size_t len, uint32_t max_depth) noexcept {
     const size_t unclosed = (len < max_depth) ? len : static_cast<size_t>(max_depth);
     return ((len + unclosed) / 2u) + 16u;
@@ -195,7 +203,7 @@ template <uint8_t QuoteByte>
     const char*& __restrict q, bool chk_u8, bool forbid_views, std::string_view& out_sv) noexcept {
     const char* const s0 = ++q;
     uint64_t hi_acc = 0ULL;
-    for (size_t off = 0; off < 64u; off += 8u) {
+    for (size_t off = 0; off < BRACE_SWAR_QUOTED_SCAN_BYTES; off += 8u) {
         const uint64_t w = flexser::detail::load_u64_le(s0 + off);
         const uint64_t m = simd::quote_bs_ctrl_mask_u64<QuoteByte>(w);
         if (m == 0ULL) [[likely]] { if (chk_u8) hi_acc |= w; continue; }

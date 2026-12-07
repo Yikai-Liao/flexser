@@ -19,6 +19,10 @@
 
 namespace flexser::core::markup {
 
+[[nodiscard]] constexpr size_t max_markup_tape_nodes(size_t len) noexcept {
+    return (len / 2u) + 8u;
+}
+
 struct ParseOptions {
     bool validate_utf8 = true;
     bool preserve_comments = false;

@@ -27,9 +27,13 @@
 
 namespace flexser::core {
 
-// Single authority for `RuntimeStructShape::try_decode` safe read-ahead margin:
-// max wire prefix (32B) + quote lead (1B) + 64B SWAR scan + 7B headroom = 104B.
+// Single authorities for `RuntimeStructShape::try_decode` safe read-ahead bounds:
+// max wire prefix (32B) + quote/delimiter margin + 56B SWAR scan / 64B numeric safe zone <= 104B.
+inline constexpr size_t SHAPE_MAX_WIRE_PREFIX = 32u;
+inline constexpr size_t SHAPE_SWAR_SCAN_BYTES = 56u;
 inline constexpr size_t SAFE_SHAPE_READ_MARGIN = 104u;
+static_assert(SAFE_SHAPE_READ_MARGIN >= SHAPE_MAX_WIRE_PREFIX + SHAPE_SWAR_SCAN_BYTES + 2u);
+static_assert(SAFE_SHAPE_READ_MARGIN >= SHAPE_MAX_WIRE_PREFIX + dsl::TextCursor::SAFE_ZONE_MARGIN);
 
 struct ShapeFieldPred {
     uint64_t w0 = 0;
@@ -113,12 +117,9 @@ inline constexpr std::array<bool, 256> kNewlineBraceStopLut = []() consteval {
 template <char Delim>
 [[nodiscard]] FLEXSER_AINLINE bool scan_num_delim_swar(
     const char*& __restrict p, uint32_t& out_len, NodeKind& out_kind) noexcept {
-    constexpr uint64_t kZero = 0x3030303030303030ULL;
-    constexpr uint64_t kGt9  = 0x4646464646464646ULL;
-    constexpr uint64_t kHi   = 0x8080808080808080ULL;
     const uint32_t neg = (*p == '-') ? 1u : 0u;
     const uint64_t wi = flexser::detail::load_u64_le(p + neg);
-    const uint64_t noni = ((wi - kZero) | (wi + kGt9)) & kHi;
+    const uint64_t noni = num::detail::swar_non_digit_mask_u64(wi);
     if (noni == 0ULL) [[unlikely]] return false;
     const uint32_t ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
     if (ri == 0u || (ri > 1u && static_cast<uint8_t>(wi) == '0')) [[unlikely]] return false;
@@ -127,7 +128,7 @@ template <char Delim>
     if (sep == static_cast<uint8_t>('.')) [[likely]] {
         const char* const pf = p + ilen + 1u;
         const uint64_t wf = flexser::detail::load_u64_le(pf);
-        const uint64_t nonf = ((wf - kZero) | (wf + kGt9)) & kHi;
+        const uint64_t nonf = num::detail::swar_non_digit_mask_u64(wf);
         if (nonf == 0ULL) [[unlikely]] return false;
         const uint32_t rf = static_cast<uint32_t>(std::countr_zero(nonf) >> 3);
         if (rf > 0u && static_cast<uint8_t>(wf >> (rf * 8u)) == static_cast<uint8_t>(Delim)) [[likely]] {
@@ -150,12 +151,9 @@ template <char Delim>
 template <const auto& StopLut = dsl::kDefaultStopLut>
 [[nodiscard]] FLEXSER_AINLINE bool scan_num_span_swar(
     const char*& __restrict p, uint32_t& out_len, NodeKind& out_kind) noexcept {
-    constexpr uint64_t kZero = 0x3030303030303030ULL;
-    constexpr uint64_t kGt9  = 0x4646464646464646ULL;
-    constexpr uint64_t kHi   = 0x8080808080808080ULL;
     const uint32_t neg = (*p == '-') ? 1u : 0u;
     const uint64_t wi = flexser::detail::load_u64_le(p + neg);
-    const uint64_t noni = ((wi - kZero) | (wi + kGt9)) & kHi;
+    const uint64_t noni = num::detail::swar_non_digit_mask_u64(wi);
     uint32_t ri = 0u;
     uint8_t nc = 0u;
     if (noni != 0ULL) [[likely]] {
@@ -164,7 +162,7 @@ template <const auto& StopLut = dsl::kDefaultStopLut>
     } else {
         if (static_cast<uint8_t>(wi) == '0') [[unlikely]] return false;
         const uint64_t wi2 = flexser::detail::load_u64_le(p + neg + 8u);
-        const uint64_t noni2 = ((wi2 - kZero) | (wi2 + kGt9)) & kHi;
+        const uint64_t noni2 = num::detail::swar_non_digit_mask_u64(wi2);
         if (noni2 == 0ULL) [[unlikely]] return false;
         const uint32_t ri2 = static_cast<uint32_t>(std::countr_zero(noni2) >> 3);
         ri = 8u + ri2;
@@ -174,7 +172,7 @@ template <const auto& StopLut = dsl::kDefaultStopLut>
     const uint32_t ilen = neg + ri;
     if (nc == static_cast<uint8_t>('.')) {
         const uint64_t wf = flexser::detail::load_u64_le(p + ilen + 1u);
-        const uint64_t nonf = ((wf - kZero) | (wf + kGt9)) & kHi;
+        const uint64_t nonf = num::detail::swar_non_digit_mask_u64(wf);
         if (nonf == 0ULL) [[unlikely]] return false;
         const uint32_t rf = static_cast<uint32_t>(std::countr_zero(nonf) >> 3);
         const uint8_t ncf = static_cast<uint8_t>(wf >> (rf * 8u));
@@ -202,7 +200,7 @@ template <char QuoteChar>
     constexpr uint64_t kOne = 0x0101010101010101ULL;
     constexpr uint64_t kHi  = 0x8080808080808080ULL;
     uint64_t hi_acc = 0ULL;
-    for (size_t off = 0; off < 56u; off += 8u) {
+    for (size_t off = 0; off < SHAPE_SWAR_SCAN_BYTES; off += 8u) {
         const uint64_t w = flexser::detail::load_u64_le(s0 + off);
         const uint64_t xdel = w ^ (kOne * 0x7Fu);
         const uint64_t m = simd::quote_bs_ctrl_mask_u64<QuoteChar>(w) | ((xdel - kOne) & ~xdel & kHi);
@@ -242,7 +240,7 @@ inline constexpr std::array<bool, 256> kDisallowedPlainFirstLut = []() consteval
     constexpr uint64_t kHash = kOne * uint8_t('#');
     constexpr uint64_t kDel  = kOne * 0x7Fu;
     uint64_t hi_acc = 0ULL;
-    for (size_t off = 0; off < 56u; off += 8u) {
+    for (size_t off = 0; off < SHAPE_SWAR_SCAN_BYTES; off += 8u) {
         const uint64_t w = flexser::detail::load_u64_le(s0 + off);
         const uint64_t lt20 = (w - (kOne * 0x20u)) & ~w & kHi;
         const uint64_t xc = w ^ kCol, xh = w ^ kHash, xd = w ^ kDel;
@@ -328,7 +326,7 @@ struct RuntimeStructShape {
             const std::string_view lead = (i == 0u) ? first_lead : next_lead;
             const std::string_view key = names[i];
             const size_t total = lead.size() + key.size() + kv_sep.size();
-            if (total > 32u || key.size() > 200u) { valid = false; return; }
+            if (total > SHAPE_MAX_WIRE_PREFIX || key.size() > 200u) { valid = false; return; }
             std::memset(buf, 0, 40u);
             if (!lead.empty()) std::memcpy(buf, lead.data(), lead.size());
             std::memcpy(buf + lead.size(), key.data(), key.size());

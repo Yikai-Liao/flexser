@@ -4,7 +4,7 @@
 
 Queries the compiled conformance binary (`flexser_conformance formal-contract`)
 for authoritative compile-time margins, sentinel thresholds, and live C++ SWAR
-outputs, then proves 12 machine-checked safety and bit-vector equivalence
+outputs, then proves 13 machine-checked safety and bit-vector equivalence
 theorems across the full state space.
 """
 from __future__ import annotations
@@ -22,6 +22,7 @@ from z3 import (
     BitVec,
     BitVecVal,
     BoolVal,
+    Concat,
     Extract,
     If,
     Int,
@@ -33,10 +34,12 @@ from z3 import (
     UGT,
     ULE,
     ULT,
+    ZeroExt,
     unsat,
 )
 
 MASK64 = (1 << 64) - 1
+JSON_STOP_BYTES = frozenset(ord(ch) for ch in (" ", "\t", "\n", "\r", ",", "}", "]"))
 
 
 def load_contract(executable: pathlib.Path) -> dict:
@@ -50,11 +53,12 @@ def load_contract(executable: pathlib.Path) -> dict:
     return json.loads(proc.stdout)
 
 
-def py_swar_digit_run8(w: int) -> int:
-    k_zero = 0x3030303030303030
-    k_gt9 = 0x4646464646464646
-    k_hi = 0x8080808080808080
-    mask = (((w - k_zero) & MASK64) | ((w + k_gt9) & MASK64)) & k_hi
+def py_swar_non_digit_mask(w: int, k_zero: int, k_gt9: int, k_hi: int) -> int:
+    return (((w - k_zero) & MASK64) | ((w + k_gt9) & MASK64)) & k_hi
+
+
+def py_swar_digit_run8(w: int, k_zero: int, k_gt9: int, k_hi: int) -> int:
+    mask = py_swar_non_digit_mask(w, k_zero, k_gt9, k_hi)
     if mask == 0:
         return 8
     return ((mask & -mask).bit_length() - 1) >> 3
@@ -86,10 +90,18 @@ def py_prefix_xor_64_swar(bits: int, carry: int) -> tuple[int, int]:
 
 
 def verify_cpp_model_anchor(contract: dict) -> None:
-    """Ensure Python/Z3 bit-level formulas match the compiled C++ binary bit-for-bit."""
+    """Ensure Python/Z3 bit-level formulas and runtime capacities match the compiled C++ binary."""
+    c = contract["constants"]
+    k_zero = int(c["SWAR_DIGIT_ZERO_U64"])
+    k_gt9 = int(c["SWAR_DIGIT_GT9_U64"])
+    k_hi = int(c["SWAR_MSB_MASK_U64"])
+
     for sample in contract["swar_samples"]:
         w = int(sample["w"])
-        assert py_swar_digit_run8(w) == sample["digit_run8"], f"digit_run8 drift on {w:#x}"
+        assert py_swar_non_digit_mask(w, k_zero, k_gt9, k_hi) == int(sample["non_digit_mask"]), (
+            f"swar_non_digit_mask_u64 drift on {w:#x}"
+        )
+        assert py_swar_digit_run8(w, k_zero, k_gt9, k_hi) == sample["digit_run8"], f"digit_run8 drift on {w:#x}"
         assert py_quote_bs_ctrl_mask(w, ord('"')) == int(sample["dq_mask"]), f"dq_mask drift on {w:#x}"
         assert py_quote_bs_ctrl_mask(w, ord("'")) == int(sample["sq_mask"]), f"sq_mask drift on {w:#x}"
         px0, c0 = py_prefix_xor_64_swar(w, 0)
@@ -97,10 +109,53 @@ def verify_cpp_model_anchor(contract: dict) -> None:
         assert (px0, c0) == (int(sample["pxor0"]), int(sample["carry0"])), f"pxor0 drift on {w:#x}"
         assert (px1, c1) == (int(sample["pxor1"]), int(sample["carry1"])), f"pxor1 drift on {w:#x}"
 
+    probes = contract["scan_swar_int_probes"]
+    assert len(probes) == 256, f"expected 256 scan_swar_int byte probes, got {len(probes)}"
+    for idx, pr in enumerate(probes):
+        b = pr["b"]
+        assert b == idx, f"out-of-order byte probe {b} at {idx}"
+        if 0x30 <= b <= 0x39:
+            d = b - 0x30
+            assert (pr["ok1"], pr["adv1"], pr["val1"]) == (True, 3, 102 + d * 10), (
+                f"scan_swar_int word-1 digit mismatch on byte {b:#x}: {pr}"
+            )
+            assert (pr["ok2"], pr["adv2"], pr["val2"]) == (True, 10, 1234567802 + d * 10), (
+                f"scan_swar_int word-2 digit mismatch on byte {b:#x}: {pr}"
+            )
+        elif b in JSON_STOP_BYTES:
+            assert (pr["ok1"], pr["adv1"], pr["val1"]) == (True, 1, 1), (
+                f"scan_swar_int word-1 stop mismatch on byte {b:#x}: {pr}"
+            )
+            assert (pr["ok2"], pr["adv2"], pr["val2"]) == (True, 8, 12345678), (
+                f"scan_swar_int word-2 stop mismatch on byte {b:#x}: {pr}"
+            )
+        else:
+            assert not pr["ok1"] and not pr["ok2"], (
+                f"scan_swar_int accepted non-digit/non-stop byte {b:#x}: {pr}"
+            )
+
+    uf = contract["unescape_fast_probe"]
+    init_cap = uf["initial_arena_cap"]
+    fast_buf = c["BRACE_UNESCAPE_FAST_BUF_BYTES"]
+    assert 0 < fast_buf < init_cap, f"unexpected fast unescape buf size {fast_buf} vs initial arena {init_cap}"
+    assert uf["arena_cap_at_exact_threshold"] == init_cap, (
+        f"unescape_fast runtime allocation exceeded BRACE_UNESCAPE_FAST_BUF_BYTES ({fast_buf}): "
+        f"arena grew to {uf['arena_cap_at_exact_threshold']} at exact threshold {init_cap}"
+    )
+    assert uf["arena_cap_past_threshold"] == init_cap * 2, (
+        f"unescape_fast runtime allocation smaller than BRACE_UNESCAPE_FAST_BUF_BYTES ({fast_buf}): "
+        f"expected arena growth to {init_cap * 2}, got {uf['arena_cap_past_threshold']}"
+    )
+
     for tb in contract["brace_tape_bounds"]:
         n, md = tb["len"], tb["max_depth"]
         expected = ((n + min(n, md)) // 2) + 16
         assert tb["reserved"] == expected, f"max_brace_tape_nodes drift on {(n, md)}"
+
+    for mb in contract["markup_tape_bounds"]:
+        n = mb["len"]
+        expected = (n // 2) + 8
+        assert mb["reserved"] == expected, f"max_markup_tape_nodes drift on {n}"
 
 
 def prove_unsat(name: str, build_negation: Callable[[Solver], None]) -> float:
@@ -142,12 +197,14 @@ def run_all_proofs(contract: dict) -> list[tuple[str, float]]:
         wire_len = Int("wire_len")
         margin = c["SAFE_SHAPE_READ_MARGIN"]
         max_wire = c["SHAPE_MAX_WIRE_PREFIX"]
-        swar_scan = c["SWAR_QUOTED_SCAN_BYTES"]
+        swar_scan = c["SHAPE_SWAR_SCAN_BYTES"]
+        safe_zone = c["TEXT_CURSOR_SAFE_ZONE_MARGIN"]
         safe_end = If(sv_len >= margin, sv_len - margin, 0)
         s.add(sv_len >= 0, q >= 0, q < safe_end)
         s.add(wire_len >= 1, wire_len <= max_wire)
-        # q += wire_len; quote lead (+1); 64B SWAR scan reads up to +64
-        s.add(q + wire_len + 1 + swar_scan > sv_len)
+        # Quoted/plain scalar scan reads wire_len + quote (+1) + swar_scan + stop/escape (+1);
+        # numeric/float safe-zone scanners require wire_len + TEXT_CURSOR_SAFE_ZONE_MARGIN.
+        s.add(Or(q + wire_len + 2 + swar_scan > sv_len, q + wire_len + safe_zone > sv_len))
 
     add_proof("T02_shape_cache_read_ahead_bound", p_shape_margin)
 
@@ -159,13 +216,13 @@ def run_all_proofs(contract: dict) -> list[tuple[str, float]]:
         cursor_margin = c["TEXT_CURSOR_SAFE_ZONE_MARGIN"]
         field_margin = c["BRACE_SAFE_FIELD_MARGIN"]
         max_key = c["MAX_FRAMED_KEY_BYTES"]
-        swar_scan = c["SWAR_QUOTED_SCAN_BYTES"]
+        swar_scan = c["BRACE_SWAR_QUOTED_SCAN_BYTES"]
         safe_end = If(sv_len >= cursor_margin, sv_len - cursor_margin, 0)
         field_safe = If(safe_end >= field_margin, safe_end - field_margin, 0)
         s.add(sv_len >= 0, q >= 0, q < field_safe)
         s.add(ent_len >= 1, ent_len <= max_key)
-        # ent_len + optional ' ' (+1) + '"' (+1) + 64B SWAR scan
-        s.add(q + ent_len + 2 + swar_scan > sv_len)
+        # ent_len + optional ' ' (+1) + '"' (+1) + BRACE_SWAR_QUOTED_SCAN_BYTES, or +1 + SAFE_ZONE_MARGIN
+        s.add(Or(q + ent_len + 2 + swar_scan > sv_len, q + ent_len + 1 + cursor_margin > sv_len))
 
     add_proof("T03_brace_struct_seq_field_margin", p_brace_field_margin)
 
@@ -194,41 +251,52 @@ def run_all_proofs(contract: dict) -> list[tuple[str, float]]:
 
     add_proof("T05_xml_dom_tape_batch_capacity", p_xml_tape_cap)
 
-    # 6. brace_runtime.cpp unescape_quoted_to_arena_fast 2048B write bounds
+    # 6. brace_runtime.cpp unescape_quoted_to_arena_fast write bounds against core-owned thresholds
     def p_unescape_arena_fast(s: Solver) -> None:
         buf_cap = c["BRACE_UNESCAPE_FAST_BUF_BYTES"]
+        prefix_lim = c["BRACE_UNESCAPE_FAST_PREFIX_LIMIT"]
+        esc_lim = c["BRACE_UNESCAPE_FAST_ESC_LIMIT"]
+        w16_max = c["BRACE_UNESCAPE_FAST_W16_MAX"]
+        w8_max = c["BRACE_UNESCAPE_FAST_W8_MAX"]
+        w1_lim = c["BRACE_UNESCAPE_FAST_W1_LIMIT"]
+        prefix_len = Int("prefix_len")
         wpos_esc = Int("wpos_esc")
         esc_bytes = Int("esc_bytes")
         wpos16 = Int("wpos16")
         wpos8 = Int("wpos8")
         wpos1 = Int("wpos1")
-        s.add(wpos_esc >= 0, wpos_esc < 1980, esc_bytes >= 1, esc_bytes <= 4)
-        s.add(wpos16 >= 0, wpos16 <= 2016)
-        s.add(wpos8 >= 0, wpos8 <= 2032)
-        s.add(wpos1 >= 0, wpos1 < 2040)
-        s.add(Or(wpos_esc + esc_bytes > buf_cap, wpos16 + 16 > buf_cap, wpos8 + 8 > buf_cap, wpos1 + 1 > buf_cap))
+        s.add(prefix_len >= 0, prefix_len < prefix_lim)
+        s.add(wpos_esc >= 0, wpos_esc < esc_lim, esc_bytes >= 1, esc_bytes <= 4)
+        s.add(wpos16 >= 0, wpos16 <= w16_max)
+        s.add(wpos8 >= 0, wpos8 <= w8_max)
+        s.add(wpos1 >= 0, wpos1 < w1_lim)
+        s.add(
+            Or(
+                prefix_len > buf_cap,
+                wpos_esc + esc_bytes > buf_cap,
+                wpos16 + 16 > buf_cap,
+                wpos8 + 8 > buf_cap,
+                wpos1 + 1 > buf_cap,
+            )
+        )
 
     add_proof("T06_unescape_arena_fast_write_bounds", p_unescape_arena_fast)
 
-    # 7. Bit-vector proof over all 2^64 inputs: swar_digit_run8 & scan_swar_int masks
+    # 7. Bit-vector proof over all 2^64 inputs: unified swar_non_digit_mask_u64 (swar_digit_run8 & scan_swar_int)
     def p_swar_digits(s: Solver) -> None:
         w = BitVec("w", 64)
-        k_zero = BitVecVal(0x3030303030303030, 64)
-        k_gt9 = BitVecVal(0x4646464646464646, 64)
-        k_nine = BitVecVal(0x3939393939393939, 64)
-        k_hi = BitVecVal(0x8080808080808080, 64)
-        m_run = ((w - k_zero) | (w + k_gt9)) & k_hi
-        m_int = (w | (w - k_zero) | (k_nine - w)) & k_hi
+        k_zero = BitVecVal(int(c["SWAR_DIGIT_ZERO_U64"]), 64)
+        k_gt9 = BitVecVal(int(c["SWAR_DIGIT_GT9_U64"]), 64)
+        k_hi = BitVecVal(int(c["SWAR_MSB_MASK_U64"]), 64)
+        m_non_digit = ((w - k_zero) | (w + k_gt9)) & k_hi
         bs = [Extract(8 * i + 7, 8 * i, w) for i in range(8)]
         exact = BitVecVal(8, 4)
-        swar1 = BitVecVal(8, 4)
-        swar2 = BitVecVal(8, 4)
+        swar = BitVecVal(8, 4)
         for i in range(7, -1, -1):
             is_dig = And(UGE(bs[i], BitVecVal(0x30, 8)), ULE(bs[i], BitVecVal(0x39, 8)))
             exact = If(Not(is_dig), BitVecVal(i, 4), exact)
-            swar1 = If(Extract(8 * i + 7, 8 * i + 7, m_run) == BitVecVal(1, 1), BitVecVal(i, 4), swar1)
-            swar2 = If(Extract(8 * i + 7, 8 * i + 7, m_int) == BitVecVal(1, 1), BitVecVal(i, 4), swar2)
-        s.add(Or(exact != swar1, exact != swar2))
+            swar = If(Extract(8 * i + 7, 8 * i + 7, m_non_digit) == BitVecVal(1, 1), BitVecVal(i, 4), swar)
+        s.add(exact != swar)
 
     add_proof("T07_swar_digit_masks_2pow64_equivalence", p_swar_digits)
 
@@ -340,6 +408,44 @@ def run_all_proofs(contract: dict) -> list[tuple[str, float]]:
         s.add(Or(UGT(arr_off + row, cap_len), ULT(arr_off + row, arr_off)))
 
     add_proof("T12_arrow_c_abi_slice_bounds_safety", p_arrow_bounds)
+
+    # 13. Bit-vector proof: swar_parse_1_to_8_digits_le exact decimal folding for r in 0..8 (no r==0 <<64 UB)
+    def p_swar_parse_digits(s: Solver) -> None:
+        raw_le = BitVec("raw_le", 64)
+        bs = [Extract(8 * i + 7, 8 * i, raw_le) for i in range(8)]
+        align_bad = []
+        for r in range(0, 9):
+            valid_prefix = (
+                BoolVal(True)
+                if r == 0
+                else And(*[And(UGE(bs[i], BitVecVal(0x30, 8)), ULE(bs[i], BitVecVal(0x39, 8))) for i in range(r)])
+            )
+            aligned = (
+                BitVecVal(0, 64)
+                if r == 0
+                else ((raw_le & BitVecVal(0x0F0F0F0F0F0F0F0F, 64)) << BitVecVal((8 - r) * 8, 64))
+            )
+            expected_bytes = [BitVecVal(0, 8) for _ in range(8 - r)] + [bs[i] - BitVecVal(0x30, 8) for i in range(r)]
+            # Concat takes MSB..LSB (byte 7 down to byte 0)
+            expected_v = Concat(*reversed(expected_bytes))
+            align_bad.append(And(valid_prefix, aligned != expected_v))
+
+        ds = [BitVec(f"d_{i}", 8) for i in range(8)]
+        for d in ds:
+            s.add(ULE(d, BitVecVal(9, 8)))
+        v = Concat(*reversed(ds))
+        v1 = ((v & BitVecVal(0x00FF00FF00FF00FF, 64)) * BitVecVal(10, 64)) + (
+            LShR(v, 8) & BitVecVal(0x00FF00FF00FF00FF, 64)
+        )
+        v2 = ((v1 & BitVecVal(0x0000FFFF0000FFFF, 64)) * BitVecVal(100, 64)) + (
+            LShR(v1, 16) & BitVecVal(0x0000FFFF0000FFFF, 64)
+        )
+        swar_fold = ((v2 & BitVecVal(0x00000000FFFFFFFF, 64)) * BitVecVal(10000, 64)) + LShR(v2, 32)
+        weights = (10000000, 1000000, 100000, 10000, 1000, 100, 10, 1)
+        spec_fold = sum((ZeroExt(56, ds[i]) * BitVecVal(weights[i], 64) for i in range(8)), BitVecVal(0, 64))
+        s.add(Or(Or(*align_bad), swar_fold != spec_fold))
+
+    add_proof("T13_swar_parse_digits_0_to_8_exact_decimal", p_swar_parse_digits)
 
     return results
 
