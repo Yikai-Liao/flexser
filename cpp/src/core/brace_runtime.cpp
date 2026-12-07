@@ -469,7 +469,7 @@ template <bool BuildTape>
 [[nodiscard]] bool run_brace_dom(
     std::string_view input, size_t bom, uint32_t max_depth, bool validate_utf8,
     TapeBuilder* __restrict tb, Error& err) {
-    const auto win = dsl::SafeInputWindow::from_stripped(input, bom, BRACE_DOM_SAFE_MARGIN);
+    const auto win = dsl::SafeInputWindow<BRACE_DOM_SAFE_MARGIN>::from_stripped(input, bom);
     const char* p = win.base;
     const char* const base_in = win.base;
     const size_t len = win.size();

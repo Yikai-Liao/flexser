@@ -307,7 +307,7 @@ int main() {
                       "TapeNode::raw_val_len() must stay private; resolve via TapeView::val_len");
 
         std::string bom_short = "\xEF\xBB\xBF" + std::string(103, 'x');
-        const auto win = flexser::dsl::SafeInputWindow::from_raw(bom_short, flexser::core::SAFE_SHAPE_READ_MARGIN);
+        const auto win = flexser::dsl::SafeInputWindow<flexser::core::SAFE_SHAPE_READ_MARGIN>::from_raw(bom_short);
         assert(win.bom == 3u && win.size() == 103u && !win.has_safe_zone() && win.safe_end == win.base);
 
         flexser::StringArena arena;

@@ -43,7 +43,7 @@ template <typename T>
     hard_err = false;
     using Clean = std::remove_cvref_t<decltype(serde::detail::unwrap_all(out))>;
     if constexpr (reflect::ReflectableAggregate<Clean>) {
-        const auto win = dsl::SafeInputWindow::from_raw(raw_input, core::SAFE_SHAPE_READ_MARGIN);
+        const auto win = dsl::SafeInputWindow<core::SAFE_SHAPE_READ_MARGIN>::from_raw(raw_input);
         if (!win.has_safe_zone()) return false;
         const std::string_view sv = win.view();
         const size_t bom = win.bom;
@@ -70,10 +70,19 @@ template <typename T>
                     char next_lead[28];
                     next_lead[0] = '\n';
                     std::memset(next_lead + 1, ' ', static_cast<size_t>(seq_indent + 2));
+                    char cont_lead[28];
+                    cont_lead[0] = '\n';
+                    std::memset(cont_lead + 1, ' ', static_cast<size_t>(seq_indent));
+                    cont_lead[seq_indent + 1] = '-';
+                    cont_lead[seq_indent + 2] = ' ';
+                    const auto cont_len = static_cast<size_t>(seq_indent + 3);
+                    core::LinePrefixCont cont{};
+                    cont.init(cont_lead, cont_len, static_cast<size_t>(seq_indent + 1));
                     finished = core::try_drain_shaped_struct_seq<kYamlPlainSpec>(
                         p, safe_end, saw_non_ascii, "- ", ": ",
-                        std::string_view(next_lead, static_cast<size_t>(seq_indent + 3)), arr,
+                        std::string_view(next_lead, cont_len), arr,
                         [&](const char*& q, const char* lim) noexcept -> core::ShapedSeqStep {
+                            if (cont.try_consume(q, lim)) [[likely]] return core::ShapedSeqStep::Continue;
                             if (q >= lim || *q != '\n') return core::ShapedSeqStep::Stop;
                             const char* const nl = q + 1u;
                             if (nl == lim) { q = nl; return core::ShapedSeqStep::FinishedContainer; }

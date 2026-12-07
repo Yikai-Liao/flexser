@@ -148,7 +148,7 @@ template <typename T>
     hard_err = false;
     using Clean = std::remove_cvref_t<decltype(serde::detail::unwrap_all(out))>;
     if constexpr (reflect::ReflectableAggregate<Clean>) {
-        const auto win = dsl::SafeInputWindow::from_stripped(sv, bom, core::SAFE_SHAPE_READ_MARGIN);
+        const auto win = dsl::SafeInputWindow<core::SAFE_SHAPE_READ_MARGIN>::from_stripped(sv, bom);
         const char* const base = win.base;
         const char* const end = win.end;
         const char* const safe_end = win.safe_end;

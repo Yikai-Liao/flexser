@@ -143,36 +143,35 @@ template <size_t Len>
 // Hides: BOM offset calculation, pointer-underflow guard, and `safe_end` clamping.
 // Contract: callers pass the consumer's declared read-ahead margin (e.g. `SAFE_SHAPE_READ_MARGIN`);
 // when `size < margin`, `safe_end == base` (`has_safe_zone() == false`) and never underflows.
+template <size_t Margin>
 struct SafeInputWindow {
     const char* base = nullptr;
     const char* end = nullptr;
     const char* safe_end = nullptr;
     size_t bom = 0;
 
-    [[nodiscard]] FLEXSER_AINLINE static SafeInputWindow from_raw(
-        std::string_view raw, size_t margin) noexcept {
-        std::string_view sv = raw;
+    [[nodiscard]] FLEXSER_AINLINE static constexpr SafeInputWindow from_raw(std::string_view sv) noexcept {
         const size_t bom_off = flexser::detail::strip_utf8_bom(sv);
         const char* const p = sv.data();
         const char* const e = p + sv.size();
-        return SafeInputWindow{p, e, (sv.size() >= margin) ? (e - margin) : p, bom_off};
+        return SafeInputWindow{p, e, (sv.size() >= Margin) ? (e - Margin) : p, bom_off};
     }
 
-    [[nodiscard]] FLEXSER_AINLINE static SafeInputWindow from_stripped(
-        std::string_view sv, size_t bom_off, size_t margin) noexcept {
+    [[nodiscard]] FLEXSER_AINLINE static constexpr SafeInputWindow from_stripped(
+        std::string_view sv, size_t bom_off) noexcept {
         const char* const p = sv.data();
         const char* const e = p + sv.size();
-        return SafeInputWindow{p, e, (sv.size() >= margin) ? (e - margin) : p, bom_off};
+        return SafeInputWindow{p, e, (sv.size() >= Margin) ? (e - Margin) : p, bom_off};
     }
 
-    [[nodiscard]] FLEXSER_AINLINE std::string_view view() const noexcept {
+    [[nodiscard]] FLEXSER_AINLINE constexpr std::string_view view() const noexcept {
         return std::string_view(base, static_cast<size_t>(end - base));
     }
-    [[nodiscard]] FLEXSER_AINLINE size_t size() const noexcept {
+    [[nodiscard]] FLEXSER_AINLINE constexpr size_t size() const noexcept {
         return static_cast<size_t>(end - base);
     }
-    [[nodiscard]] FLEXSER_AINLINE bool has_safe_zone() const noexcept {
-        return safe_end > base;
+    [[nodiscard]] FLEXSER_AINLINE constexpr bool has_safe_zone() const noexcept {
+        return safe_end != base;
     }
 };
 

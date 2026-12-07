@@ -419,6 +419,33 @@ enum class ShapedSeqStep : uint8_t {
     Stop = 2,
 };
 
+// Format-agnostic SWAR delimiter predicate for newline-prefixed record continuations
+// (e.g. YAML `\n  - `, Hjson `\n  `, custom line-record separators).
+struct LinePrefixCont {
+    uint64_t w0 = 0;
+    uint64_t mask0 = 0;
+    uint8_t total_len = 0;
+    uint8_t skip_len = 0;
+
+    void init(const char* pat, size_t total, size_t skip) noexcept {
+        total_len = static_cast<uint8_t>(total);
+        skip_len = static_cast<uint8_t>(skip);
+        if (total <= 8u) {
+            w0 = flexser::detail::pack_first8(pat, total);
+            mask0 = (total == 8u) ? ~0ULL : ((1ULL << (total * 8u)) - 1ULL);
+        }
+    }
+
+    [[nodiscard]] FLEXSER_AINLINE bool try_consume(const char*& q, const char* lim) const noexcept {
+        if (total_len <= 8u && static_cast<size_t>(lim - q) >= 8u &&
+            ((flexser::detail::load_u64_le(q) ^ w0) & mask0) == 0ULL) [[likely]] {
+            q += skip_len;
+            return true;
+        }
+        return false;
+    }
+};
+
 template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = kStrictLfStopLut,
           typename ObjScopeT, typename AfterStructFn>
 [[nodiscard]] FLEXSER_AINLINE bool try_decode_flat_struct_scope(
