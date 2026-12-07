@@ -1,0 +1,86 @@
+{
+  "schema": "benchkit.index.v1",
+  "project": {
+    "id": "flexser",
+    "title": "Flexser",
+    "repo": "Yikai-Liao/flexser",
+    "primary": "flexser"
+  },
+  "uarch": "arm64-unknown",
+  "months": [
+    "2026-12"
+  ],
+  "cases": [
+    {
+      "id": "json_read/dom_catalog@serial",
+      "operation": "json_read",
+      "axes": {
+        "workload": "dom_catalog"
+      }
+    },
+    {
+      "id": "json_read/dom_geometry@serial",
+      "operation": "json_read",
+      "axes": {
+        "workload": "dom_geometry"
+      }
+    },
+    {
+      "id": "json_read/dom_utf8_feed@serial",
+      "operation": "json_read",
+      "axes": {
+        "workload": "dom_utf8_feed"
+      }
+    },
+    {
+      "id": "json_read/typed_records@serial",
+      "operation": "json_read",
+      "axes": {
+        "workload": "typed_records"
+      }
+    },
+    {
+      "id": "json_write/dom_catalog@serial",
+      "operation": "json_write",
+      "axes": {
+        "workload": "dom_catalog"
+      }
+    },
+    {
+      "id": "json_write/typed_utf8_feed@serial",
+      "operation": "json_write",
+      "axes": {
+        "workload": "typed_utf8_feed"
+      }
+    },
+    {
+      "id": "xml_markup/svg_strict_dom@serial",
+      "operation": "xml_markup",
+      "axes": {
+        "workload": "svg_strict_dom"
+      }
+    },
+    {
+      "id": "multi_dialect/toml_typed@serial",
+      "operation": "multi_dialect",
+      "axes": {
+        "workload": "toml_typed"
+      }
+    },
+    {
+      "id": "multi_dialect/yaml_typed@serial",
+      "operation": "multi_dialect",
+      "axes": {
+        "workload": "yaml_typed"
+      }
+    },
+    {
+      "id": "multi_dialect/msgpack_arrow_bridge@serial",
+      "operation": "multi_dialect",
+      "axes": {
+        "workload": "msgpack_arrow_bridge"
+      }
+    }
+  ],
+  "updated_at": "2026-12-07T06:26:44.357Z"
+}
