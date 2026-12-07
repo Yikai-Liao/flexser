@@ -354,7 +354,7 @@ public:
             return false;
         }
         const int64_t req_bufs = (Traits::kIsString || Traits::kIsBytes) ? 3 : 2;
-        if (n_buffers < req_bufs || !buffers) {
+        if (n_buffers < req_bufs || !buffers || (length_ > 0u && !buffers[1])) {
             err = Error{ErrorCode::InvalidSyntax, diag_col, "insufficient ArrowArray buffers"};
             return false;
         }

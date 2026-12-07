@@ -473,7 +473,7 @@ template <bool BuildTape>
     StringArena* __restrict arena = nullptr;
     PodBuffer<OverflowSpan>* __restrict overflows = nullptr;
     if constexpr (BuildTape) {
-        out = tb->reserve_raw_batch((len / 2u) + 16u);
+        out = tb->reserve_raw_batch((len / 2u) + max_depth + 16u);
         tape_base = tb->nodes().data();
         arena = &tb->arena();
         overflows = &tb->overflows();
@@ -683,7 +683,7 @@ template <bool BuildTape>
                             if (*p == '\n') {
                                 ++p;
                                 while (p < safe_end && flexser::detail::load_u64_le(p) == 0x2020202020202020ULL) p += 8u;
-                                while (*p == ' ') ++p;
+                                while (p < end_in && *p == ' ') ++p;
                             } else if (*p == ' ') {
                                 ++p;
                             }
@@ -976,7 +976,7 @@ Result<void> parse_strict_brace_dom(
     if (!TapeBuilder::check_input_size(raw_input.size(), err)) return err;
     std::string_view input = raw_input;
     const size_t bom = flexser::detail::strip_utf8_bom(input);
-    TapeBuilder tb(doc, fmt, input.data(), input.size(), (input.size() / 2u) + 16u);
+    TapeBuilder tb(doc, fmt, input.data(), input.size(), (input.size() / 2u) + opts.max_depth + 16u);
     if (!run_brace_dom<true>(input, bom, opts.max_depth, opts.validate_utf8, &tb, err)) return err;
     return {};
 }

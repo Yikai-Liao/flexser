@@ -1062,16 +1062,17 @@ inline void write_brace_tape_linear(flexser::detail::ByteSink& sink, const Docum
             pend = sink.raw_end();
         }
     };
+    const size_t in_len = static_cast<size_t>(in_end - in_base);
     auto emit_quoted_span = [&](uint32_t off, uint32_t len, bool in_arena, bool with_colon) __attribute__((always_inline)) {
         if (len == 0u) {
             p[0] = '"'; p[1] = '"';
             if (with_colon) { p[2] = ':'; p += 3; } else p += 2;
             return;
         }
-        if (!in_arena) [[likely]] {
+        if (!in_arena && off > 0u && static_cast<size_t>(off) + len < in_len) [[likely]] {
             ensure_room(len + 8u);
             const char* qsrc = in_base + off - 1u;
-            if (qsrc >= in_base && qsrc[0] == '"' && qsrc[len + 1u] == '"') [[likely]] {
+            if (qsrc[0] == '"' && qsrc[len + 1u] == '"') [[likely]] {
                 if (with_colon && qsrc + len + 2u < in_end && qsrc[len + 2u] == ':') [[likely]] {
                     copy_tape_slice_fast(p, qsrc, len + 3u, in_safe_end);
                 } else {
@@ -1098,7 +1099,12 @@ inline void write_brace_tape_linear(flexser::detail::ByteSink& sink, const Docum
         const TapeNode& n = nodes[idx];
         ensure_room(64u);
         if (!first_in_container && frame.closer != '\0') *p++ = ',';
-        if (frame.closer == '}') emit_quoted_span(n.key_or_len, n.raw_key_len(), n.has_key_in_arena(), true);
+        if (frame.closer == '}') {
+            const uint32_t klen = (n.raw_key_len() != TapeNode::kKeySentinel)
+                ? n.raw_key_len()
+                : static_cast<uint32_t>(tv.node_key(idx).size());
+            emit_quoted_span(n.key_or_len, klen, n.has_key_in_arena(), true);
+        }
 
         switch (n.kind()) {
             case NodeKind::Object:
@@ -1109,13 +1115,19 @@ inline void write_brace_tape_linear(flexser::detail::ByteSink& sink, const Docum
                 else { *p++ = opn; stack.push_unchecked_within_cap(frame); frame = {n.val_or_end, cls}; first_in_container = true; }
                 break;
             }
-            case NodeKind::String:
-                emit_quoted_span(n.val_or_end, n.raw_val_len(), n.has_val_in_arena(), false);
+            case NodeKind::String: {
+                const uint32_t vlen = (n.raw_val_len() != TapeNode::kValSentinel)
+                    ? n.raw_val_len()
+                    : static_cast<uint32_t>(tv.leaf_value(idx).size());
+                emit_quoted_span(n.val_or_end, vlen, n.has_val_in_arena(), false);
                 first_in_container = false;
                 break;
+            }
             case NodeKind::Int:
             case NodeKind::Float: {
-                const uint32_t vlen = n.raw_val_len();
+                const uint32_t vlen = (n.raw_val_len() != TapeNode::kValSentinel)
+                    ? n.raw_val_len()
+                    : static_cast<uint32_t>(tv.leaf_value(idx).size());
                 ensure_room(vlen + 8u);
                 if (!n.has_val_in_arena()) [[likely]] copy_tape_slice_fast(p, in_base + n.val_or_end, vlen, in_safe_end);
                 else { std::memcpy(p, arena_base + n.val_or_end, vlen); p += vlen; }

@@ -165,8 +165,12 @@ template <reflect::ReflectableAggregate StructT>
     if (!schema.format || std::string_view(schema.format) != "+s") {
         return Error{ErrorCode::TypeMismatch, 0, "expected Arrow struct/RecordBatch format '+s'"};
     }
-    if (schema.n_children != array.n_children || array.length < 0) {
-        return Error{ErrorCode::InvalidSyntax, 0, "mismatched ArrowSchema/ArrowArray child count"};
+    if (schema.n_children < 0 || schema.n_children != array.n_children ||
+        array.length < 0 || array.offset < 0) {
+        return Error{ErrorCode::InvalidSyntax, 0, "invalid ArrowSchema/ArrowArray metadata"};
+    }
+    if (schema.n_children > 0 && (!schema.children || !array.children)) {
+        return Error{ErrorCode::InvalidSyntax, 0, "null children array in ArrowSchema/ArrowArray"};
     }
 
     constexpr size_t N = reflect::field_count_v<StructT>;
@@ -196,12 +200,19 @@ template <reflect::ReflectableAggregate StructT>
                 ok = false;
                 return;
             }
-            const ArrowSchema& cs = *schema.children[ci];
-            const ArrowArray& ca = *array.children[ci];
+            const ArrowSchema* csp = schema.children[ci];
+            const ArrowArray* cap = array.children[ci];
+            if (!csp || !cap || cap->length < 0 || cap->offset < 0 ||
+                cap->length < array.length ||
+                static_cast<uint64_t>(array.offset) > static_cast<uint64_t>(cap->length - array.length)) {
+                bind_err = Error{ErrorCode::InvalidSyntax, static_cast<size_t>(ci), "invalid child ArrowArray bounds"};
+                ok = false;
+                return;
+            }
             ok = view.template bind_c_column<I>(
-                cs.format ? std::string_view(cs.format) : std::string_view{},
-                ca.null_count, ca.n_buffers, ca.buffers,
-                root_off + static_cast<size_t>(ca.offset), static_cast<size_t>(ci), bind_err);
+                csp->format ? std::string_view(csp->format) : std::string_view{},
+                cap->null_count, cap->n_buffers, cap->buffers,
+                root_off + static_cast<size_t>(cap->offset), static_cast<size_t>(ci), bind_err);
         };
         (bind_one.template operator()<Is>(), ...);
     }(std::make_index_sequence<N>{});

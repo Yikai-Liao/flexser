@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <span>
 #include <string>
 #include <string_view>
@@ -123,7 +124,7 @@ struct TabularDialect {
             }, err);
         }
 
-        std::vector<std::string> owned_headers;
+        std::deque<std::string> owned_headers;
         std::vector<dsl::StringToken> headers;
         if (p < end) {
             bool row_done = false;
