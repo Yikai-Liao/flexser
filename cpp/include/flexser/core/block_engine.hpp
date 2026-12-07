@@ -179,38 +179,6 @@ struct RawTapeEmitter {
         return idx;
     }
 
-    [[nodiscard]] FLEXSER_AINLINE uint32_t emit_container_to(
-        TapeNode*& __restrict out_p, NodeKind kind, uint32_t parent_idx,
-        uint32_t koff, uint32_t klen, bool karena = false) {
-        const auto idx = static_cast<uint32_t>(out_p - tape_base);
-        uint32_t kp = klen;
-        if (kp > TapeNode::kMaxFastKey) [[unlikely]] {
-            kp = TapeNode::kKeySentinel;
-            tb.overflows().push_back(OverflowSpan{idx, klen, 0u});
-        }
-        *out_p++ = TapeNode::make_container(kind, parent_idx, koff, kp, idx + 1u, karena);
-        return idx;
-    }
-
-    FLEXSER_AINLINE void emit_leaf_to(
-        TapeNode*& __restrict out_p, NodeKind kind, uint32_t parent_idx,
-        uint32_t koff, uint32_t klen, bool karena,
-        uint32_t voff, uint32_t vlen, bool varena, bool btrue) {
-        const auto idx = static_cast<uint32_t>(out_p - tape_base);
-        uint32_t kp = klen;
-        uint32_t vp = vlen;
-        if (kp > TapeNode::kMaxFastKey || vp > TapeNode::kMaxFastVal) [[unlikely]] {
-            if (kp > TapeNode::kMaxFastKey) kp = TapeNode::kKeySentinel;
-            if (vp > TapeNode::kMaxFastVal) vp = TapeNode::kValSentinel;
-            tb.overflows().push_back(OverflowSpan{idx, klen, vlen});
-        }
-        *out_p++ = TapeNode::make_fast_leaf(kind, parent_idx, koff, kp, voff, vp, btrue, karena, varena);
-    }
-
-    FLEXSER_AINLINE void close_container_to(const TapeNode* out_p, uint32_t container_idx) noexcept {
-        tape_base[container_idx].val_or_end = static_cast<uint32_t>(out_p - tape_base);
-    }
-
     FLEXSER_AINLINE void close_container(uint32_t container_idx) noexcept {
         tape_base[container_idx].val_or_end = cur_idx();
     }
@@ -235,10 +203,6 @@ struct RawTapeEmitter {
         ScopeKeyGuard& dst_guard, FastKeyDedupTable& dedup, bool& dedup_init,
         const char* input_base, const char* input_end,
         size_t hint_bytes, size_t& byte_budget);
-
-    void promote_to_staging(
-        CoreStagingTree& tree, uint32_t root_tape_idx,
-        PodBuffer<uint32_t>& tape_to_staging);
 };
 
 } // namespace flexser::core

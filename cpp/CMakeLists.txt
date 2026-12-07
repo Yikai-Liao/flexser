@@ -22,6 +22,43 @@ if(NOT hwy_FOUND)
     )
     FetchContent_MakeAvailable(highway)
     set_property(DIRECTORY "${highway_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
+    if(NOT TARGET hwy::hwy AND TARGET hwy)
+        add_library(hwy::hwy ALIAS hwy)
+    endif()
+endif()
+
+find_package(stria CONFIG QUIET)
+if(NOT TARGET stria::stria)
+    set(_flexser_stria_dir "")
+    foreach(_cand
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../stria"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../stria"
+        "$ENV{FOUNDRY_REPO_ROOT}/../stria")
+        if(EXISTS "${_cand}/cpp/CMakeLists.txt")
+            set(_flexser_stria_dir "${_cand}")
+            break()
+        endif()
+    endforeach()
+    set(_flexser_saved_bt "${BUILD_TESTING}")
+    set(BUILD_TESTING OFF)
+    set(STRIA_ENABLE_IPO OFF)
+    set(STRIA_WARNINGS_AS_ERRORS OFF)
+    set(STRIA_SANITIZE OFF)
+    if(_flexser_stria_dir)
+        add_subdirectory("${_flexser_stria_dir}/cpp" "${CMAKE_CURRENT_BINARY_DIR}/stria_build" EXCLUDE_FROM_ALL)
+    else()
+        include(FetchContent)
+        FetchContent_Declare(
+            stria_ext
+            GIT_REPOSITORY https://github.com/Yikai-Liao/stria.git
+            GIT_TAG        main
+            GIT_SHALLOW    TRUE
+            SOURCE_SUBDIR  cpp
+            EXCLUDE_FROM_ALL
+        )
+        FetchContent_MakeAvailable(stria_ext)
+    endif()
+    set(BUILD_TESTING "${_flexser_saved_bt}")
 endif()
 
 function(flexser_apply_native_arch target_name)
@@ -71,6 +108,11 @@ if(TARGET hwy::hwy)
     target_link_libraries(flexser PRIVATE hwy::hwy)
 else()
     target_link_libraries(flexser PRIVATE hwy)
+endif()
+target_link_libraries(flexser PUBLIC stria::stria)
+if(TARGET stria)
+    set_target_properties(stria PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    flexser_apply_native_arch(stria)
 endif()
 flexser_apply_native_arch(flexser)
 flexser_apply_warnings(flexser)

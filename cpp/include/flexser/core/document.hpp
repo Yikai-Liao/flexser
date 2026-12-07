@@ -3,12 +3,6 @@
 
 // ============================================================================
 // core/document.hpp — Sealed Thread-Safe `Document`, `Node` & `TapeBuilder`
-// ----------------------------------------------------------------------------
-// Maintains two strict architectural invariants:
-//   1. Once `parse()` completes, `Document` has ZERO mutable state (`const`
-//      queries are 100% lock-free thread-safe and never reallocate `arena_`).
-//   2. `Node` is a 16-byte Null-Object value handle (`{const DocumentStorage*, idx}`)
-//      that eliminates pointer-chasing and null-check pyramids.
 // ============================================================================
 
 #include "arena.hpp"
@@ -23,12 +17,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <optional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 
 namespace flexser {
@@ -58,17 +51,8 @@ public:
     [[nodiscard]] bool is_bool() const noexcept { return valid() && kind() == NodeKind::Bool; }
     [[nodiscard]] bool is_int() const noexcept { return valid() && kind() == NodeKind::Int; }
     [[nodiscard]] bool is_float() const noexcept { return valid() && kind() == NodeKind::Float; }
-    [[nodiscard]] bool is_decimal() const noexcept { return valid() && kind() == NodeKind::Decimal; }
-    [[nodiscard]] bool is_number() const noexcept { return is_int() || is_float() || is_decimal(); }
+    [[nodiscard]] bool is_number() const noexcept { return is_int() || is_float(); }
     [[nodiscard]] bool is_bytes() const noexcept { return valid() && kind() == NodeKind::Bytes; }
-    [[nodiscard]] bool is_symbol() const noexcept { return valid() && kind() == NodeKind::Symbol; }
-    [[nodiscard]] bool is_keyword() const noexcept { return valid() && kind() == NodeKind::Keyword; }
-    [[nodiscard]] bool is_set() const noexcept { return valid() && kind() == NodeKind::Set; }
-    [[nodiscard]] bool is_tuple() const noexcept { return valid() && kind() == NodeKind::Tuple; }
-    [[nodiscard]] bool is_tagged() const noexcept { return valid() && kind() == NodeKind::Tagged; }
-    [[nodiscard]] bool is_record() const noexcept { return valid() && kind() == NodeKind::RecordNode; }
-    [[nodiscard]] bool is_ref() const noexcept { return valid() && kind() == NodeKind::Ref; }
-    [[nodiscard]] bool is_undefined() const noexcept { return valid() && kind() == NodeKind::Undefined; }
     [[nodiscard]] bool is_string() const noexcept {
         if (!valid()) return false;
         const NodeKind k = kind();
@@ -100,21 +84,8 @@ public:
         return std::span<const std::byte>(reinterpret_cast<const std::byte*>(sv.data()), sv.size());
     }
     [[nodiscard]] std::string_view as_str(std::string_view fallback = {}) const noexcept {
-        if (!valid() || kind() == NodeKind::Null || kind() == NodeKind::Undefined) return fallback;
-        return text();
+        return (!valid() || kind() == NodeKind::Null) ? fallback : text();
     }
-    // Lossless accessors for Tagged, Ref, RecordNode, and duplicate-key maps
-    [[nodiscard]] std::string_view tag() const noexcept;
-    [[nodiscard]] Node tagged_value() const noexcept;
-    [[nodiscard]] uint32_t ref_target_index() const noexcept;
-    [[nodiscard]] Node deref(uint32_t max_hops = 64u) const noexcept;
-    [[nodiscard]] size_t args_count() const noexcept;
-    [[nodiscard]] Node arg(size_t idx) const noexcept;
-    [[nodiscard]] Node prop(std::string_view key_name) const noexcept;
-    [[nodiscard]] size_t props_count() const noexcept;
-    [[nodiscard]] bool has_block() const noexcept { return is_record() && static_cast<bool>(child(detail::kRecordBlockKey)); }
-    [[nodiscard]] Node block() const noexcept { return is_record() ? child(detail::kRecordBlockKey) : Node{}; }
-    [[nodiscard]] size_t count_named(std::string_view key_name) const noexcept;
     [[nodiscard]] std::string inner_text() const;
     [[nodiscard]] bool has_attrs() const noexcept;
     [[nodiscard]] bool key_in_arena() const noexcept;
@@ -162,6 +133,7 @@ public:
     }
 
     class ChildRange;
+
     class DescendantRange {
     public:
         struct Iter {
@@ -232,8 +204,7 @@ public:
             } else {
                 cur = cur.next_sibling();
                 if (only_elements_or_keyed) {
-                    while (cur && ((cur.kind() != NodeKind::Element && cur.name().empty()) ||
-                                   cur.name() == detail::kRecordBlockKey)) {
+                    while (cur && cur.kind() != NodeKind::Element && cur.name().empty()) {
                         cur = cur.next_sibling();
                     }
                 }
@@ -241,7 +212,7 @@ public:
             return *this;
         }
         [[nodiscard]] bool operator==(const Iter& o) const noexcept { return cur == o.cur; }
-        [[nodiscard]] bool operator!=(const Iter& o) const noexcept { return cur != o.cur; }
+        [[nodiscard]] bool operator!=(const Iter& o) const noexcept { return !(*this == o); }
     };
 
     [[nodiscard]] Iter begin() const noexcept { return Iter{first_, filter_, filter_unnamed_}; }
@@ -256,13 +227,12 @@ private:
 
 namespace core { struct TapeView; }
 
-// Holds the sealed tape and referenced bytes at a stable address.
 class DocumentStorage {
     const Document* owner_ = nullptr;
+
     [[nodiscard]] const OverflowSpan* find_overflow(uint32_t idx) const noexcept {
         if (overflow_.empty()) return nullptr;
         const OverflowSpan* b = overflow_.data();
-        // A contiguous run from the first record can be indexed by node distance.
         const size_t offset = static_cast<size_t>(idx - b->node_idx);
         if (offset < overflow_.size() && b[offset].node_idx == idx &&
             (offset == 0 || b[offset - 1].node_idx < idx)) {
@@ -300,8 +270,7 @@ class DocumentStorage {
         const TapeNode& n = nodes_[idx];
         const uint32_t vlen = resolve_val_len(idx, n);
         if (vlen == 0u) {
-            if (n.kind() == NodeKind::Bool) return n.bool_val() ? "true" : "false";
-            return {};
+            return n.kind() == NodeKind::Bool ? (n.bool_val() ? "true" : "false") : std::string_view{};
         }
         const char* base = n.has_val_in_arena() ? arena_.base() : input_;
         return std::string_view(base + n.val_or_end, vlen);
@@ -352,7 +321,6 @@ public:
         return *this;
     }
 
-    // Attaches the bytes before building the tape. Moves transfer the whole block.
     void attach_owned_input(std::string&& buf) {
         auto& storage = ensure_storage();
         const size_t n = buf.size();
@@ -367,8 +335,6 @@ public:
         return storage_ && storage_->owned_storage_ != nullptr;
     }
 
-    // Retained as a zero-cost no-op for API familiarity; `Document` is already
-    // sealed and 100% immutable immediately upon `parse()` completion.
     void materialize_escapes() const noexcept {}
     void build_name_index() const noexcept {}
     [[nodiscard]] constexpr bool has_name_index() const noexcept { return true; }
@@ -385,12 +351,6 @@ public:
         return s.nodes_.size() * sizeof(TapeNode) + s.arena_.size()
              + s.overflow_.size() * sizeof(OverflowSpan);
     }
-    [[nodiscard]] size_t memory_bytes_allocated() const noexcept {
-        if (!storage_) return 0;
-        const auto& s = *storage_;
-        return s.nodes_.capacity() * sizeof(TapeNode) + s.arena_.capacity()
-             + s.overflow_.capacity() * sizeof(OverflowSpan);
-    }
     [[nodiscard]] std::string_view raw_input() const noexcept {
         return storage_ && storage_->input_ ? std::string_view(storage_->input_, storage_->input_len_)
                                             : std::string_view{};
@@ -402,9 +362,9 @@ public:
         storage_->overflow_.shrink_if_huge(32768u);
     }
 
-    // Returns the semantic document root:
-    //   - XML: the root `<Element>` child of sentinel node `0`
-    //   - JSON / TOML / YAML / INI / .env: the top-level value node (`1`)
+    [[nodiscard]] Node virtual_root() const noexcept {
+        return node_count() == 0u ? Node{} : Node(*storage_, 0u);
+    }
     [[nodiscard]] Node root() const noexcept {
         if (node_count() <= 1u) return Node{};
         if (format() == Format::Xml) {
@@ -418,10 +378,6 @@ public:
             return Node(*storage_, 0u);
         }
         return Node(*storage_, 1u);
-    }
-
-    [[nodiscard]] Node virtual_root() const noexcept {
-        return node_count() == 0 ? Node{} : Node(*storage_, 0u);
     }
 
     [[nodiscard]] Node operator[](std::string_view key) const noexcept {
@@ -497,7 +453,6 @@ public:
         doc_.arena_.clear();
         doc_.overflow_.clear();
         if (doc_.owned_storage_) {
-            // BOM stripping can advance the view into the owned allocation.
             const auto start = reinterpret_cast<uintptr_t>(doc_.owned_storage_.get());
             const auto pos = reinterpret_cast<uintptr_t>(input);
             if (pos < start || pos - start > doc_.owned_len_) {
@@ -508,9 +463,7 @@ public:
         doc_.input_ = input;
         doc_.input_len_ = input_len;
         doc_.format_ = fmt;
-        const size_t cap = estimated_nodes > 0 ? estimated_nodes : ((input_len / 24u) + 16u);
-        doc_.nodes_.reserve(cap);
-        // Node 0 = virtual document root sentinel
+        doc_.nodes_.reserve(estimated_nodes > 0 ? estimated_nodes : ((input_len / 24u) + 16u));
         doc_.nodes_.push_back(TapeNode::make_container(NodeKind::Object, TapeNode::kNullIdx, 0, 0, 1));
     }
 
@@ -525,7 +478,6 @@ public:
     [[nodiscard]] StringArena& arena() noexcept { return doc_.arena_; }
     [[nodiscard]] PodBuffer<TapeNode>& nodes() noexcept { return doc_.nodes_; }
     [[nodiscard]] PodBuffer<OverflowSpan>& overflows() noexcept { return doc_.overflow_; }
-    // Borrows the key bytes from the input or arena.
     [[nodiscard]] std::string_view key(uint32_t node) const noexcept { return doc_.node_key(node); }
 
     [[nodiscard]] FLEXSER_AINLINE TapeNode* reserve_raw_batch(size_t extra_nodes) {
@@ -537,7 +489,6 @@ public:
         doc_.nodes_.set_size(static_cast<size_t>(end_ptr - doc_.nodes_.data()));
     }
 
-    // An empty container is complete on insertion. close_container extends its span.
     [[nodiscard]] FLEXSER_AINLINE uint32_t open_container(
         NodeKind kind, uint32_t parent_idx,
         uint32_t key_off = 0, uint32_t key_len = 0, bool key_arena = false,
@@ -548,7 +499,6 @@ public:
         uint32_t a_pack = attr_span_len;
         if (arena_attrs) {
             if (key_len > TapeNode::kMaxFastKey) k_pack = TapeNode::kKeySentinel;
-            // Store `arena_attrs_off` cleanly in `overflow_` while keeping `kValSentinel` clear unless needed
             doc_.overflow_.push_back(OverflowSpan{idx, key_len, arena_attrs_off});
             a_pack = 0u;
         } else if (key_len > TapeNode::kMaxFastKey || attr_span_len > TapeNode::kMaxFastVal) [[unlikely]] {
@@ -597,19 +547,6 @@ public:
         return emit_leaf(kind, parent_idx, key_off, key_len, key_arena, val_off, val_len, val_arena, bool_true_flag);
     }
 
-    FLEXSER_AINLINE uint32_t emit_ref(
-        uint32_t parent_idx, uint32_t key_off, uint32_t key_len, bool key_arena, uint32_t target_node_idx) {
-        const auto idx = static_cast<uint32_t>(doc_.nodes_.size());
-        uint32_t k_pack = key_len;
-        if (key_len > TapeNode::kMaxFastKey) [[unlikely]] {
-            k_pack = TapeNode::kKeySentinel;
-            doc_.overflow_.push_back(OverflowSpan{idx, key_len, 0u});
-        }
-        doc_.nodes_.push_back(TapeNode::make_fast_leaf(
-            NodeKind::Ref, parent_idx, key_off, k_pack, target_node_idx, 0u, false, key_arena, false));
-        return idx;
-    }
-
     FLEXSER_AINLINE void finish() noexcept {
         doc_.nodes_[0].val_or_end = static_cast<uint32_t>(doc_.nodes_.size());
     }
@@ -620,10 +557,7 @@ private:
 
 using DocumentBuilder = TapeBuilder;
 
-// Single-authority helper for `parse(std::string&&)`: ALWAYS attaches `owned` to `Document`
-// BEFORE invoking `parse_into`, guaranteeing zero dangling views even on `<=15B` SSO strings.
 namespace detail {
-
 template <typename ParseIntoFn>
 [[nodiscard]] inline Result<Document> parse_owned_with(std::string&& src, ParseIntoFn&& fn) {
     Document doc;
@@ -632,116 +566,15 @@ template <typename ParseIntoFn>
     if (!r) return r.error();
     return doc;
 }
-
 } // namespace detail
 
-// ============================================================================
-// Inline `Node` Implementation
-// ============================================================================
-
 inline Format Node::format() const noexcept { return valid() ? doc_->format_ : Format::Auto; }
-
-inline NodeKind Node::kind() const noexcept {
-    return valid() ? doc_->nodes_[idx_].kind() : NodeKind::Null;
-}
-
-inline bool Node::is_container() const noexcept {
-    return valid() && doc_->nodes_[idx_].is_container();
-}
-
-inline std::string_view Node::tag() const noexcept {
-    if (!is_tagged()) return {};
-    const TapeNode& n = doc_->nodes_[idx_];
-    if (idx_ + 1u >= n.val_or_end) return {};
-    return doc_->leaf_value(idx_ + 1u);
-}
-
-inline Node Node::tagged_value() const noexcept {
-    if (!is_tagged()) return Node{};
-    const TapeNode& n = doc_->nodes_[idx_];
-    if (idx_ + 2u >= n.val_or_end) return Node{};
-    return Node(*doc_, idx_ + 2u);
-}
-
-inline uint32_t Node::ref_target_index() const noexcept {
-    if (!is_ref()) return TapeNode::kNullIdx;
-    return doc_->nodes_[idx_].val_or_end;
-}
-
-inline Node Node::deref(uint32_t max_hops) const noexcept {
-    if (!valid()) return Node{};
-    uint32_t cur = idx_;
-    const auto total = static_cast<uint32_t>(doc_->nodes_.size());
-    for (uint32_t hop = 0; hop <= max_hops; ++hop) {
-        if (cur == 0u || cur >= total) return Node{};
-        const TapeNode& n = doc_->nodes_[cur];
-        if (n.kind() != NodeKind::Ref) return Node(*doc_, cur);
-        cur = n.val_or_end;
-    }
-    return Node{};
-}
-
-inline size_t Node::args_count() const noexcept {
-    if (!is_record()) return 0u;
-    size_t cnt = 0;
-    for (Node c = first_child(); c; c = c.next_sibling()) {
-        if (c.name().empty()) ++cnt;
-    }
-    return cnt;
-}
-
-inline Node Node::arg(size_t idx) const noexcept {
-    if (!is_record()) return Node{};
-    size_t pos = 0;
-    for (Node c = first_child(); c; c = c.next_sibling()) {
-        if (c.name().empty()) {
-            if (pos == idx) return c;
-            ++pos;
-        }
-    }
-    return Node{};
-}
-
-inline Node Node::prop(std::string_view key_name) const noexcept {
-    if (!is_record() || key_name == detail::kRecordBlockKey) return Node{};
-    Node last{};
-    for (Node c = child(key_name); c; c = c.next_sibling(key_name)) {
-        last = c;
-    }
-    return last;
-}
-
-inline size_t Node::props_count() const noexcept {
-    if (!is_record()) return 0u;
-    size_t cnt = 0;
-    for (Node c = first_child(); c; c = c.next_sibling()) {
-        const auto nm = c.name();
-        if (!nm.empty() && nm != detail::kRecordBlockKey) ++cnt;
-    }
-    return cnt;
-}
-
-inline size_t Node::count_named(std::string_view key_name) const noexcept {
-    size_t cnt = 0;
-    for (Node c = child(key_name); c; c = c.next_sibling(key_name)) ++cnt;
-    return cnt;
-}
-
-inline std::string_view Node::name() const noexcept {
-    return valid() ? doc_->node_key(idx_) : std::string_view{};
-}
-
-inline bool Node::has_attrs() const noexcept {
-    return is_element() && doc_->nodes_[idx_].has_attrs();
-}
-
-inline bool Node::key_in_arena() const noexcept {
-    return valid() && doc_->nodes_[idx_].has_key_in_arena();
-}
-
-inline bool Node::attrs_in_arena() const noexcept {
-    return is_element() && doc_->nodes_[idx_].has_arena_attrs();
-}
+inline NodeKind Node::kind() const noexcept { return valid() ? doc_->nodes_[idx_].kind() : NodeKind::Null; }
+inline bool Node::is_container() const noexcept { return valid() && doc_->nodes_[idx_].is_container(); }
+inline std::string_view Node::name() const noexcept { return valid() ? doc_->node_key(idx_) : std::string_view{}; }
+inline bool Node::has_attrs() const noexcept { return is_element() && doc_->nodes_[idx_].has_attrs(); }
+inline bool Node::key_in_arena() const noexcept { return valid() && doc_->nodes_[idx_].has_key_in_arena(); }
+inline bool Node::attrs_in_arena() const noexcept { return is_element() && doc_->nodes_[idx_].has_arena_attrs(); }
 
 inline bool Node::val_in_arena() const noexcept {
     if (!valid()) return false;
@@ -749,8 +582,7 @@ inline bool Node::val_in_arena() const noexcept {
     if (!n.is_container()) return n.has_val_in_arena();
     if (n.kind() == NodeKind::Element) {
         const uint32_t end = n.val_or_end;
-        uint32_t c = idx_ + 1u;
-        while (c < end) {
+        for (uint32_t c = idx_ + 1u; c < end;) {
             const TapeNode& cn = doc_->nodes_[c];
             if (cn.kind() == NodeKind::Text || cn.kind() == NodeKind::CData) return cn.has_val_in_arena();
             c = cn.is_container() ? cn.val_or_end : (c + 1u);
@@ -770,17 +602,12 @@ inline size_t Node::byte_offset() const noexcept {
 inline std::string_view Node::text() const noexcept {
     if (!valid()) return {};
     const TapeNode& n = doc_->nodes_[idx_];
-    if (!n.is_container()) {
-        return doc_->leaf_value(idx_);
-    }
+    if (!n.is_container()) return doc_->leaf_value(idx_);
     if (n.kind() == NodeKind::Element) {
         const uint32_t end = n.val_or_end;
-        uint32_t c = idx_ + 1u;
-        while (c < end) {
+        for (uint32_t c = idx_ + 1u; c < end;) {
             const TapeNode& cn = doc_->nodes_[c];
-            if (cn.kind() == NodeKind::Text || cn.kind() == NodeKind::CData) {
-                return doc_->leaf_value(c);
-            }
+            if (cn.kind() == NodeKind::Text || cn.kind() == NodeKind::CData) return doc_->leaf_value(c);
             c = cn.is_container() ? cn.val_or_end : (c + 1u);
         }
     }
@@ -795,9 +622,7 @@ inline std::string Node::inner_text() const {
     const uint32_t end = n.val_or_end;
     for (uint32_t i = idx_ + 1u; i < end; ++i) {
         const NodeKind k = doc_->nodes_[i].kind();
-        if (k == NodeKind::Text || k == NodeKind::CData) {
-            out += doc_->leaf_value(i);
-        }
+        if (k == NodeKind::Text || k == NodeKind::CData) out += doc_->leaf_value(i);
     }
     return out;
 }
@@ -822,33 +647,25 @@ inline Node Node::parent() const noexcept {
 inline Node Node::first_child() const noexcept {
     if (!valid()) return Node{};
     const TapeNode& n = doc_->nodes_[idx_];
-    if (!n.is_container() || idx_ + 1u >= n.val_or_end) return Node{};
-    return Node(*doc_, idx_ + 1u);
+    return (!n.is_container() || idx_ + 1u >= n.val_or_end) ? Node{} : Node(*doc_, idx_ + 1u);
 }
 
 inline Node Node::next_sibling() const noexcept {
     if (!valid() || idx_ == 0u) return Node{};
     const TapeNode& n = doc_->nodes_[idx_];
-    const uint32_t p = n.parent;
-    if (p == TapeNode::kNullIdx) return Node{};
-    const uint32_t parent_end = doc_->nodes_[p].val_or_end;
+    if (n.parent == TapeNode::kNullIdx) return Node{};
     const uint32_t next = n.is_container() ? n.val_or_end : (idx_ + 1u);
-    return next < parent_end ? Node(*doc_, next) : Node{};
+    return next < doc_->nodes_[n.parent].val_or_end ? Node(*doc_, next) : Node{};
 }
 
 inline Node Node::child(std::string_view target_name) const noexcept {
-    if (!valid()) return Node{};
-    const TapeNode& n = doc_->nodes_[idx_];
-    if (!n.is_container()) return Node{};
-    const uint32_t end = n.val_or_end;
+    if (!valid() || !doc_->nodes_[idx_].is_container()) return Node{};
+    const uint32_t end = doc_->nodes_[idx_].val_or_end;
     const size_t tlen = target_name.size();
-    uint32_t cur = idx_ + 1u;
-    while (cur < end) {
+    for (uint32_t cur = idx_ + 1u; cur < end;) {
         const TapeNode& cn = doc_->nodes_[cur];
-        if (cn.might_match_key_len(tlen)) {
-            if (detail::fast_eq(doc_->node_key(cur), target_name)) {
-                return Node(*doc_, cur);
-            }
+        if (cn.might_match_key_len(tlen) && detail::fast_eq(doc_->node_key(cur), target_name)) {
+            return Node(*doc_, cur);
         }
         cur = cn.is_container() ? cn.val_or_end : (cur + 1u);
     }
@@ -858,17 +675,13 @@ inline Node Node::child(std::string_view target_name) const noexcept {
 inline Node Node::next_sibling(std::string_view target_name) const noexcept {
     if (!valid() || idx_ == 0u) return Node{};
     const TapeNode& self = doc_->nodes_[idx_];
-    const uint32_t p = self.parent;
-    if (p == TapeNode::kNullIdx) return Node{};
-    const uint32_t end = doc_->nodes_[p].val_or_end;
+    if (self.parent == TapeNode::kNullIdx) return Node{};
+    const uint32_t end = doc_->nodes_[self.parent].val_or_end;
     const size_t tlen = target_name.size();
-    uint32_t cur = self.is_container() ? self.val_or_end : (idx_ + 1u);
-    while (cur < end) {
+    for (uint32_t cur = self.is_container() ? self.val_or_end : (idx_ + 1u); cur < end;) {
         const TapeNode& cn = doc_->nodes_[cur];
-        if (cn.might_match_key_len(tlen)) {
-            if (detail::fast_eq(doc_->node_key(cur), target_name)) {
-                return Node(*doc_, cur);
-            }
+        if (cn.might_match_key_len(tlen) && detail::fast_eq(doc_->node_key(cur), target_name)) {
+            return Node(*doc_, cur);
         }
         cur = cn.is_container() ? cn.val_or_end : (cur + 1u);
     }
@@ -876,15 +689,11 @@ inline Node Node::next_sibling(std::string_view target_name) const noexcept {
 }
 
 inline Node Node::at(size_t array_idx) const noexcept {
-    if (!valid()) return Node{};
-    const TapeNode& n = doc_->nodes_[idx_];
-    if (!n.is_container()) return Node{};
-    const uint32_t end = n.val_or_end;
-    uint32_t cur = idx_ + 1u;
+    if (!valid() || !doc_->nodes_[idx_].is_container()) return Node{};
+    const uint32_t end = doc_->nodes_[idx_].val_or_end;
     size_t pos = 0;
-    while (cur < end) {
+    for (uint32_t cur = idx_ + 1u; cur < end; ++pos) {
         if (pos == array_idx) return Node(*doc_, cur);
-        ++pos;
         const TapeNode& cn = doc_->nodes_[cur];
         cur = cn.is_container() ? cn.val_or_end : (cur + 1u);
     }
@@ -892,14 +701,10 @@ inline Node Node::at(size_t array_idx) const noexcept {
 }
 
 inline size_t Node::size() const noexcept {
-    if (!valid()) return 0;
-    const TapeNode& n = doc_->nodes_[idx_];
-    if (!n.is_container()) return 0;
-    const uint32_t end = n.val_or_end;
-    uint32_t cur = idx_ + 1u;
+    if (!valid() || !doc_->nodes_[idx_].is_container()) return 0;
+    const uint32_t end = doc_->nodes_[idx_].val_or_end;
     size_t cnt = 0;
-    while (cur < end) {
-        ++cnt;
+    for (uint32_t cur = idx_ + 1u; cur < end; ++cnt) {
         const TapeNode& cn = doc_->nodes_[cur];
         cur = cn.is_container() ? cn.val_or_end : (cur + 1u);
     }
@@ -918,10 +723,7 @@ inline Node::ChildRange Node::children(std::string_view tag_filter) const noexce
         r.first_ = child(tag_filter);
     } else {
         Node c = first_child();
-        while (c && ((c.kind() != NodeKind::Element && c.name().empty()) ||
-                     c.name() == detail::kRecordBlockKey)) {
-            c = c.next_sibling();
-        }
+        while (c && c.kind() != NodeKind::Element && c.name().empty()) c = c.next_sibling();
         r.first_ = c;
     }
     return r;
@@ -930,7 +732,6 @@ inline Node::ChildRange Node::children(std::string_view tag_filter) const noexce
 inline Node::ChildRange Node::all_children() const noexcept {
     ChildRange r{};
     r.first_ = first_child();
-    r.filter_unnamed_ = false;
     return r;
 }
 
@@ -938,8 +739,8 @@ inline void Node::DescendantRange::Iter::skip_non_matching() noexcept {
     if (!doc || cur >= end) return;
     const TapeNode* base = doc->raw_nodes();
     const char* in_base = doc->input_base();
-    const char* in_end  = doc->input_end();
-    const size_t flen   = filter.size();
+    const char* in_end = doc->input_end();
+    const size_t flen = filter.size();
     while (cur < end) {
         const TapeNode& cn = base[cur];
         if (cn.kind() == NodeKind::Element) {
@@ -962,12 +763,10 @@ inline void Node::DescendantRange::Iter::skip_non_matching() noexcept {
 
 inline Node::DescendantRange Node::descendants(std::string_view tag_filter) const noexcept {
     DescendantRange r{};
-    if (!valid()) return r;
-    const TapeNode& n = doc_->nodes_[idx_];
-    if (!n.is_container()) return r;
+    if (!valid() || !doc_->nodes_[idx_].is_container()) return r;
     r.doc_ = doc_;
     r.start_ = idx_ + 1u;
-    r.end_ = n.val_or_end;
+    r.end_ = doc_->nodes_[idx_].val_or_end;
     r.filter_ = tag_filter;
     r.filter_w0_ = detail::pack_first8(tag_filter.data(), tag_filter.size());
     return r;

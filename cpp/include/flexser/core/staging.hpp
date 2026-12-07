@@ -2,7 +2,7 @@
 #pragma once
 
 // ============================================================================
-// core/staging.hpp — `GenerationKeyTable`, `CoreStagingTree` & `StagingValueCursor`
+// core/staging.hpp — `stria`-Backed Map Reuse, Key Dedup & `CoreStagingTree`
 // ============================================================================
 
 #include "arena.hpp"
@@ -12,193 +12,116 @@
 #include "serde.hpp"
 #include "tape.hpp"
 
+#include <stria/flat_map.hpp>
+#include <stria/flat_set.hpp>
+
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string_view>
-#include <vector>
 
 namespace flexser::core {
 
+[[nodiscard]] FLEXSER_AINLINE uint64_t make_short_key_tag(const char* p, size_t len) noexcept {
+    if (len == 0u || len > 8u) return 0ULL;
+    if (len < 8u) return flexser::detail::pack_first8(p, len) | ((0x80ULL | len) << 56);
+    const uint64_t w = flexser::detail::load_u64_le(p);
+    return (w & (1ULL << 63)) == 0ULL ? w : 0ULL;
+}
+
+[[nodiscard]] FLEXSER_AINLINE uint64_t make_short_key_tag_fast(const char* p, size_t len) noexcept {
+    if (len == 0u || len > 8u) return 0ULL;
+    const uint64_t w = flexser::detail::load_u64_le(p);
+    if (len == 8u) return (w & (1ULL << 63)) == 0ULL ? w : 0ULL;
+    return (w & ((1ULL << (len * 8u)) - 1ULL)) | ((0x80ULL | len) << 56);
+}
+
+struct ReuseVal {
+    uintptr_t pair_ptr = 0;
+    uint32_t gen = 0;
+};
+
+struct MapReuseScratch {
+    stria::flat_map<uint64_t, ReuseVal> short_map;
+    const void* cached_map = nullptr;
+    const void* cached_first_val = nullptr;
+    size_t cached_size = 0;
+    uint64_t cached_first_tag = 0;
+    uint32_t gen = 1u;
+    bool in_use = false;
+
+    static MapReuseScratch& tls() noexcept;
+};
+
 class FastKeyDedupTable {
 public:
-    struct alignas(16) Slot {
-        uint64_t word = 0;
-        uint32_t gen = 0;
-        uint32_t meta = 0;
-    };
-    static_assert(sizeof(Slot) == 16);
+    void reset(size_t min_cap = 256) {
+        set_.clear();
+        if (set_.capacity() < min_cap) set_.reserve(min_cap);
+    }
+    void release_if_huge(size_t max_slots = 262144u) noexcept {
+        if (set_.capacity() > max_slots) set_ = stria::flat_set<uint64_t>{};
+    }
 
-    void reset(size_t min_pow2 = 256);
-    void release_if_huge(size_t max_slots = 262144u) noexcept;
+    [[nodiscard]] static FLEXSER_AINLINE uint64_t pack_scoped(
+        uint32_t scope_id, const char* kptr, size_t klen, const char* buf_end) noexcept {
+        const uint64_t w = (klen <= 8u)
+            ? flexser::detail::pack_first8_fast(kptr, klen, buf_end)
+            : (flexser::detail::load_u64_le(kptr) ^
+               (flexser::detail::load_u64_le(kptr + klen - 8u) * 0x9E3779B97F4A7C15ULL));
+        return w ^ ((static_cast<uint64_t>(scope_id) * 0xBF58476D1CE4E5B9ULL) + (static_cast<uint64_t>(klen) << 40));
+    }
 
     [[nodiscard]] FLEXSER_AINLINE bool insert_unique(
         uint32_t scope_id, const char* kptr, size_t klen, const char* buf_end) {
-        if (count_ >= max_load_) [[unlikely]] {
-            grow();
-        }
-        uint64_t word = 0;
-        uint32_t meta = 0;
-        if (klen <= 8u) [[likely]] {
-            if (static_cast<size_t>(buf_end - kptr) >= 8u) [[likely]] {
-                const uint64_t raw = flexser::detail::load_u64_le(kptr);
-                const uint64_t m = (klen == 8u) ? ~uint64_t{0} : ((uint64_t{1} << (klen * 8u)) - 1ULL);
-                word = raw & m;
-            } else {
-                word = flexser::detail::pack_first8(kptr, klen);
-            }
-            meta = (scope_id << 4u) | static_cast<uint32_t>(klen);
-        } else {
-            const uint64_t w0 = flexser::detail::load_u64_le(kptr);
-            const uint64_t wl = flexser::detail::load_u64_le(kptr + klen - 8u);
-            uint64_t h = (w0 ^ (wl * 0x9E3779B97F4A7C15ULL) ^ klen) * 0xBF58476D1CE4E5B9ULL;
-            word = h ^ (h >> 30);
-            meta = 0x80000000u | (scope_id << 4u) | static_cast<uint32_t>(klen & 0xFu);
-        }
-        Slot* __restrict const slots = slots_.data();
-        const size_t mask = mask_;
-        const uint32_t gen = gen_;
-        size_t idx = static_cast<size_t>(((word ^ (word >> 32) ^ meta) * 0x9E3779B97F4A7C15ULL) >> shift_);
-        while (slots[idx].gen == gen) {
-            if (slots[idx].meta == meta && slots[idx].word == word) [[unlikely]] {
-                return false;
-            }
-            idx = (idx + 1u) & mask;
-        }
-        slots[idx] = Slot{word, gen, meta};
-        ++count_;
-        return true;
+        return set_.insert(pack_scoped(scope_id, kptr, klen, buf_end)).second;
     }
 
     [[nodiscard]] FLEXSER_AINLINE bool contains_key(
         uint32_t scope_id, const char* kptr, size_t klen, const char* buf_end) const noexcept {
-        if (slots_.empty()) return false;
-        uint64_t word = 0;
-        uint32_t meta = 0;
-        if (klen <= 8u) [[likely]] {
-            word = flexser::detail::pack_first8_fast(kptr, klen, buf_end);
-            meta = (scope_id << 4u) | static_cast<uint32_t>(klen);
-        } else {
-            const uint64_t w0 = flexser::detail::load_u64_le(kptr);
-            const uint64_t wl = flexser::detail::load_u64_le(kptr + klen - 8u);
-            uint64_t h = (w0 ^ (wl * 0x9E3779B97F4A7C15ULL) ^ klen) * 0xBF58476D1CE4E5B9ULL;
-            word = h ^ (h >> 30);
-            meta = 0x80000000u | (scope_id << 4u) | static_cast<uint32_t>(klen & 0xFu);
-        }
-        const size_t mask = slots_.size() - 1u;
-        size_t idx = static_cast<size_t>(((word ^ (word >> 32) ^ meta) * 0x9E3779B97F4A7C15ULL) >> shift_);
-        while (slots_[idx].gen == gen_) {
-            if (slots_[idx].meta == meta && slots_[idx].word == word) return true;
-            idx = (idx + 1u) & mask;
-        }
-        return false;
+        return set_.contains(pack_scoped(scope_id, kptr, klen, buf_end));
     }
 
 private:
-    void grow();
-
-    std::vector<Slot> slots_;
-    size_t mask_ = 0;
-    size_t max_load_ = 0;
-    size_t count_ = 0;
-    uint32_t shift_ = 64u;
-    uint32_t gen_ = 1u;
+    stria::flat_set<uint64_t> set_;
 };
 
 class GenerationKeyTable {
 public:
-    struct alignas(16) Slot {
-        uint32_t gen = 0;
-        uint32_t table = 0;
-        uint32_t child = 0;
-        uint32_t tag = 0;
-    };
-    static_assert(sizeof(Slot) == 16);
-
-    void reset(size_t min_pow2 = 256);
-    void release_if_huge(size_t max_slots = 262144u) noexcept;
+    void reset(size_t min_cap = 256) {
+        map_.clear();
+        if (map_.capacity() < min_cap) map_.reserve(min_cap);
+    }
+    void release_if_huge(size_t max_slots = 262144u) noexcept {
+        if (map_.capacity() > max_slots) map_ = stria::flat_map<uint64_t, uint64_t>{};
+    }
 
     [[nodiscard]] static FLEXSER_AINLINE uint64_t hash_key(uint32_t scope, std::string_view k) noexcept {
-        const size_t n = k.size();
-        const uint64_t w = (n <= 8u)
-            ? flexser::detail::pack_first8(k.data(), n)
-            : (flexser::detail::load_u64_le(k.data()) ^
-               (flexser::detail::load_u64_le(k.data() + n - 8u) * 0x9E3779B97F4A7C15ULL));
-        uint64_t z = w ^ ((static_cast<uint64_t>(scope) + (n << 16)) * 0x9E3779B97F4A7C15ULL);
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-        return z ^ (z >> 31);
+        return stria::Hash<std::string_view>{}(k) ^ (static_cast<uint64_t>(scope) * 0x9E3779B97F4A7C15ULL);
     }
 
     template <typename KeyAtFn>
-    [[nodiscard]] FLEXSER_AINLINE size_t find_slot(
+    [[nodiscard]] FLEXSER_AINLINE uint32_t find_child(
         uint32_t table, std::string_view key, uint64_t h, KeyAtFn&& key_at) const noexcept {
-        const size_t mask = slots_.size() - 1u;
-        const uint32_t tag = static_cast<uint32_t>(h >> 32) | 1u;
-        size_t slot = static_cast<size_t>(h) & mask;
-        while (slots_[slot].gen == gen_) {
-            const Slot& s = slots_[slot];
-            if (s.tag == tag && s.table == table && flexser::detail::fast_eq(key_at(s.child), key)) {
-                return slot;
-            }
-            slot = (slot + 1u) & mask;
+        for (uint64_t q = h;; ++q) {
+            auto it = map_.find(q);
+            if (it == map_.end()) return 0u;
+            const uint64_t packed = it->second;
+            const auto cid = static_cast<uint32_t>(packed);
+            if (static_cast<uint32_t>(packed >> 32) == table && flexser::detail::fast_eq(key_at(cid), key)) return cid;
         }
-        return slot;
     }
 
-    [[nodiscard]] FLEXSER_AINLINE uint32_t child_at_slot(size_t slot) const noexcept {
-        return slots_[slot].gen == gen_ ? slots_[slot].child : 0u;
-    }
-
-    template <typename KeyAtFn>
-    void insert_at(size_t slot, uint32_t table, uint32_t child, uint64_t h, KeyAtFn&& key_at) {
-        if ((count_ + 1u) * 2u >= slots_.size()) [[unlikely]] {
-            grow_and_rehash(key_at);
-            slot = find_slot(table, key_at(child), h, key_at);
+    void insert_child(uint32_t table, uint32_t child, uint64_t h) {
+        const uint64_t packed = (static_cast<uint64_t>(table) << 32) | child;
+        for (uint64_t q = h;; ++q) {
+            if (map_.try_emplace(q, packed).second) return;
         }
-        slots_[slot] = Slot{gen_, table, child, static_cast<uint32_t>(h >> 32) | 1u};
-        ++count_;
-    }
-
-    template <typename KeyAtFn>
-    [[nodiscard]] FLEXSER_AINLINE bool insert_unique_only(
-        uint32_t scope, uint32_t key_id, std::string_view key, KeyAtFn&& key_at) {
-        if ((count_ + 1u) * 2u >= slots_.size()) [[unlikely]] {
-            grow_and_rehash(key_at);
-        }
-        const uint64_t h = hash_key(scope, key);
-        const size_t slot = find_slot(scope, key, h, key_at);
-        if (slots_[slot].gen == gen_) return false;
-        slots_[slot] = Slot{gen_, scope, key_id, static_cast<uint32_t>(h >> 32) | 1u};
-        ++count_;
-        return true;
     }
 
 private:
-    template <typename KeyAtFn>
-    void grow_and_rehash(KeyAtFn&& key_at) {
-        const size_t old_n = slots_.size();
-        const uint32_t old_gen = gen_;
-        std::vector<Slot> old_slots = std::move(slots_);
-        slots_.assign(old_n * 2u, Slot{});
-        gen_ = 1u;
-        count_ = 0;
-        const size_t mask = slots_.size() - 1u;
-        for (size_t i = 0; i < old_n; ++i) {
-            const Slot& item = old_slots[i];
-            if (item.gen != old_gen) continue;
-            const uint64_t h = hash_key(item.table, key_at(item.child));
-            size_t slot = static_cast<size_t>(h) & mask;
-            while (slots_[slot].gen == gen_) slot = (slot + 1u) & mask;
-            slots_[slot] = Slot{gen_, item.table, item.child, static_cast<uint32_t>(h >> 32) | 1u};
-            ++count_;
-        }
-    }
-
-    std::vector<Slot> slots_;
-    uint32_t gen_ = 1u;
-    size_t count_ = 0;
+    stria::flat_map<uint64_t, uint64_t> map_;
 };
 
 struct StagingToken {
@@ -220,11 +143,7 @@ struct StagingNode {
     uint8_t flags = 0;
     uint8_t small_width = 0;
 
-    enum Flags : uint8_t {
-        KeyInArena   = 1u << 0,
-        ValueInArena = 1u << 1,
-    };
-
+    enum Flags : uint8_t { KeyInArena = 1u << 0, ValueInArena = 1u << 1 };
     [[nodiscard]] FLEXSER_AINLINE bool key_in_arena() const noexcept { return (flags & KeyInArena) != 0; }
     [[nodiscard]] FLEXSER_AINLINE bool value_in_arena() const noexcept { return (flags & ValueInArena) != 0; }
 };
@@ -260,33 +179,22 @@ public:
     [[nodiscard]] FLEXSER_AINLINE StagingToken source_token(size_t off, size_t len) const noexcept {
         return StagingToken{static_cast<uint32_t>(off), static_cast<uint32_t>(len), false};
     }
-
     [[nodiscard]] FLEXSER_AINLINE StagingToken stored_token(std::string_view text) {
         return StagingToken{arena_.append(text), static_cast<uint32_t>(text.size()), true};
     }
-
     [[nodiscard]] FLEXSER_AINLINE std::string_view view_token(StagingToken tok) const noexcept {
-        return tok.arena ? arena_.view(tok.offset, tok.size)
-                         : std::string_view(src_.data() + tok.offset, tok.size);
+        return tok.arena ? arena_.view(tok.offset, tok.size) : std::string_view(src_.data() + tok.offset, tok.size);
     }
-
     [[nodiscard]] FLEXSER_AINLINE std::string_view key_at(uint32_t id) const noexcept {
         const StagingNode& n = nodes_[id];
-        return n.key_in_arena() ? arena_.view(n.key, n.key_size)
-                                : std::string_view(src_.data() + n.key, n.key_size);
+        return n.key_in_arena() ? arena_.view(n.key, n.key_size) : std::string_view(src_.data() + n.key, n.key_size);
     }
-
     [[nodiscard]] FLEXSER_AINLINE std::string_view val_at(uint32_t id) const noexcept {
         const StagingNode& n = nodes_[id];
-        return n.value_in_arena() ? arena_.view(n.value, n.value_size)
-                                  : std::string_view(src_.data() + n.value, n.value_size);
+        return n.value_in_arena() ? arena_.view(n.value, n.value_size) : std::string_view(src_.data() + n.value, n.value_size);
     }
 
-    struct ProbeResult {
-        uint32_t child = 0;
-        size_t slot = kUnprobed;
-        uint64_t hash = 0;
-    };
+    struct ProbeResult { uint32_t child = 0; size_t slot = kUnprobed; uint64_t hash = 0; };
 
     [[nodiscard]] FLEXSER_AINLINE ProbeResult probe_key(uint32_t parent_id, StagingToken key) const noexcept {
         const StagingNode& parent = nodes_[parent_id];
@@ -294,8 +202,8 @@ public:
         const std::string_view text = view_token(key);
         if (parent.small_width == kIndexedWidth) {
             const uint64_t h = GenerationKeyTable::hash_key(parent_id, text);
-            const size_t slot = keys_.find_slot(parent_id, text, h, [this](uint32_t id) { return key_at(id); });
-            return ProbeResult{keys_.child_at_slot(slot), slot, h};
+            const uint32_t cid = keys_.find_child(parent_id, text, h, [this](uint32_t id) { return key_at(id); });
+            return ProbeResult{cid, 0u, h};
         }
         const StagingNode* base = nodes_.data();
         for (uint32_t c = parent.first; c != 0u; c = base[c].next) {
@@ -328,9 +236,7 @@ public:
     [[nodiscard]] FLEXSER_AINLINE uint32_t append_child(
         uint32_t parent_id, StagingToken key, NodeKind kind, uint8_t state = 0) {
         const uint32_t id = link_raw(parent_id, key, kind, state);
-        if (nodes_[parent_id].kind == NodeKind::Object) {
-            register_indexed_child(parent_id, id);
-        }
+        if (nodes_[parent_id].kind == NodeKind::Object) register_indexed_child(parent_id, id);
         return id;
     }
 
@@ -369,7 +275,6 @@ public:
         err = Error{ErrorCode::TypeMismatch, offset(), "expected sequence"};
         return false;
     }
-
     [[nodiscard]] FLEXSER_AINLINE bool check_mapping(Error& err) const noexcept {
         if (tree_.nodes()[id_].kind == NodeKind::Object) return true;
         err = Error{ErrorCode::TypeMismatch, offset(), "expected mapping"};
@@ -392,8 +297,8 @@ public:
         for (uint32_t c = base[id_].first; c != 0u; c = base[c].next) {
             const StagingNode& cn = base[c];
             StagingValueCursor sub(tree_, c, bom_);
-            const size_t koff = bom_ + (cn.key_in_arena() ? 0u : cn.key);
-            if (!on_member(tree_.key_at(c), cn.key_in_arena(), koff, sub)) return false;
+            if (!on_member(tree_.key_at(c), cn.key_in_arena(), bom_ + (cn.key_in_arena() ? 0u : cn.key), sub))
+                return false;
         }
         return true;
     }

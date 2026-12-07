@@ -3,9 +3,6 @@
 
 // ============================================================================
 // core/byte_sink.hpp — Format-Agnostic Text & Binary `ByteSink`
-// ----------------------------------------------------------------------------
-// Maintains 64 bytes of writable SIMD tail slack past `end_` and supports both
-// text primitives and big/little-endian binary primitives (`put_u8`, `put_be*`).
 // ============================================================================
 
 #include "macros.hpp"
@@ -22,20 +19,6 @@
 #include <utility>
 
 namespace flexser::detail {
-
-[[nodiscard]] constexpr uint16_t bswap16(uint16_t v) noexcept {
-    return static_cast<uint16_t>((v << 8) | (v >> 8));
-}
-[[nodiscard]] constexpr uint32_t bswap32(uint32_t v) noexcept {
-    return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
-           ((v & 0x00FF0000u) >> 8)  | ((v & 0xFF000000u) >> 24);
-}
-[[nodiscard]] constexpr uint64_t bswap64(uint64_t v) noexcept {
-    return ((v & 0x00000000000000FFULL) << 56) | ((v & 0x000000000000FF00ULL) << 40) |
-           ((v & 0x0000000000FF0000ULL) << 24) | ((v & 0x00000000FF000000ULL) << 8)  |
-           ((v & 0x000000FF00000000ULL) >> 8)  | ((v & 0x0000FF0000000000ULL) >> 24) |
-           ((v & 0x00FF000000000000ULL) >> 40) | ((v & 0xFF00000000000000ULL) >> 56);
-}
 
 class ByteSink {
 public:
@@ -65,9 +48,7 @@ public:
     ByteSink& operator=(const ByteSink&) = delete;
 
     FLEXSER_AINLINE void ensure(size_t extra) {
-        if (static_cast<size_t>(end_ - cur_) < extra) [[unlikely]] {
-            grow(extra);
-        }
+        if (static_cast<size_t>(end_ - cur_) < extra) [[unlikely]] grow(extra);
     }
 
     FLEXSER_AINLINE void put_char(char c) {
@@ -87,49 +68,27 @@ public:
         cur_ += 2;
     }
 
-    FLEXSER_AINLINE void put_be16(uint16_t v) {
-        ensure(2u);
-        const uint16_t w = (std::endian::native == std::endian::little) ? bswap16(v) : v;
-        std::memcpy(cur_, &w, 2u);
-        cur_ += 2;
-    }
-
-    FLEXSER_AINLINE void put_be32(uint32_t v) {
-        ensure(4u);
-        const uint32_t w = (std::endian::native == std::endian::little) ? bswap32(v) : v;
-        std::memcpy(cur_, &w, 4u);
-        cur_ += 4;
-    }
-
-    FLEXSER_AINLINE void put_be64(uint64_t v) {
-        ensure(8u);
-        const uint64_t w = (std::endian::native == std::endian::little) ? bswap64(v) : v;
-        std::memcpy(cur_, &w, 8u);
-        cur_ += 8;
-    }
-
-    FLEXSER_AINLINE void put_tag_be16(uint8_t tag, uint16_t v) {
-        ensure(3u);
+    template <typename UIntT>
+    FLEXSER_AINLINE void put_tag_be(uint8_t tag, UIntT v) {
+        ensure(1u + sizeof(UIntT));
         *cur_++ = static_cast<char>(tag);
-        const uint16_t w = (std::endian::native == std::endian::little) ? bswap16(v) : v;
-        std::memcpy(cur_, &w, 2u);
-        cur_ += 2;
+        if constexpr (std::endian::native == std::endian::little) {
+            if constexpr (sizeof(UIntT) == 2u) v = bswap16(v);
+            else if constexpr (sizeof(UIntT) == 4u) v = bswap32(v);
+            else v = bswap64(v);
+        }
+        std::memcpy(cur_, &v, sizeof(UIntT));
+        cur_ += sizeof(UIntT);
     }
 
-    FLEXSER_AINLINE void put_tag_be32(uint8_t tag, uint32_t v) {
-        ensure(5u);
-        *cur_++ = static_cast<char>(tag);
-        const uint32_t w = (std::endian::native == std::endian::little) ? bswap32(v) : v;
-        std::memcpy(cur_, &w, 4u);
-        cur_ += 4;
-    }
-
-    FLEXSER_AINLINE void put_tag_be64(uint8_t tag, uint64_t v) {
-        ensure(9u);
-        *cur_++ = static_cast<char>(tag);
-        const uint64_t w = (std::endian::native == std::endian::little) ? bswap64(v) : v;
-        std::memcpy(cur_, &w, 8u);
-        cur_ += 8;
+    template <num::FloatStyle Style = num::FloatStyle::Shortest, typename V, typename StrFn>
+    FLEXSER_AINLINE void put_scalar_or_str(const V& lv, StrFn&& on_str) {
+        using IC = std::remove_cvref_t<V>;
+        if constexpr (std::same_as<IC, bool>) put_bool(lv);
+        else if constexpr (std::is_integral_v<IC> && std::is_signed_v<IC>) put_i64(lv);
+        else if constexpr (std::is_integral_v<IC> && std::is_unsigned_v<IC>) put_u64(lv);
+        else if constexpr (std::is_floating_point_v<IC>) put_f64<Style>(lv);
+        else if constexpr (std::is_convertible_v<IC, std::string_view>) on_str(std::string_view(lv));
     }
 
     FLEXSER_AINLINE void put_raw(const char* p, size_t n) {
@@ -141,11 +100,6 @@ public:
 
     FLEXSER_AINLINE void put_bytes(std::span<const std::byte> b) {
         put_raw(reinterpret_cast<const char*>(b.data()), b.size());
-    }
-
-    FLEXSER_AINLINE void put_raw_unchecked(const char* p, size_t n) noexcept {
-        std::memcpy(cur_, p, n);
-        cur_ += n;
     }
 
     FLEXSER_AINLINE void put_sv(std::string_view sv) {
@@ -179,8 +133,8 @@ public:
 
     FLEXSER_AINLINE void put_bool(bool v) {
         ensure(5u);
-        if (v) { std::memcpy(cur_, "true", 4);  cur_ += 4; }
-        else   { std::memcpy(cur_, "false", 5); cur_ += 5; }
+        if (v) { std::memcpy(cur_, "true", 4); cur_ += 4; }
+        else { std::memcpy(cur_, "false", 5); cur_ += 5; }
     }
 
     void put_backslash_escaped(std::string_view sv);

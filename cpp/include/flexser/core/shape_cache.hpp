@@ -3,35 +3,16 @@
 
 // ============================================================================
 // core/shape_cache.hpp — Format-Agnostic Wire-Prefix Shape & Struct Speculation
-// ----------------------------------------------------------------------------
-// Interface Contract:
-//   - Hidden decisions:
-//       1. `WireShapeCache` (`ShapeFieldPred` / `DepthShape`): learns up to 32B
-//          inter-value wire prefixes (`w0..w_tail`) + optimistic `NodeKind`
-//          hints from Record #0 so homogeneous records across JSON, JSON5,
-//          Hjson, TOML, YAML, and INI verify indentation, delimiters, and keys
-//          in 1-2 64-bit `XOR` instructions with O(0) duplicate-key re-checks.
-//       2. `RuntimeStructShape<AggT, ...>`: stamps C++20 reflected field names
-//          with runtime indentation and `KeyValSep` (`": "`, `" = "`, `":"`)
-//          once per container scope (~15 ns) and decodes directly into `AggT`
-//          fields via shared SWAR scalar micro-kernels, requiring zero custom
-//          fast-path adaptation in downstream `formats/*.hpp` bindings.
-//   - Caller obligations: Grammar drivers pass `safe_end = end - 64` to the
-//     scope-level combinators (`try_decode_flat_struct_scope`,
-//     `try_drain_shaped_struct_seq`, `try_drain_keyed_struct_map`) so internal
-//     sink traits (`kIsStructScope`, `RuntimeStructShape`) stay hidden in `core/`.
-//   - Failure semantics: Returns `false` without side effects on any wire
-//     deviation (comments, escapes, out-of-order/missing keys, multiline
-//     continuations, or `< 64B` buffer tail) so callers resume cleanly.
 // ============================================================================
 
 #include "byte_sink.hpp"
-#include "serde.hpp"
+#include "document.hpp"
 #include "dsl.hpp"
 #include "numbers.hpp"
 #include "reflect.hpp"
+#include "serde.hpp"
 #include "simd_scan.hpp"
-#include "document.hpp"
+#include "staging.hpp"
 
 #include <array>
 #include <bit>
@@ -45,10 +26,6 @@
 #include <type_traits>
 
 namespace flexser::core {
-
-// ============================================================================
-// 1. Universal Inter-Value Wire-Prefix Descriptors (`ShapeFieldPred`, `DepthShape`)
-// ============================================================================
 
 struct ShapeFieldPred {
     uint64_t w0 = 0;
@@ -94,8 +71,6 @@ struct DepthShape {
            flexser::detail::load_u64_le(p + fp.tail_off) == fp.w_tail;
 }
 
-// Requires at least 8 readable bytes starting at `prefix_p` (guaranteed when `prefix_p < safe_end`
-// or when stamping from a zero-padded stack buffer of size `>= 40`).
 FLEXSER_AINLINE void record_wire_prefix(
     const char* prefix_p, uint8_t wlen, uint8_t krel, uint8_t klen, ShapeFieldPred& fp) noexcept {
     fp.w0 = flexser::detail::load_u64_le(prefix_p);
@@ -116,10 +91,6 @@ FLEXSER_AINLINE void record_wire_prefix(
     fp.sub_slot_or_len = 0u;
 }
 
-// ============================================================================
-// 2. Shared SWAR Scalar Span & Value Micro-Kernels (Safe Zone `p < end - 64`)
-// ============================================================================
-
 inline constexpr std::array<bool, 256> kStrictLfStopLut = []() consteval {
     std::array<bool, 256> t{};
     t[static_cast<uint8_t>('\n')] = true;
@@ -135,66 +106,37 @@ inline constexpr std::array<bool, 256> kNewlineBraceStopLut = []() consteval {
     return t;
 }();
 
-template <const auto& StopLut = dsl::kDefaultStopLut>
-[[nodiscard]] FLEXSER_AINLINE bool scan_int_span_swar(
-    const char*& __restrict p, uint32_t& out_len) noexcept {
-    constexpr uint64_t kZero = 0x3030303030303030ULL;
-    constexpr uint64_t kNine = 0x3939393939393939ULL;
-    constexpr uint64_t kHi   = 0x8080808080808080ULL;
-    const uint32_t neg = (*p == '-') ? 1u : 0u;
-    const uint64_t wi = flexser::detail::load_u64_le(p + neg);
-    const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
-    uint32_t ri = 0u;
-    if (noni != 0ULL) [[likely]] {
-        ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
-    } else {
-        if (p[neg] == '0') [[unlikely]] return false;
-        const uint64_t wi2 = flexser::detail::load_u64_le(p + neg + 8u);
-        const uint64_t noni2 = (wi2 | (wi2 - kZero) | (kNine - wi2)) & kHi;
-        if (noni2 == 0ULL) [[unlikely]] return false;
-        ri = 8u + static_cast<uint32_t>(std::countr_zero(noni2) >> 3);
-    }
-    if (ri == 0u || (ri > 1u && p[neg] == '0')) [[unlikely]] return false;
-    const uint32_t ilen = neg + ri;
-    if (!StopLut[static_cast<uint8_t>(p[ilen])]) [[unlikely]] return false;
-    out_len = ilen;
-    p += ilen;
-    return true;
-}
-
-template <const auto& StopLut = dsl::kDefaultStopLut>
-[[nodiscard]] FLEXSER_AINLINE bool scan_float_span_swar(
+template <char Delim>
+[[nodiscard]] FLEXSER_AINLINE bool scan_num_delim_swar(
     const char*& __restrict p, uint32_t& out_len, NodeKind& out_kind) noexcept {
     constexpr uint64_t kZero = 0x3030303030303030ULL;
-    constexpr uint64_t kNine = 0x3939393939393939ULL;
+    constexpr uint64_t kGt9  = 0x4646464646464646ULL;
     constexpr uint64_t kHi   = 0x8080808080808080ULL;
     const uint32_t neg = (*p == '-') ? 1u : 0u;
     const uint64_t wi = flexser::detail::load_u64_le(p + neg);
-    const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
+    const uint64_t noni = ((wi - kZero) | (wi + kGt9)) & kHi;
     if (noni == 0ULL) [[unlikely]] return false;
     const uint32_t ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
-    if (ri == 0u || (ri > 1u && p[neg] == '0')) [[unlikely]] return false;
+    if (ri == 0u || (ri > 1u && static_cast<uint8_t>(wi) == '0')) [[unlikely]] return false;
+    const uint8_t sep = static_cast<uint8_t>(wi >> (ri * 8u));
     const uint32_t ilen = neg + ri;
-    const char nc = p[ilen];
-    if (nc == '.') [[likely]] {
+    if (sep == static_cast<uint8_t>('.')) [[likely]] {
         const uint64_t wf = flexser::detail::load_u64_le(p + ilen + 1u);
-        const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & kHi;
+        const uint64_t nonf = ((wf - kZero) | (wf + kGt9)) & kHi;
         if (nonf == 0ULL) [[unlikely]] return false;
         const uint32_t rf = static_cast<uint32_t>(std::countr_zero(nonf) >> 3);
-        if (rf == 0u) [[unlikely]] return false;
-        const uint32_t flen = ilen + 1u + rf;
-        if (StopLut[static_cast<uint8_t>(p[flen])]) [[likely]] {
-            out_len = flen;
+        if (rf > 0u && static_cast<uint8_t>(wf >> (rf * 8u)) == static_cast<uint8_t>(Delim)) [[likely]] {
+            out_len = ilen + 1u + rf;
             out_kind = NodeKind::Float;
-            p += flen;
+            p += out_len + 1u;
             return true;
         }
         return false;
     }
-    if (StopLut[static_cast<uint8_t>(nc)]) {
+    if (sep == static_cast<uint8_t>(Delim)) {
         out_len = ilen;
         out_kind = NodeKind::Int;
-        p += ilen;
+        p += ilen + 1u;
         return true;
     }
     return false;
@@ -204,49 +146,63 @@ template <const auto& StopLut = dsl::kDefaultStopLut>
 [[nodiscard]] FLEXSER_AINLINE bool scan_num_span_swar(
     const char*& __restrict p, uint32_t& out_len, NodeKind& out_kind) noexcept {
     constexpr uint64_t kZero = 0x3030303030303030ULL;
-    constexpr uint64_t kNine = 0x3939393939393939ULL;
+    constexpr uint64_t kGt9  = 0x4646464646464646ULL;
     constexpr uint64_t kHi   = 0x8080808080808080ULL;
     const uint32_t neg = (*p == '-') ? 1u : 0u;
     const uint64_t wi = flexser::detail::load_u64_le(p + neg);
-    const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
+    const uint64_t noni = ((wi - kZero) | (wi + kGt9)) & kHi;
     uint32_t ri = 0u;
     if (noni != 0ULL) [[likely]] {
         ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
     } else {
-        if (p[neg] == '0') [[unlikely]] return false;
+        if (static_cast<uint8_t>(wi) == '0') [[unlikely]] return false;
         const uint64_t wi2 = flexser::detail::load_u64_le(p + neg + 8u);
-        const uint64_t noni2 = (wi2 | (wi2 - kZero) | (kNine - wi2)) & kHi;
+        const uint64_t noni2 = ((wi2 - kZero) | (wi2 + kGt9)) & kHi;
         if (noni2 == 0ULL) [[unlikely]] return false;
         ri = 8u + static_cast<uint32_t>(std::countr_zero(noni2) >> 3);
     }
-    if (ri == 0u || (ri > 1u && p[neg] == '0')) [[unlikely]] return false;
+    if (ri == 0u || (ri > 1u && static_cast<uint8_t>(wi) == '0')) [[unlikely]] return false;
     const uint32_t ilen = neg + ri;
     const char nc = p[ilen];
+    if (nc == '.') {
+        const uint64_t wf = flexser::detail::load_u64_le(p + ilen + 1u);
+        const uint64_t nonf = ((wf - kZero) | (wf + kGt9)) & kHi;
+        if (nonf == 0ULL) [[unlikely]] return false;
+        const uint32_t rf = static_cast<uint32_t>(std::countr_zero(nonf) >> 3);
+        const uint32_t flen = ilen + 1u + rf;
+        if (rf > 0u && StopLut[static_cast<uint8_t>(p[flen])]) [[likely]] {
+            out_len = flen;
+            out_kind = NodeKind::Float;
+            p += flen;
+            return true;
+        }
+        return false;
+    }
     if (StopLut[static_cast<uint8_t>(nc)]) [[likely]] {
         out_len = ilen;
         out_kind = NodeKind::Int;
         p += ilen;
         return true;
     }
-    if (nc == '.') [[likely]] {
-        const uint64_t wf = flexser::detail::load_u64_le(p + ilen + 1u);
-        const uint64_t nonf = (wf | (wf - kZero) | (kNine - wf)) & kHi;
-        if (nonf == 0ULL) [[unlikely]] return false;
-        const uint32_t rf = static_cast<uint32_t>(std::countr_zero(nonf) >> 3);
-        if (rf == 0u) [[unlikely]] return false;
-        const uint32_t flen = ilen + 1u + rf;
-        if (StopLut[static_cast<uint8_t>(p[flen])]) [[likely]] {
-            out_len = flen;
-            out_kind = NodeKind::Float;
-            p += flen;
-            return true;
-        }
-    }
     return false;
 }
 
-// Scans an unescaped `"..."` or `'...'` literal up to 56B inside `safe_end` (`p` points AFTER opening quote).
-// Also rejects `0x7F` (DEL) so TOML/YAML control-char rules are strictly preserved.
+template <const auto& StopLut = dsl::kDefaultStopLut>
+[[nodiscard]] FLEXSER_AINLINE bool scan_int_span_swar(
+    const char*& __restrict p, uint32_t& out_len) noexcept {
+    NodeKind k = NodeKind::Null;
+    const char* q = p;
+    if (!scan_num_span_swar<StopLut>(q, out_len, k) || k != NodeKind::Int) [[unlikely]] return false;
+    p = q;
+    return true;
+}
+
+template <const auto& StopLut = dsl::kDefaultStopLut>
+[[nodiscard]] FLEXSER_AINLINE bool scan_float_span_swar(
+    const char*& __restrict p, uint32_t& out_len, NodeKind& out_kind) noexcept {
+    return scan_num_span_swar<StopLut>(p, out_len, out_kind);
+}
+
 template <char QuoteChar>
 [[nodiscard]] FLEXSER_AINLINE bool scan_clean_quoted_swar(
     const char*& __restrict p, uint32_t& out_len, bool& saw_non_ascii) noexcept {
@@ -264,7 +220,6 @@ template <char QuoteChar>
         const size_t hit = off + in_w;
         if (s0[hit] != QuoteChar) [[unlikely]] return false;
         if constexpr (QuoteChar == '\'') {
-            // Guard YAML `''` escaped single quote and TOML `'''` multiline
             if (s0[hit + 1u] == '\'') [[unlikely]] return false;
         }
         if ((hi_acc & kHi) != 0ULL) saw_non_ascii = true;
@@ -285,8 +240,6 @@ inline constexpr std::array<bool, 256> kDisallowedPlainFirstLut = []() consteval
     return t;
 }();
 
-// Scans a single-line unquoted plain scalar (`in-block` YAML 1.2 / Hjson / INI) up to `'\n'` within `safe_end`.
-// Leaves `p` pointing AT `'\n'` so the next field's `\n...` wire prefix matches seamlessly!
 [[nodiscard]] FLEXSER_AINLINE bool scan_plain_line_swar(
     const char*& __restrict p, uint32_t& out_len, bool& saw_non_ascii) noexcept {
     const char* const s0 = p;
@@ -300,9 +253,7 @@ inline constexpr std::array<bool, 256> kDisallowedPlainFirstLut = []() consteval
     for (size_t off = 0; off < 56u; off += 8u) {
         const uint64_t w = flexser::detail::load_u64_le(s0 + off);
         const uint64_t lt20 = (w - (kOne * 0x20u)) & ~w & kHi;
-        const uint64_t xc = w ^ kCol;
-        const uint64_t xh = w ^ kHash;
-        const uint64_t xd = w ^ kDel;
+        const uint64_t xc = w ^ kCol, xh = w ^ kHash, xd = w ^ kDel;
         const uint64_t m = lt20 | ((xc - kOne) & ~xc & kHi) | ((xh - kOne) & ~xh & kHi) | ((xd - kOne) & ~xd & kHi);
         if (m == 0ULL) [[likely]] { hi_acc |= w; continue; }
         const size_t in_w = static_cast<size_t>(std::countr_zero(m) >> 3);
@@ -317,7 +268,6 @@ inline constexpr std::array<bool, 256> kDisallowedPlainFirstLut = []() consteval
     return false;
 }
 
-// Format-agnostic plain-line scalar traits supplied by a dialect when unquoted strings are permitted.
 struct PlainScalarSpec {
     bool allow_plain = false;
     uint8_t comment_lead = 0;
@@ -349,29 +299,23 @@ template <typename StrT>
     }
 }
 
-// ============================================================================
-// 3. `RuntimeStructShape<AggT>` — Format-Agnostic Optimistic Struct Decoder
-// ============================================================================
-
 template <typename AggT>
 consteval bool can_stamp_flat_struct() noexcept {
     if constexpr (!reflect::ReflectableAggregate<AggT>) {
         return false;
     } else {
         constexpr size_t N = reflect::field_count_v<AggT>;
-        if constexpr (N == 0u || N > 16u) {
-            return false;
-        } else {
+        if constexpr (N == 0u || N > 16u) return false;
+        else {
             using TieT = decltype(reflect::detail::tie_fields<N>(std::declval<AggT&>()));
             return []<size_t... Is>(std::index_sequence<Is...>) consteval {
                 auto ok_one = []<typename F>() consteval {
                     using C = std::remove_cvref_t<F>;
                     using U = std::remove_cvref_t<decltype(serde::detail::unwrap_all(std::declval<C&>()))>;
-                    if constexpr (!std::same_as<C, U>) return false;
-                    return std::same_as<C, bool> ||
-                           (std::is_arithmetic_v<C> && std::endian::native == std::endian::little) ||
-                           std::same_as<C, std::string_view> ||
-                           std::same_as<C, std::string>;
+                    return std::same_as<C, U> &&
+                           (std::same_as<C, bool> ||
+                            (std::is_arithmetic_v<C> && std::endian::native == std::endian::little) ||
+                            std::same_as<C, std::string_view> || std::same_as<C, std::string>);
                 };
                 return (ok_one.template operator()<std::tuple_element_t<Is, TieT>>() && ...);
             }(std::make_index_sequence<N>{});
@@ -385,9 +329,6 @@ struct RuntimeStructShape {
     ShapeFieldPred fields[N]{};
     bool valid = false;
 
-    // Stamps `fields[0..N-1]` once on the stack:
-    //   field 0: `first_lead + name[0] + kv_sep`
-    //   field i: `next_lead  + name[i] + kv_sep`
     void stamp(std::string_view first_lead, std::string_view kv_sep, std::string_view next_lead) noexcept {
         constexpr auto& names = reflect::field_names_v<AggT>;
         alignas(8) char buf[64]{};
@@ -395,20 +336,13 @@ struct RuntimeStructShape {
             const std::string_view lead = (i == 0u) ? first_lead : next_lead;
             const std::string_view key = names[i];
             const size_t total = lead.size() + key.size() + kv_sep.size();
-            if (total > 32u || key.size() > 200u) {
-                valid = false;
-                return;
-            }
+            if (total > 32u || key.size() > 200u) { valid = false; return; }
             std::memset(buf, 0, 40u);
             if (!lead.empty()) std::memcpy(buf, lead.data(), lead.size());
             std::memcpy(buf + lead.size(), key.data(), key.size());
             if (!kv_sep.empty()) std::memcpy(buf + lead.size() + key.size(), kv_sep.data(), kv_sep.size());
-            record_wire_prefix(
-                buf,
-                static_cast<uint8_t>(total),
-                static_cast<uint8_t>(lead.size()),
-                static_cast<uint8_t>(key.size()),
-                fields[i]);
+            record_wire_prefix(buf, static_cast<uint8_t>(total), static_cast<uint8_t>(lead.size()),
+                               static_cast<uint8_t>(key.size()), fields[i]);
         }
         valid = true;
     }
@@ -424,8 +358,7 @@ struct RuntimeStructShape {
             const uint64_t exp_w = is_t ? 0x0000000065757274ULL : 0x00000065736C6166ULL;
             const uint64_t msk_w = is_t ? 0x00000000FFFFFFFFULL : 0x000000FFFFFFFFFFULL;
             const size_t adv = is_t ? 4u : 5u;
-            if (((w ^ exp_w) & msk_w) != 0ULL || !StopLut[static_cast<uint8_t>(q[adv])]) [[unlikely]]
-                return false;
+            if (((w ^ exp_w) & msk_w) != 0ULL || !StopLut[static_cast<uint8_t>(q[adv])]) [[unlikely]] return false;
             fref = is_t;
             q += adv;
             return true;
@@ -437,76 +370,8 @@ struct RuntimeStructShape {
             }
             fref = static_cast<F>(dv);
             return true;
-        } else if constexpr (std::is_unsigned_v<F>) {
-            if (*q == '0') {
-                if (!StopLut[static_cast<uint8_t>(q[1])]) [[unlikely]] return false;
-                fref = 0;
-                ++q;
-                return true;
-            }
-            if (static_cast<uint8_t>(*q - '1') >= 9u) [[unlikely]] return false;
-            const uint64_t wi = flexser::detail::load_u64_le(q);
-            const uint64_t noni = (wi | (wi - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi)) & 0x8080808080808080ULL;
-            if (noni != 0ULL) [[likely]] {
-                const size_t r = static_cast<size_t>(std::countr_zero(noni) >> 3);
-                if (!StopLut[static_cast<uint8_t>(q[r])]) [[unlikely]] return false;
-                const uint64_t v = num::detail::swar_parse_1_to_8_digits_le(wi, r);
-                if (v > static_cast<uint64_t>(std::numeric_limits<F>::max())) [[unlikely]] return false;
-                fref = static_cast<F>(v);
-                q += r;
-                return true;
-            }
-            if constexpr (sizeof(F) == 8u) {
-                const uint64_t wi2 = flexser::detail::load_u64_le(q + 8u);
-                const uint64_t noni2 = (wi2 | (wi2 - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi2)) & 0x8080808080808080ULL;
-                if (noni2 != 0ULL) [[likely]] {
-                    const size_t r2 = static_cast<size_t>(std::countr_zero(noni2) >> 3);
-                    if (!StopLut[static_cast<uint8_t>(q[8u + r2])]) [[unlikely]] return false;
-                    fref = num::detail::swar_parse_1_to_8_digits_le(wi, 8u) * num::detail::kPow10U64_8[r2] +
-                           num::detail::swar_parse_1_to_8_digits_le(wi2, r2);
-                    q += 8u + r2;
-                    return true;
-                }
-            }
-            return false;
         } else if constexpr (std::is_integral_v<F>) {
-            const uint32_t neg = (*q == '-') ? 1u : 0u;
-            if (!neg && *q == '0') {
-                if (!StopLut[static_cast<uint8_t>(q[1])]) [[unlikely]] return false;
-                fref = 0;
-                ++q;
-                return true;
-            }
-            if (static_cast<uint8_t>(q[neg] - '1') >= 9u) [[unlikely]] return false;
-            const uint64_t wi = flexser::detail::load_u64_le(q + neg);
-            const uint64_t noni = (wi | (wi - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi)) & 0x8080808080808080ULL;
-            if (noni != 0ULL) [[likely]] {
-                const size_t r = static_cast<size_t>(std::countr_zero(noni) >> 3);
-                if (!StopLut[static_cast<uint8_t>(q[neg + r])]) [[unlikely]] return false;
-                const int64_t v = static_cast<int64_t>(num::detail::swar_parse_1_to_8_digits_le(wi, r));
-                const int64_t sv = neg ? -v : v;
-                if (sv < static_cast<int64_t>(std::numeric_limits<F>::min()) ||
-                    sv > static_cast<int64_t>(std::numeric_limits<F>::max())) [[unlikely]] return false;
-                fref = static_cast<F>(sv);
-                q += neg + r;
-                return true;
-            }
-            if constexpr (sizeof(F) == 8u) {
-                const uint64_t wi2 = flexser::detail::load_u64_le(q + neg + 8u);
-                const uint64_t noni2 = (wi2 | (wi2 - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi2)) & 0x8080808080808080ULL;
-                if (noni2 != 0ULL) [[likely]] {
-                    const size_t r2 = static_cast<size_t>(std::countr_zero(noni2) >> 3);
-                    if (!StopLut[static_cast<uint8_t>(q[neg + 8u + r2])]) [[unlikely]] return false;
-                    const uint64_t uv = num::detail::swar_parse_1_to_8_digits_le(wi, 8u) * num::detail::kPow10U64_8[r2] +
-                                        num::detail::swar_parse_1_to_8_digits_le(wi2, r2);
-                    if (uv > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) [[unlikely]] return false;
-                    const int64_t sv = neg ? -static_cast<int64_t>(uv) : static_cast<int64_t>(uv);
-                    fref = static_cast<F>(sv);
-                    q += neg + 8u + r2;
-                    return true;
-                }
-            }
-            return false;
+            return num::detail::scan_swar_int<StopLut>(q, fref);
         } else {
             const char qc = *q;
             if (qc == '"' || qc == '\'') {
@@ -562,9 +427,6 @@ enum class ShapedSeqStep : uint8_t {
     Stop = 2,
 };
 
-// Format-agnostic single-object optimistic struct decoder: hides DirectSink's
-// `kIsStructScope`, `RuntimeStructShape`, and `seen_mask` invariants behind a
-// single non-destructive step that returns `false` on any complex syntax.
 template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = kStrictLfStopLut,
           typename ObjScopeT, typename AfterStructFn>
 [[nodiscard]] FLEXSER_AINLINE bool try_decode_flat_struct_scope(
@@ -581,8 +443,9 @@ template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = k
             if (!shape.valid || !match_wire_prefix(p, shape.fields[0])) return false;
             const char* q = p;
             AggT tmp{};
-            if (!shape.try_decode(q, safe_end, obj_scope.forbid_views, saw_non_ascii, tmp)) return false;
-            if (!after_struct(q)) return false;
+            if (!shape.try_decode(q, safe_end, obj_scope.forbid_views, saw_non_ascii, tmp) || !after_struct(q)) {
+                return false;
+            }
             obj_scope.obj = std::move(tmp);
             obj_scope.seen_mask = ScopeClean::kAllMask;
             p = q;
@@ -592,55 +455,82 @@ template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = k
     return false;
 }
 
-// Format-agnostic optimistic struct-sequence drainer: stamps `first_lead`, `kv_sep`, and `next_lead`
-// once per array scope, reuses existing `arr.seq` capacity in-place, and hands back the exact cursor
-// `p` on the first non-matching record so the caller continues single-pass parsing with zero rollback!
 template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = kStrictLfStopLut,
           typename ArrScopeT, typename AfterRecordFn>
 [[nodiscard]] FLEXSER_AINLINE bool try_drain_shaped_struct_seq(
     const char*& p, const char* safe_end, bool& saw_non_ascii,
     std::string_view first_lead, std::string_view kv_sep, std::string_view next_lead,
-    ArrScopeT& arr, AfterRecordFn&& after_record) {
+    ArrScopeT& arr, AfterRecordFn&& after_record, const char* real_end = nullptr) {
     if constexpr (requires { typename ArrScopeT::elem_type; arr.seq; } &&
                   ArrScopeT::kIsReflectableStructSeqScope) {
         using ElemT = typename ArrScopeT::elem_type;
         if constexpr (can_stamp_flat_struct<ElemT>()) {
-            if (p >= safe_end) return false;
             RuntimeStructShape<ElemT, PlainSpec, StopLut> shape{};
             shape.stamp(first_lead, kv_sep, next_lead);
-            if (!shape.valid || !match_wire_prefix(p, shape.fields[0])) return false;
+            if (!shape.valid) return false;
+
+            auto step_after = [&](const char*& q, const char* lim) noexcept -> ShapedSeqStep {
+                if constexpr (std::is_invocable_v<AfterRecordFn&, const char*&, const char*>) return after_record(q, lim);
+                else return after_record(q);
+            };
 
             size_t idx_local = arr.idx;
-            size_t seq_sz = arr.seq.size();
-            ElemT* seq_data = arr.seq.data();
             while (p < safe_end && match_wire_prefix(p, shape.fields[0])) {
                 const char* q = p;
                 bool ok_i = false;
-                if (idx_local < seq_sz) [[likely]] {
-                    ok_i = shape.try_decode(q, safe_end, arr.forbid_views, saw_non_ascii, seq_data[idx_local]);
+                if (idx_local < arr.seq.size()) [[likely]] {
+                    ok_i = shape.try_decode(q, safe_end, arr.forbid_views, saw_non_ascii, arr.seq[idx_local]);
                 } else {
                     ElemT tmp{};
                     if (shape.try_decode(q, safe_end, arr.forbid_views, saw_non_ascii, tmp)) [[likely]] {
                         arr.seq.push_back(std::move(tmp));
-                        seq_sz = arr.seq.size();
-                        seq_data = arr.seq.data();
                         ok_i = true;
                     }
                 }
                 if (!ok_i) [[unlikely]] {
-                    if (idx_local < seq_sz) seq_data[idx_local] = ElemT{};
+                    if (idx_local < arr.seq.size()) arr.seq[idx_local] = ElemT{};
                     break;
                 }
-                const ShapedSeqStep step = after_record(q);
+                const ShapedSeqStep step = step_after(q, real_end ? real_end : safe_end);
                 if (step == ShapedSeqStep::Stop) [[unlikely]] {
-                    if (idx_local < seq_sz) seq_data[idx_local] = ElemT{};
+                    if (idx_local < arr.seq.size()) arr.seq[idx_local] = ElemT{};
                     break;
                 }
                 ++idx_local;
                 p = q;
-                if (step == ShapedSeqStep::FinishedContainer) {
-                    arr.idx = idx_local;
-                    return true;
+                if (step == ShapedSeqStep::FinishedContainer) { arr.idx = idx_local; return true; }
+            }
+            if (real_end && p < real_end && static_cast<size_t>(real_end - p) < 192u) {
+                alignas(8) char tail_buf[256]{};
+                while (p < real_end) {
+                    const size_t rem = static_cast<size_t>(real_end - p);
+                    if (rem >= 192u) break;
+                    std::memset(tail_buf, 0, sizeof(tail_buf));
+                    std::memcpy(tail_buf, p, rem);
+                    const char* q = tail_buf;
+                    const char* const tend = tail_buf + rem;
+                    if (!match_wire_prefix(q, shape.fields[0])) break;
+                    ElemT tmp{};
+                    ElemT* dst = (idx_local < arr.seq.size()) ? &arr.seq[idx_local] : &tmp;
+                    if (!shape.try_decode(q, tend + 1u, arr.forbid_views, saw_non_ascii, *dst)) {
+                        if (dst != &tmp) *dst = ElemT{};
+                        break;
+                    }
+                    const ShapedSeqStep step = step_after(q, tend);
+                    if (step == ShapedSeqStep::Stop) {
+                        if (dst != &tmp) *dst = ElemT{};
+                        break;
+                    }
+                    reflect::for_each_field(*dst, [&](std::string_view, auto& f, auto) {
+                        if constexpr (std::same_as<std::remove_cvref_t<decltype(f)>, std::string_view>) {
+                            if (f.data() >= tail_buf && f.data() <= tail_buf + sizeof(tail_buf))
+                                f = std::string_view(p + (f.data() - tail_buf), f.size());
+                        }
+                    });
+                    if (dst == &tmp) arr.seq.push_back(std::move(tmp));
+                    ++idx_local;
+                    p += static_cast<size_t>(q - tail_buf);
+                    if (step == ShapedSeqStep::FinishedContainer) { arr.idx = idx_local; return true; }
                 }
             }
             arr.idx = idx_local;
@@ -649,103 +539,131 @@ template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = k
     return false;
 }
 
-// Format-agnostic sectioned map drainer (`[prefix.key]\nf0 = v0\n...`):
-// Reserves map capacity once, decodes clean flat-struct sections in registers,
-// steps locally into `on_complex_section` on any non-clean section or non-flat
-// mapped_type, and immediately resumes register draining on subsequent clean sections.
+inline constexpr auto kIdentByteLut = []() consteval {
+    std::array<bool, 256> t{};
+    for (size_t c = 0; c < 128u; ++c) t[c] = simd::is_ident_char(static_cast<char>(c));
+    return t;
+}();
+
 template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = kStrictLfStopLut,
-          typename MapScopeT, typename CommitKeyFn, typename ComplexSectionFn>
+          typename MapScopeT>
 [[nodiscard]] FLEXSER_AINLINE bool try_drain_keyed_struct_map(
     const char*& p, const char* safe_end, const char* end, bool& saw_non_ascii,
-    std::string_view header_prefix, std::string_view kv_sep, bool map_started_empty,
-    MapScopeT& map_scope, CommitKeyFn&& commit_key, ComplexSectionFn&& on_complex_section, Error& err) {
+    std::string_view header_prefix, std::string_view kv_sep,
+    size_t bom_base, const char* src_base, MapScopeT& map_scope, Error& err) {
     if constexpr (requires { map_scope.map; }) {
         using MapT = std::remove_cvref_t<decltype(map_scope.map)>;
         using KeyT = typename MapT::key_type;
         using ValT = typename MapT::mapped_type;
-        if (header_prefix.empty() || p >= end) return true;
-        const size_t hlen = header_prefix.size();
-        if constexpr (requires { map_scope.map.reserve(size_t{}); }) {
-            if (map_scope.map.empty() && static_cast<size_t>(end - p) >= 256u) {
-                constexpr size_t kEstBytes = can_stamp_flat_struct<ValT>() ? 56u : 96u;
-                map_scope.map.reserve(std::min<size_t>(static_cast<size_t>(end - p) / kEstBytes + 4u, 65536u));
-            }
-        }
         if constexpr (can_stamp_flat_struct<ValT>()) {
+            if (header_prefix.empty() || p >= end) return true;
+            const size_t hlen = header_prefix.size();
+            if constexpr (requires { map_scope.map.reserve(size_t{}); }) {
+                if (map_scope.map.empty() && static_cast<size_t>(end - p) >= 256u) {
+                    map_scope.map.reserve(std::min<size_t>(static_cast<size_t>(end - p) / 56u + 4u, 65536u));
+                }
+            }
             RuntimeStructShape<ValT, PlainSpec, StopLut> shape{};
             shape.stamp("", kv_sep, "\n");
-            bool deferred_tree_sync = map_started_empty;
+            if (!shape.valid) return true;
+            const uint64_t hdr_w = (hlen <= 8u) ? flexser::detail::pack_first8(header_prefix.data(), hlen) : 0ULL;
+            const uint64_t hdr_m = (hlen == 8u) ? ~0ULL : ((hlen < 8u) ? ((1ULL << (hlen * 8u)) - 1ULL) : 0ULL);
+            alignas(8) char tail_buf[256]{};
+            while (p < end && *p == '\n') ++p;
             while (p < end) {
-                while (p < end && *p == '\n') ++p;
-                while (shape.valid && p < safe_end && static_cast<size_t>(safe_end - p) > hlen &&
-                       std::memcmp(p, header_prefix.data(), hlen) == 0) {
-                    const char* const k0 = p + hlen;
-                    const char* kend = k0;
-                    while (kend < safe_end && simd::is_ident_char(*kend)) ++kend;
-                    if (kend == k0 || kend[0] != ']' || kend[1] != '\n') break;
-                    const auto klen = static_cast<size_t>(kend - k0);
-                    if constexpr (std::same_as<KeyT, std::string_view>) {
-                        if (map_scope.forbid_views) break;
-                    }
-                    const char* q = kend + 2u;
-                    ValT tmp{};
-                    if (!shape.try_decode(q, safe_end, map_scope.forbid_views, saw_non_ascii, tmp)) break;
-                    if (*q != '\n') break;
-                    const char* q_next = q + 1u;
-                    while (q_next < end && *q_next == '\n') ++q_next;
-                    if (q_next < end && *q_next != '[') break;
-                    const std::string_view ksv(k0, klen);
-                    if (!deferred_tree_sync) {
-                        if (!commit_key(ksv, p, err)) return false;
-                    }
-                    bool inserted = false;
-                    if constexpr (std::same_as<KeyT, std::string_view>) {
-                        inserted = map_scope.map.try_emplace(ksv, std::move(tmp)).second;
-                    } else {
-                        inserted = map_scope.map.try_emplace(KeyT(k0, klen), std::move(tmp)).second;
-                    }
-                    if (!inserted) {
-                        // Materialize prior keys so commit_key reports the exact duplicate error
-                        for (const auto& kv : map_scope.map) {
-                            Error ignore{};
-                            (void)commit_key(std::string_view(kv.first), p, ignore);
+                const size_t rem_bytes = static_cast<size_t>(end - p);
+                if (rem_bytes <= hlen + 2u) break;
+                const bool use_tail = (rem_bytes < 160u);
+                const char* buf_p = p;
+                const char* buf_safe = safe_end;
+                const char* buf_end = end;
+                if (use_tail) [[unlikely]] {
+                    std::memset(tail_buf, 0, sizeof(tail_buf));
+                    std::memcpy(tail_buf, p, rem_bytes);
+                    buf_p = tail_buf;
+                    buf_end = tail_buf + rem_bytes;
+                    buf_safe = buf_end + 1u;
+                }
+                const bool hdr_ok = (hlen <= 8u)
+                    ? (((flexser::detail::load_u64_le(buf_p) ^ hdr_w) & hdr_m) == 0ULL)
+                    : (std::memcmp(buf_p, header_prefix.data(), hlen) == 0);
+                if (!hdr_ok) break;
+                const char* const bk0 = buf_p + hlen;
+                const char* bkend = bk0;
+                while (bkend < buf_end && kIdentByteLut[static_cast<uint8_t>(*bkend)]) ++bkend;
+                if (bkend == bk0 || bkend + 1 >= buf_end || bkend[0] != ']' || bkend[1] != '\n') break;
+                if constexpr (std::same_as<KeyT, std::string_view>) {
+                    if (map_scope.forbid_views) break;
+                }
+                const auto klen = static_cast<size_t>(bkend - bk0);
+                const char* const real_k0 = p + hlen;
+                const std::string_view ksv(real_k0, klen);
+                const char* q = bkend + 2u;
+
+                auto fix_views_if_tail = [&](ValT& v) __attribute__((always_inline)) {
+                    if (!use_tail) [[likely]] return;
+                    reflect::for_each_field(v, [&](std::string_view, auto& f, auto) {
+                        using FC = std::remove_cvref_t<decltype(f)>;
+                        if constexpr (std::same_as<FC, std::string_view>) {
+                            if (f.data() >= tail_buf && f.data() <= tail_buf + sizeof(tail_buf)) {
+                                f = std::string_view(p + (f.data() - tail_buf), f.size());
+                            }
                         }
-                        return commit_key(ksv, p, err);
+                    });
+                };
+
+                if constexpr (requires { map_scope.reuse_active; }) {
+                    if (map_scope.reuse_active) [[likely]] {
+                        bool dup = false;
+                        ReuseVal* slot_p = nullptr;
+                        const KeyT* kp = nullptr;
+                        if (ValT* vp = map_scope.lookup_reused(bk0, klen, true, dup, slot_p, &kp)) [[likely]] {
+                            if (dup) [[unlikely]] {
+                                err = Error{ErrorCode::InvalidSyntax, bom_base + static_cast<size_t>(p - src_base), "duplicate TOML table"};
+                                return false;
+                            }
+                            if (!shape.try_decode(q, buf_safe, map_scope.forbid_views, saw_non_ascii, *vp) ||
+                                q >= buf_end || *q != '\n') [[unlikely]] {
+                                *vp = ValT{};
+                                break;
+                            }
+                            const char* q_next = q + 1u;
+                            while (q_next < buf_end && *q_next == '\n') ++q_next;
+                            if (q_next < buf_end && *q_next != '[') [[unlikely]] {
+                                *vp = ValT{};
+                                break;
+                            }
+                            fix_views_if_tail(*vp);
+                            if constexpr (std::same_as<KeyT, std::string_view>) {
+                                *const_cast<KeyT*>(kp) = ksv;
+                            }
+                            map_scope.mark_reused_visited(slot_p);
+                            p += static_cast<size_t>(q_next - buf_p);
+                            continue;
+                        }
+                        map_scope.flush_unvisited();
                     }
-                    p = q_next;
                 }
-                if (p >= end) break;
-                if (static_cast<size_t>(end - p) <= hlen || std::memcmp(p, header_prefix.data(), hlen) != 0) break;
-                const char* const k0 = p + hlen;
-                const char* kend = k0;
-                while (kend < end && simd::is_ident_char(*kend)) ++kend;
-                if (kend == k0 || kend >= end || *kend != ']') break;
-                const int cr = on_complex_section(
-                    std::string_view(k0, static_cast<size_t>(kend - k0)), p, kend + 1u,
-                    deferred_tree_sync, map_scope, p, err);
-                if (cr < 0) return false;
-                if (cr == 0) break;
-            }
-            if (p < end && deferred_tree_sync) {
-                for (const auto& kv : map_scope.map) {
-                    Error ignore{};
-                    (void)commit_key(std::string_view(kv.first), p, ignore);
+
+                ValT tmp{};
+                if (!shape.try_decode(q, buf_safe, map_scope.forbid_views, saw_non_ascii, tmp) ||
+                    q >= buf_end || *q != '\n') break;
+                const char* q_next = q + 1u;
+                while (q_next < buf_end && *q_next == '\n') ++q_next;
+                if (q_next < buf_end && *q_next != '[') break;
+                fix_views_if_tail(tmp);
+                bool inserted = false;
+                if constexpr (std::same_as<KeyT, std::string_view>) {
+                    inserted = map_scope.map.try_emplace(ksv, std::move(tmp)).second;
+                } else {
+                    inserted = map_scope.map.try_emplace(KeyT(real_k0, klen), std::move(tmp)).second;
                 }
+                if (!inserted) {
+                    err = Error{ErrorCode::InvalidSyntax, bom_base + static_cast<size_t>(p - src_base), "duplicate TOML table"};
+                    return false;
+                }
+                p += static_cast<size_t>(q_next - buf_p);
             }
-            return true;
-        } else {
-            while (p < end) {
-                while (p < end && *p == '\n') ++p;
-                if (static_cast<size_t>(end - p) <= hlen || std::memcmp(p, header_prefix.data(), hlen) != 0) break;
-                const char* const k0 = p + hlen;
-                const char* kend = k0;
-                while (kend < end && simd::is_ident_char(*kend)) ++kend;
-                if (kend == k0 || kend >= end || *kend != ']') break;
-                const int cr = on_complex_section(std::string_view(k0, static_cast<size_t>(kend - k0)), p, kend + 1u, false, map_scope, p, err);
-                if (cr < 0) return false;
-                if (cr == 0) break;
-            }
-            return true;
         }
     }
     return true;

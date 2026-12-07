@@ -3,11 +3,6 @@
 
 // ============================================================================
 // core/serde.hpp — Unified Pull-Cursor Deserializer (`ValueCursor` + `Node`)
-// ----------------------------------------------------------------------------
-// Single authority for C++20 reflection, container, optional, wrapper (`Attr`,
-// `Text`, `Rename`), and `ViewLifetime` (`ErrorCode::UnbufferedEscapeInView`)
-// deserialization across BOTH materialized `Document`/`Node` trees AND zero-Tape
-// streaming value cursors with zero virtual calls and zero function-pointer tables.
 // ============================================================================
 
 #include "document.hpp"
@@ -28,12 +23,10 @@ namespace flexser::serde {
 namespace detail {
 
 struct ViewLifetime {
-    // Engaged (`has_value()`) when decoding from a transient/rvalue source:
-    //   - `*borrowed` is the caller buffer that outlives the operation (or empty if rvalue!).
     std::optional<std::string_view> borrowed;
 
     [[nodiscard]] FLEXSER_AINLINE bool allows(std::string_view value, bool in_temp_arena = false) const noexcept {
-        if (!borrowed) return true; // Retained `const Document&` owns both `input` and `arena`!
+        if (!borrowed) return true;
         if (in_temp_arena) return false;
         if (value.empty()) return true;
         const auto base = reinterpret_cast<uintptr_t>(borrowed->data());
@@ -46,11 +39,8 @@ struct ViewLifetime {
 template <typename F>
 constexpr decltype(auto) unwrap_rename(F&& field) noexcept {
     using Clean = std::remove_cvref_t<F>;
-    if constexpr (reflect::is_rename_v<Clean>) {
-        return (field.get());
-    } else {
-        return (std::forward<F>(field));
-    }
+    if constexpr (reflect::is_rename_v<Clean>) return (field.get());
+    else return (std::forward<F>(field));
 }
 
 template <typename F>
@@ -83,28 +73,12 @@ template <typename T>
         if (!decode_scalar_leaf(kind, sv, temp_buf, err_offset, strict_types, inner, lifetime, err)) return false;
         out = std::move(inner);
         return true;
-    } else if constexpr (std::same_as<Clean, UndefinedVal>) {
-        if (kind != NodeKind::Undefined && kind != NodeKind::Null) {
-            err = Error{ErrorCode::TypeMismatch, err_offset, "expected undefined"};
-            return false;
-        }
-        out = UndefinedVal{};
-        return true;
-    } else if constexpr (std::same_as<Clean, Decimal>) {
-        out.digits.assign(sv.data(), sv.size());
-        return true;
-    } else if constexpr (std::same_as<Clean, Symbol>) {
-        out.name.assign(sv.data(), sv.size());
-        return true;
-    } else if constexpr (std::same_as<Clean, Keyword>) {
-        out.name.assign(sv.data(), sv.size());
-        return true;
-    } else if constexpr (std::same_as<Clean, std::vector<std::byte>> || std::same_as<Clean, std::vector<uint8_t>>) {
+    } else if constexpr (reflect::is_byte_vector_v<Clean>) {
         using Elem = typename Clean::value_type;
         const auto* p = reinterpret_cast<const Elem*>(sv.data());
         out.assign(p, p + sv.size());
         return true;
-    } else if constexpr (std::same_as<Clean, std::span<const std::byte>> || std::same_as<Clean, std::span<const uint8_t>>) {
+    } else if constexpr (reflect::is_byte_span_v<Clean>) {
         if (!lifetime.allows(sv, temp_buf)) {
             err = Error{ErrorCode::UnbufferedEscapeInView, err_offset, "byte span requires a retained Document"};
             return false;
@@ -167,48 +141,6 @@ template <typename T>
     }
 }
 
-template <typename FieldT>
-[[nodiscard]] FLEXSER_AINLINE bool accept_attr_kv(
-    std::string_view attr_val, bool temp_buf, size_t err_offset,
-    FieldT& raw_field, const ViewLifetime& lifetime, Error& err) {
-    auto& field = unwrap_rename(raw_field);
-    using Clean = std::remove_cvref_t<decltype(field)>;
-    if constexpr (reflect::is_attr_v<Clean>) {
-        return decode_scalar_leaf(NodeKind::String, attr_val, temp_buf, err_offset, false, field.get(), lifetime, err);
-    } else if constexpr (!reflect::is_text_v<Clean> && !reflect::ReflectableAggregate<Clean> &&
-                         !reflect::is_vector_v<Clean> && !reflect::is_string_map_v<Clean>) {
-        return decode_scalar_leaf(NodeKind::String, attr_val, temp_buf, err_offset, false, field, lifetime, err);
-    } else {
-        return true;
-    }
-}
-
-template <typename Cursor, typename T>
-[[nodiscard]] bool decode_cursor(Cursor& cur, T& raw_out, const ViewLifetime& lifetime, Error& err);
-
-template <typename Cursor, typename FieldT>
-[[nodiscard]] bool decode_member_field(
-    Cursor& child_cur, std::string_view field_wire_name,
-    FieldT& raw_field, const ViewLifetime& lifetime, Error& err) {
-    auto& field = unwrap_rename(raw_field);
-    using Clean = std::remove_cvref_t<decltype(field)>;
-    if constexpr (reflect::is_attr_v<Clean> || reflect::is_text_v<Clean>) {
-        return decode_cursor(child_cur, field.get(), lifetime, err);
-    } else if constexpr (reflect::is_vector_v<Clean> && Cursor::kPluralizeTags) {
-        using ElemT = typename Clean::value_type;
-        return child_cur.read_plural_or_single(field_wire_name, err, [&](auto& item_cur) -> bool {
-            ElemT elem{};
-            if (!decode_cursor(item_cur, elem, lifetime, err)) return false;
-            field.push_back(std::move(elem));
-            return true;
-        });
-    } else if constexpr (reflect::is_vector_v<Clean>) {
-        return decode_cursor(child_cur, field, lifetime, err);
-    } else {
-        return decode_cursor(child_cur, field, lifetime, err);
-    }
-}
-
 template <typename Cursor, typename T>
 [[nodiscard]] bool decode_cursor(Cursor& cur, T& raw_out, const ViewLifetime& lifetime, Error& err) {
     auto& out = unwrap_rename(raw_out);
@@ -221,120 +153,15 @@ template <typename Cursor, typename T>
             cur.consume_null();
             out.reset();
             return true;
-        } else {
-            err = Error{cur.strict_types() ? ErrorCode::TypeMismatch : ErrorCode::MissingField,
-                        cur.offset(), "unexpected null or missing node"};
-            return false;
         }
+        err = Error{cur.strict_types() ? ErrorCode::TypeMismatch : ErrorCode::MissingField,
+                    cur.offset(), "unexpected null or missing node"};
+        return false;
     } else if constexpr (reflect::is_optional_v<Clean>) {
         typename Clean::value_type inner{};
         if (!decode_cursor(cur, inner, lifetime, err)) return false;
         out = std::move(inner);
         return true;
-    } else if constexpr (reflect::is_tagged_v<Clean>) {
-        if constexpr (requires { cur.raw_node(); }) {
-            Node n = cur.raw_node();
-            if (!n.is_tagged()) {
-                err = Error{ErrorCode::TypeMismatch, cur.offset(), "expected tagged node"};
-                return false;
-            }
-            out.tag = std::string(n.tag());
-            Node inner = n.tagged_value();
-            if (inner) {
-                Cursor sub(inner);
-                return decode_cursor(sub, out.value, lifetime, err);
-            }
-            return true;
-        }
-        return false;
-    } else if constexpr (reflect::is_record_v<Clean>) {
-        if constexpr (requires { cur.raw_node(); }) {
-            Node n = cur.raw_node();
-            if (!n.is_record()) {
-                err = Error{ErrorCode::TypeMismatch, cur.offset(), "expected record node"};
-                return false;
-            }
-            out.name = std::string(n.name());
-            out.args.clear();
-            out.props.clear();
-            out.children.clear();
-            out.has_block = n.has_block();
-            for (Node c = n.first_child(); c; c = c.next_sibling()) {
-                const auto nm = c.name();
-                if (nm == flexser::detail::kRecordBlockKey) {
-                    for (Node bc = c.first_child(); bc; bc = bc.next_sibling()) {
-                        Clean child_rec{};
-                        Cursor bcur(bc);
-                        if (!decode_cursor(bcur, child_rec, lifetime, err)) return false;
-                        out.children.push_back(std::move(child_rec));
-                    }
-                } else if (nm.empty()) {
-                    typename Clean::arg_type aval{};
-                    Cursor acur(c);
-                    if (!decode_cursor(acur, aval, lifetime, err)) return false;
-                    out.args.push_back(std::move(aval));
-                } else {
-                    typename Clean::prop_type pval{};
-                    Cursor pcur(c);
-                    if (!decode_cursor(pcur, pval, lifetime, err)) return false;
-                    out.props.emplace_back(std::string(nm), std::move(pval));
-                }
-            }
-            return true;
-        }
-        return false;
-    } else if constexpr (reflect::is_tuple_like_v<Clean>) {
-        if (!cur.check_sequence(err)) return false;
-        constexpr size_t N = std::tuple_size_v<Clean>;
-        size_t idx = 0;
-        const bool ok = cur.for_each_element(err, [&](auto& elem_cur) -> bool {
-            if (idx >= N) {
-                err = Error{ErrorCode::TypeMismatch, cur.offset(), "tuple arity exceeded"};
-                return false;
-            }
-            bool step_ok = false;
-            [&]<size_t... Is>(std::index_sequence<Is...>) {
-                (void)((idx == Is ? (step_ok = decode_cursor(elem_cur, std::get<Is>(out), lifetime, err), true) : false) || ...);
-            }(std::make_index_sequence<N>{});
-            ++idx;
-            return step_ok;
-        });
-        if (!ok) return false;
-        if (idx != N) {
-            err = Error{ErrorCode::TypeMismatch, cur.offset(), "tuple arity mismatch"};
-            return false;
-        }
-        return true;
-    } else if constexpr (reflect::SetContainerLike<Clean>) {
-        using ElemT = typename Clean::value_type;
-        if (!cur.check_sequence(err)) return false;
-        out.clear();
-        return cur.for_each_element(err, [&](auto& elem_cur) -> bool {
-            ElemT elem{};
-            if (!decode_cursor(elem_cur, elem, lifetime, err)) return false;
-            out.insert(std::move(elem));
-            return true;
-        });
-    } else if constexpr (reflect::StringMultiMapLike<Clean>) {
-        using MappedT = typename Clean::mapped_type;
-        using KeyT = typename Clean::key_type;
-        if (!cur.check_mapping(err)) return false;
-        out.clear();
-        return cur.for_each_member(
-            err,
-            [&](std::string_view k, bool k_temp, size_t koff, auto& val_cur) -> bool {
-                if constexpr (std::same_as<KeyT, std::string_view>) {
-                    if (!lifetime.allows(k, k_temp)) {
-                        err = Error{ErrorCode::UnbufferedEscapeInView, koff, "key view requires a retained Document"};
-                        return false;
-                    }
-                }
-                MappedT mv{};
-                if (!decode_cursor(val_cur, mv, lifetime, err)) return false;
-                out.emplace(KeyT(k.empty() ? std::string_view{} : k), std::move(mv));
-                return true;
-            },
-            [](std::string_view, bool, size_t) noexcept { return true; });
     } else if constexpr (reflect::is_std_array_v<Clean>) {
         if (!cur.check_sequence(err)) return false;
         size_t idx = 0;
@@ -417,7 +244,16 @@ template <typename Cursor, typename T>
                 const int fidx = KeyMap::lookup(k, false);
                 if (fidx < 0) return true;
                 return reflect::dispatch_field(out, fidx, [&](auto& fref, auto) {
-                    return accept_attr_kv(v, temp, off, fref, lifetime, err);
+                    auto& field = unwrap_rename(fref);
+                    using FC = std::remove_cvref_t<decltype(field)>;
+                    if constexpr (reflect::is_attr_v<FC>) {
+                        return decode_scalar_leaf(NodeKind::String, v, temp, off, false, field.get(), lifetime, err);
+                    } else if constexpr (!reflect::is_text_v<FC> && !reflect::ReflectableAggregate<FC> &&
+                                         !reflect::is_vector_v<FC> && !reflect::is_string_map_v<FC>) {
+                        return decode_scalar_leaf(NodeKind::String, v, temp, off, false, field, lifetime, err);
+                    } else {
+                        return true;
+                    }
                 });
             });
             if (!attr_ok) return false;
@@ -430,11 +266,27 @@ template <typename Cursor, typename T>
 
         const bool members_ok = cur.for_each_member(
             err,
-            [&](std::string_view k, bool /*k_temp*/, size_t /*koff*/, auto& val_cur) -> bool {
+            [&](std::string_view k, bool, size_t, auto& val_cur) -> bool {
                 const int fidx = KeyMap::lookup(k, cur.allow_singular_tags());
                 if (fidx < 0) return val_cur.skip(err);
                 return reflect::dispatch_field(out, fidx, [&](auto& fref, auto ic) {
-                    return decode_member_field(val_cur, KeyMap::kNames[ic.value], fref, lifetime, err);
+                    auto& field = unwrap_rename(fref);
+                    using FC = std::remove_cvref_t<decltype(field)>;
+                    if constexpr (reflect::is_attr_v<FC> || reflect::is_text_v<FC>) {
+                        return decode_cursor(val_cur, field.get(), lifetime, err);
+                    } else if constexpr (reflect::is_vector_v<FC> && Cursor::kPluralizeTags) {
+                        using ElemT = typename FC::value_type;
+                        return [&](auto& vc) {
+                            return vc.read_plural_or_single(KeyMap::kNames[ic.value], err, [&](auto& item_cur) -> bool {
+                                ElemT elem{};
+                                if (!decode_cursor(item_cur, elem, lifetime, err)) return false;
+                                field.push_back(std::move(elem));
+                                return true;
+                            });
+                        }(val_cur);
+                    } else {
+                        return decode_cursor(val_cur, field, lifetime, err);
+                    }
                 });
             },
             [&](std::string_view txt, bool txt_temp, size_t off) noexcept {
@@ -472,16 +324,12 @@ template <typename Cursor, typename T>
     }
 }
 
-// ============================================================================
-// `NodeValueCursor`: Zero-Overhead `ValueCursor` Adapter Over `flexser::Node`
-// ============================================================================
-
 class NodeValueCursor {
 public:
     static constexpr bool kHasAttributes = true;
     static constexpr bool kPluralizeTags = true;
 
-    explicit NodeValueCursor(Node n) noexcept : node_(n.is_ref() ? n.deref() : n) {}
+    explicit NodeValueCursor(Node n) noexcept : node_(n) {}
     [[nodiscard]] Node raw_node() const noexcept { return node_; }
 
     [[nodiscard]] FLEXSER_AINLINE size_t offset() const noexcept { return node_.byte_offset(); }
@@ -492,13 +340,13 @@ public:
     [[nodiscard]] FLEXSER_AINLINE bool skip(Error&) noexcept { return true; }
 
     [[nodiscard]] FLEXSER_AINLINE bool check_sequence(Error& err) const noexcept {
-        if (node_.is_array() || node_.is_tuple() || node_.is_set() || node_.is_element()) return true;
+        if (node_.is_array() || node_.is_element()) return true;
         err = Error{ErrorCode::TypeMismatch, offset(), "expected sequence"};
         return false;
     }
 
     [[nodiscard]] FLEXSER_AINLINE bool check_mapping(Error& err) const noexcept {
-        if (node_.is_object() || node_.is_record() || node_.is_element()) return true;
+        if (node_.is_object() || node_.is_element()) return true;
         err = Error{ErrorCode::TypeMismatch, offset(), "expected mapping"};
         return false;
     }
