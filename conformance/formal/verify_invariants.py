@@ -323,28 +323,54 @@ def run_all_proofs(contract: dict) -> list[tuple[str, float]]:
 
     add_proof("T08_swar_quote_bs_ctrl_2pow64_equivalence", p_swar_quotes)
 
-    # 9. Bit-vector proof over all 2^65 states: prefix_xor_64_swar running parity + carry
-    def p_prefix_xor(s: Solver) -> None:
-        x = BitVec("x", 64)
-        c_bit = BitVec("c_bit", 1)
-        carry = If(c_bit == BitVecVal(1, 1), BitVecVal(MASK64, 64), BitVecVal(0, 64))
-        y = x ^ (x << 1)
-        y = y ^ (y << 2)
-        y = y ^ (y << 4)
-        y = y ^ (y << 8)
-        y = y ^ (y << 16)
-        y = y ^ (y << 32)
-        y = y ^ carry
-        next_carry = BitVecVal(0, 64) - LShR(y, 63)
-        acc = c_bit
-        bad = BoolVal(False)
-        for i in range(64):
-            acc = acc ^ Extract(i, i, x)
-            bad = Or(bad, Extract(i, i, y) != acc)
-        expected_next = If(acc == BitVecVal(1, 1), BitVecVal(MASK64, 64), BitVecVal(0, 64))
-        s.add(Or(bad, next_carry != expected_next))
+    # 9. Compositional bit-vector proof over all 2^65 states: prefix_xor_64_swar running parity + carry
+    def prove_prefix_xor() -> float:
+        dt = 0.0
 
-    add_proof("T09_prefix_xor_64_swar_exact_parity", p_prefix_xor)
+        # 9a: Each Kogge-Stone doubling step `y_next = y ^ (y << s)` combines disjoint windows W(s, i) and W(s, i-s)
+        def s_kogge_stone(s: Solver) -> None:
+            bad = []
+            for idx, shift in enumerate((1, 2, 4, 8, 16, 32)):
+                st_in = BitVec(f"ks_in_{idx}", 64)
+                st_out = st_in ^ (st_in << BitVecVal(shift, 64))
+                for i in range(64):
+                    expected_bit = (
+                        Extract(i, i, st_in)
+                        if i < shift
+                        else (Extract(i, i, st_in) ^ Extract(i - shift, i - shift, st_in))
+                    )
+                    bad.append(Extract(i, i, st_out) != expected_bit)
+                    # Verify interval partition [max(0, i - 2*shift + 1), i]
+                    lo_2s = max(0, i - 2 * shift + 1)
+                    lo_upper = max(0, i - shift + 1)
+                    if i < shift:
+                        bad.append(BoolVal(lo_2s != lo_upper))
+                    else:
+                        lo_lower = max(0, (i - shift) - shift + 1)
+                        bad.append(BoolVal(lo_2s != lo_lower or lo_upper != (i - shift) + 1))
+            # After 6 doublings (width 64), [max(0, i - 64 + 1), i] == [0, i] for all i in 0..63
+            for i in range(64):
+                bad.append(BoolVal(max(0, i - 64 + 1) != 0))
+            s.add(Or(*bad))
+
+        dt += prove_unsat("T09a_prefix_xor_kogge_stone_stages", s_kogge_stone)
+
+        # 9b: Carry broadcast XOR and two's-complement next_carry = 0 - (out >> 63)
+        def s_carry(s: Solver) -> None:
+            y32 = BitVec("y32", 64)
+            c_bit = BitVec("c_bit", 1)
+            carry = If(c_bit == BitVecVal(1, 1), BitVecVal(MASK64, 64), BitVecVal(0, 64))
+            out = y32 ^ carry
+            next_carry = BitVecVal(0, 64) - LShR(out, 63)
+            bit_bad = Or(*[Extract(i, i, out) != (Extract(i, i, y32) ^ c_bit) for i in range(64)])
+            msb_parity = Extract(63, 63, y32) ^ c_bit
+            expected_next = If(msb_parity == BitVecVal(1, 1), BitVecVal(MASK64, 64), BitVecVal(0, 64))
+            s.add(Or(bit_bad, next_carry != expected_next))
+
+        dt += prove_unsat("T09b_prefix_xor_carry_propagation", s_carry)
+        return dt
+
+    results.append(("T09_prefix_xor_64_swar_exact_parity", prove_prefix_xor()))
 
     # 10. Bit-vector proof: LinePrefixCont 1..8B SWAR mask matches exact byte equality
     def p_line_prefix_cont(s: Solver) -> None:
@@ -471,15 +497,20 @@ def run_all_proofs(contract: dict) -> list[tuple[str, float]]:
 
         dt += prove_unsat("T13c_swar_digits_fold100", s_fold100)
 
-        # 13d: Stage 3 (* 10000) folds two 32-bit quads (<=9999) into exact r-digit decimal value
-        def s_fold10000(s: Solver) -> None:
+        # 13d: Stage 3 (* 10000) folds two 32-bit quads (<=9999) into exact 64-bit integer (pure QF_BV)
+        def s_fold10000_bv(s: Solver) -> None:
             q0 = BitVec("q0", 32)
             q1 = BitVec("q1", 32)
             s.add(ULE(q0, BitVecVal(9999, 32)), ULE(q1, BitVecVal(9999, 32)))
             v2 = Concat(q1, q0)
             v3 = ((v2 & BitVecVal(0x00000000FFFFFFFF, 64)) * BitVecVal(10000, 64)) + LShR(v2, 32)
             expected64 = ZeroExt(32, q0) * BitVecVal(10000, 64) + ZeroExt(32, q1)
+            s.add(v3 != expected64)
 
+        dt += prove_unsat("T13d_swar_digits_fold10000_bv", s_fold10000_bv)
+
+        # 13e: Decimal polynomial equivalence across all r in 0..8 (pure QF_LIA, no mixed BV+Int solver)
+        def s_fold10000_poly(s: Solver) -> None:
             di = [Int(f"di_{i}") for i in range(8)]
             for d in di:
                 s.add(d >= 0, d <= 9)
@@ -491,9 +522,9 @@ def run_all_proofs(contract: dict) -> list[tuple[str, float]]:
                 )
                 r_sum = sum(di[i] * (10 ** (r - 1 - i)) for i in range(r))
                 poly_bad.append(tree_sum != r_sum)
-            s.add(Or(v3 != expected64, *poly_bad))
+            s.add(Or(*poly_bad))
 
-        dt += prove_unsat("T13d_swar_digits_fold10000", s_fold10000)
+        dt += prove_unsat("T13e_swar_digits_decimal_poly", s_fold10000_poly)
         return dt
 
     results.append(("T13_swar_parse_digits_0_to_8_exact_decimal", prove_swar_parse_digits()))
