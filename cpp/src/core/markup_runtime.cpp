@@ -11,65 +11,9 @@
 
 namespace flexser::core::markup {
 namespace detail {
-[[nodiscard]] constexpr bool is_valid_xml_char_ref(uint32_t cp) noexcept {
-    return cp == 0x9u || cp == 0xAu || cp == 0xDu ||
-           (cp >= 0x20u && cp <= 0xD7FFu) ||
-           (cp >= 0xE000u && cp <= 0xFFFDu) ||
-           (cp >= 0x10000u && cp <= 0x10FFFFu);
-}
-
 [[nodiscard]] FLEXSER_AINLINE bool decode_xml_numeric_ref(
     const char* src, size_t len, size_t& i, char*& out, bool strict) noexcept {
     return escape::decode_numeric_char_ref<is_valid_xml_char_ref>(src, len, i, out, strict);
-}
-
-[[nodiscard]] constexpr bool dtd_space(char c) noexcept {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
-}
-
-[[nodiscard]] inline bool ascii_ieq(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + 32) : a[i];
-        const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] + 32) : b[i];
-        if (ca != cb) return false;
-    }
-    return true;
-}
-
-[[nodiscard]] inline bool valid_enc_name(std::string_view enc) noexcept {
-    if (enc.empty()) return false;
-    const char c0 = enc.front();
-    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z'))) return false;
-    for (size_t i = 1; i < enc.size(); ++i) {
-        const char c = enc[i];
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) return false;
-    }
-    return true;
-}
-
-[[nodiscard]] inline std::string_view sniff_xml_decl_encoding(std::string_view sv) noexcept {
-    if (!sv.starts_with("<?xml") || sv.size() < 7u || !dtd_space(sv[5])) return {};
-    const size_t end = sv.find("?>", 5u);
-    if (end == std::string_view::npos) return {};
-    const std::string_view decl = sv.substr(5u, end - 5u);
-    for (size_t pos = decl.find("encoding"); pos != std::string_view::npos; pos = decl.find("encoding", pos + 8u)) {
-        if (pos > 0 && dtd_space(decl[pos - 1u])) {
-            size_t p = pos + 8u;
-            while (p < decl.size() && dtd_space(decl[p])) ++p;
-            if (p < decl.size() && decl[p] == '=') {
-                ++p;
-                while (p < decl.size() && dtd_space(decl[p])) ++p;
-                if (p < decl.size() && (decl[p] == '"' || decl[p] == '\'')) {
-                    const char q = decl[p++];
-                    const size_t close = decl.find(q, p);
-                    if (close != std::string_view::npos) return decl.substr(p, close - p);
-                }
-            }
-        }
-    }
-    return {};
 }
 
 bool validate_xml_decl(std::string_view decl_inner, bool& out_standalone_yes) noexcept {
@@ -78,14 +22,14 @@ bool validate_xml_decl(std::string_view decl_inner, bool& out_standalone_yes) no
     const size_t n = decl_inner.size();
     auto skip_s = [&]() noexcept -> size_t {
         const size_t s = p;
-        while (p < n && dtd_space(decl_inner[p])) ++p;
+        while (p < n && xml_space(decl_inner[p])) ++p;
         return p - s;
     };
     auto read_eq_q = [&](std::string_view& val_out) noexcept -> bool {
-        while (p < n && dtd_space(decl_inner[p])) ++p;
+        while (p < n && xml_space(decl_inner[p])) ++p;
         if (p >= n || decl_inner[p] != '=') return false;
         ++p;
-        while (p < n && dtd_space(decl_inner[p])) ++p;
+        while (p < n && xml_space(decl_inner[p])) ++p;
         if (p >= n || (decl_inner[p] != '"' && decl_inner[p] != '\'')) return false;
         const char q = decl_inner[p++];
         const size_t close = decl_inner.find(q, p);
@@ -202,10 +146,6 @@ inline constexpr auto kXmlAsciiNameChar = []() consteval {
         valid[c] = is_valid_xml_name_start(c) || (c >= '0' && c <= '9') || c == '.' || c == '-';
     return valid;
 }();
-
-[[nodiscard]] constexpr bool xml_space(char c) noexcept {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
-}
 
 [[nodiscard]] constexpr bool is_valid_ascii_xml_char(uint8_t c) noexcept {
     return c >= 0x20u || c == '\n' || c == '\r' || c == '\t';

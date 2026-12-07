@@ -14,9 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
-#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -29,13 +27,6 @@
 namespace flexser::core::columnar {
 
 namespace detail {
-
-template <typename RawFieldT>
-struct UnwrappedField {
-    using CleanOuter = std::remove_cvref_t<decltype(serde::detail::unwrap_all(std::declval<RawFieldT&>()))>;
-    static constexpr bool kNullable = reflect::is_optional_v<CleanOuter>;
-    using ValueType = std::conditional_t<kNullable, typename CleanOuter::value_type, CleanOuter>;
-};
 
 template <typename V> struct UnwrapOptionalHelper { using type = V; };
 template <typename U> struct UnwrapOptionalHelper<std::optional<U>> { using type = U; };
@@ -90,15 +81,13 @@ struct ColumnStorage {
     using Traits = FieldTraits<RawFieldT>;
     using T = typename Traits::T;
 
-    PodBuffer<uint8_t> validity; // Used only when `null_count > 0`
+    PodBuffer<uint8_t> validity;
     int64_t null_count = 0;
 
-    // Buffer 1: packed bits (`bool`), `int32_t` offsets (`u`/`z`), or `T` (`PodNum`)
     using Buf1Elem = std::conditional_t<Traits::kIsBool, uint8_t,
                      std::conditional_t<Traits::kIsString || Traits::kIsBytes, int32_t, T>>;
     PodBuffer<Buf1Elem> values_or_offsets;
-    StringArena byte_data; // Used for `u` (UTF-8) and `z` (Binary)
-
+    StringArena byte_data;
     const void* exported_bufs[3]{nullptr, nullptr, nullptr};
 
     void reserve_rows(size_t n) {
@@ -114,17 +103,10 @@ struct ColumnStorage {
     }
 
     FLEXSER_AINLINE void append_non_null(const T& val, size_t row_idx) {
-        if (null_count > 0) [[unlikely]] {
-            set_bit(validity, row_idx, true);
-        }
+        if (null_count > 0) [[unlikely]] set_bit(validity, row_idx, true);
         if constexpr (Traits::kIsBool) {
             set_bit(values_or_offsets, row_idx, val);
-        } else if constexpr (Traits::kIsString) {
-            const std::string_view sv(val);
-            if (values_or_offsets.empty()) (void)values_or_offsets.push_back(0);
-            if (!sv.empty()) (void)byte_data.append(sv);
-            (void)values_or_offsets.push_back(static_cast<int32_t>(byte_data.size()));
-        } else if constexpr (Traits::kIsBytes) {
+        } else if constexpr (Traits::kIsString || Traits::kIsBytes) {
             const std::string_view sv(reinterpret_cast<const char*>(val.data()), val.size());
             if (values_or_offsets.empty()) (void)values_or_offsets.push_back(0);
             if (!sv.empty()) (void)byte_data.append(sv);
@@ -169,14 +151,13 @@ struct ColumnStorage {
 
     template <typename CArrayT>
     void populate_c_array(CArrayT& out, int64_t num_rows) noexcept {
+        exported_bufs[0] = (null_count > 0) ? validity.data() : nullptr;
         if constexpr (Traits::kIsString || Traits::kIsBytes) {
             if (values_or_offsets.empty()) (void)values_or_offsets.push_back(0);
-            exported_bufs[0] = (null_count > 0) ? validity.data() : nullptr;
             exported_bufs[1] = values_or_offsets.data();
             exported_bufs[2] = byte_data.base();
             out.n_buffers = 3;
         } else {
-            exported_bufs[0] = (null_count > 0) ? validity.data() : nullptr;
             exported_bufs[1] = values_or_offsets.data();
             out.n_buffers = 2;
         }
@@ -210,8 +191,6 @@ public:
     using TupleT = typename KeyMap::TupleT;
     using StorageTuple = typename detail::ColumnsTuple<TupleT, std::make_index_sequence<kNumColumns>>::type;
 
-    RecordBatch() = default;
-
     void reserve(size_t n_rows) {
         [&]<size_t... Is>(std::index_sequence<Is...>) {
             (std::get<Is>(cols_).reserve_rows(n_rows), ...);
@@ -220,20 +199,16 @@ public:
 
     void append(const StructT& row) {
         const auto refs = reflect::detail::tie_fields<kNumColumns>(row);
-        const size_t r = length_;
+        const size_t r = length_++;
         [&]<size_t... Is>(std::index_sequence<Is...>) {
             (std::get<Is>(cols_).append_field(std::get<Is>(refs), r), ...);
         }(std::make_index_sequence<kNumColumns>{});
-        ++length_;
     }
 
-    // Column-wise batch append (`O(columns)` tight loops auto-vectorized on fixed-width fields!)
     void append_rows(std::span<const StructT> rows) {
         if (rows.empty()) return;
-        const size_t base_r = length_;
-        const size_t count = rows.size();
+        const size_t base_r = length_, count = rows.size();
         reserve(base_r + count);
-
         [&]<size_t... Is>(std::index_sequence<Is...>) {
             auto append_col = [&]<size_t I>() {
                 auto& col = std::get<I>(cols_);
@@ -242,20 +217,17 @@ public:
                     col.values_or_offsets.ensure_extra(count);
                     auto* __restrict dst = col.values_or_offsets.data() + base_r;
                     for (size_t k = 0; k < count; ++k) {
-                        const auto refs = reflect::detail::tie_fields<kNumColumns>(rows[k]);
-                        dst[k] = serde::detail::unwrap_all(std::get<I>(refs));
+                        dst[k] = serde::detail::unwrap_all(std::get<I>(reflect::detail::tie_fields<kNumColumns>(rows[k])));
                     }
                     col.values_or_offsets.set_size(base_r + count);
                 } else {
                     for (size_t k = 0; k < count; ++k) {
-                        const auto refs = reflect::detail::tie_fields<kNumColumns>(rows[k]);
-                        col.append_field(std::get<I>(refs), base_r + k);
+                        col.append_field(std::get<I>(reflect::detail::tie_fields<kNumColumns>(rows[k])), base_r + k);
                     }
                 }
             };
             (append_col.template operator()<Is>(), ...);
         }(std::make_index_sequence<kNumColumns>{});
-
         length_ += count;
     }
 
@@ -284,25 +256,25 @@ public:
     using TupleT = typename KeyMap::TupleT;
 
     struct BoundCol {
-                const uint8_t* validity = nullptr;
+        const uint8_t* validity = nullptr;
         int64_t null_count = 0;
         const void* buf1 = nullptr;
         const char* buf2 = nullptr;
         size_t base_offset = 0;
-        bool is_large_offset = false; // `"U"` / `"Z"` 64-bit offsets vs `"u"` / `"z"` 32-bit
+        bool is_large_offset = false;
     };
+    using BoundColumn = BoundCol;
 
     [[nodiscard]] size_t num_rows() const noexcept { return length_; }
     [[nodiscard]] constexpr size_t num_columns() const noexcept { return kNumColumns; }
 
-    // Direct O(1) zero-copy contiguous `std::span<const T>` over any non-bool arithmetic column!
     template <size_t ColIdx>
     [[nodiscard]] auto column_span() const noexcept {
         using Traits = detail::FieldTraits<std::tuple_element_t<ColIdx, TupleT>>;
         static_assert(Traits::kIsPodNum, "column_span<ColIdx>() requires a fixed-width numeric column");
         const BoundCol& c = cols_[ColIdx];
-        const auto* base = static_cast<const typename Traits::T*>(c.buf1);
-        return std::span<const typename Traits::T>(base + c.base_offset, length_);
+        return std::span<const typename Traits::T>(
+            static_cast<const typename Traits::T*>(c.buf1) + c.base_offset, length_);
     }
 
     template <size_t ColIdx>
@@ -317,18 +289,15 @@ public:
         const size_t idx = c.base_offset + row;
         if (!c.is_large_offset) [[likely]] {
             const auto* offs = static_cast<const int32_t*>(c.buf1);
-            const int32_t s = offs[idx], e = offs[idx + 1u];
-            return std::string_view(c.buf2 + s, static_cast<size_t>(e - s));
-        } else {
-            const auto* offs = static_cast<const int64_t*>(c.buf1);
-            const int64_t s = offs[idx], e = offs[idx + 1u];
-            return std::string_view(c.buf2 + s, static_cast<size_t>(e - s));
+            return std::string_view(c.buf2 + offs[idx], static_cast<size_t>(offs[idx + 1u] - offs[idx]));
         }
+        const auto* offs = static_cast<const int64_t*>(c.buf1);
+        return std::string_view(c.buf2 + offs[idx], static_cast<size_t>(offs[idx + 1u] - offs[idx]));
     }
 
     [[nodiscard]] StructT row(size_t r) const {
         StructT out{};
-        read_row_into(r, out);
+        [&]<size_t... Is>(std::index_sequence<Is...>) { (read_cell<Is>(r, out), ...); }(std::make_index_sequence<kNumColumns>{});
         return out;
     }
 
@@ -338,43 +307,28 @@ public:
         if (length_ == 0) return;
         StructT* __restrict rows = out.data();
         const size_t n = length_;
-
         [&]<size_t... Is>(std::index_sequence<Is...>) {
             auto scatter_col = [&]<size_t I>() {
-                using RawF = std::tuple_element_t<I, TupleT>;
-                using Traits = detail::FieldTraits<RawF>;
+                using Traits = detail::FieldTraits<std::tuple_element_t<I, TupleT>>;
                 using T = typename Traits::T;
                 const BoundCol& c = cols_[I];
-                const bool has_nulls = (c.validity != nullptr && c.null_count != 0);
-
                 if constexpr (Traits::kIsPodNum && !Traits::kNullable) {
                     const T* __restrict src = static_cast<const T*>(c.buf1) + c.base_offset;
                     for (size_t r = 0; r < n; ++r) {
-                        auto refs = reflect::detail::tie_fields<kNumColumns>(rows[r]);
-                        serde::detail::unwrap_all(std::get<I>(refs)) = src[r];
-                    }
-                } else if constexpr (Traits::kIsBool && !Traits::kNullable) {
-                    const auto* __restrict bits = static_cast<const uint8_t*>(c.buf1);
-                    const size_t boff = c.base_offset;
-                    for (size_t r = 0; r < n; ++r) {
-                        auto refs = reflect::detail::tie_fields<kNumColumns>(rows[r]);
-                        serde::detail::unwrap_all(std::get<I>(refs)) = detail::get_bit(bits, boff + r);
+                        serde::detail::unwrap_all(std::get<I>(reflect::detail::tie_fields<kNumColumns>(rows[r]))) = src[r];
                     }
                 } else if constexpr (Traits::kIsString && !Traits::kNullable) {
                     if (!c.is_large_offset) [[likely]] {
                         const auto* __restrict offs = static_cast<const int32_t*>(c.buf1) + c.base_offset;
                         const char* __restrict chars = c.buf2;
                         for (size_t r = 0; r < n; ++r) {
-                            auto refs = reflect::detail::tie_fields<kNumColumns>(rows[r]);
-                            auto& dst = serde::detail::unwrap_all(std::get<I>(refs));
-                            const int32_t s = offs[r], e = offs[r + 1u];
-                            dst = T(chars + s, static_cast<size_t>(e - s));
+                            serde::detail::unwrap_all(std::get<I>(reflect::detail::tie_fields<kNumColumns>(rows[r]))) =
+                                T(chars + offs[r], static_cast<size_t>(offs[r + 1u] - offs[r]));
                         }
-                    } else {
-                        for (size_t r = 0; r < n; ++r) read_cell<I>(r, rows[r]);
+                        return;
                     }
+                    for (size_t r = 0; r < n; ++r) read_cell<I>(r, rows[r]);
                 } else {
-                    (void)has_nulls;
                     for (size_t r = 0; r < n; ++r) read_cell<I>(r, rows[r]);
                 }
             };
@@ -382,62 +336,6 @@ public:
         }(std::make_index_sequence<kNumColumns>{});
     }
 
-private:
-
-    template <size_t I>
-    FLEXSER_AINLINE void read_cell(size_t r, StructT& target) const {
-        using RawF = std::tuple_element_t<I, TupleT>;
-        using Traits = detail::FieldTraits<RawF>;
-        using T = typename Traits::T;
-        auto refs = reflect::detail::tie_fields<kNumColumns>(target);
-        auto& field = serde::detail::unwrap_all(std::get<I>(refs));
-        const BoundCol& c = cols_[I];
-        const size_t idx = c.base_offset + r;
-
-        if constexpr (Traits::kNullable) {
-            if (is_null<I>(r)) { field.reset(); return; }
-            if constexpr (Traits::kIsBool) field = detail::get_bit(static_cast<const uint8_t*>(c.buf1), idx);
-            else if constexpr (Traits::kIsPodNum) field = static_cast<const T*>(c.buf1)[idx];
-            else if constexpr (Traits::kIsString) field = T(string_at<I>(r));
-            else {
-                const std::string_view sv = string_at<I>(r);
-                if constexpr (reflect::is_byte_span_v<T>) {
-                    using E = typename T::element_type;
-                    field = T(reinterpret_cast<E*>(sv.data()), sv.size());
-                } else {
-                    using E = typename T::value_type;
-                    const auto* p = reinterpret_cast<const E*>(sv.data());
-                    field = T(p, p + sv.size());
-                }
-            }
-        } else {
-            if constexpr (Traits::kIsBool) field = detail::get_bit(static_cast<const uint8_t*>(c.buf1), idx);
-            else if constexpr (Traits::kIsPodNum) field = static_cast<const T*>(c.buf1)[idx];
-            else if constexpr (Traits::kIsString) field = T(string_at<I>(r));
-            else {
-                const std::string_view sv = string_at<I>(r);
-                if constexpr (reflect::is_byte_span_v<T>) {
-                    using E = typename T::element_type;
-                    field = T(reinterpret_cast<E*>(sv.data()), sv.size());
-                } else {
-                    using E = typename T::value_type;
-                    const auto* p = reinterpret_cast<const E*>(sv.data());
-                    field = T(p, p + sv.size());
-                }
-            }
-        }
-    }
-
-    void read_row_into(size_t r, StructT& out) const {
-        [&]<size_t... Is>(std::index_sequence<Is...>) {
-            (read_cell<Is>(r, out), ...);
-        }(std::make_index_sequence<kNumColumns>{});
-    }
-
-    std::array<BoundCol, kNumColumns ? kNumColumns : 1> cols_{};
-    size_t length_ = 0;
-public:
-    using BoundColumn = BoundCol;
     void bind_column(size_t i, const BoundCol& bc) noexcept { cols_[i] = bc; }
     void set_length(size_t n) noexcept { length_ = n; }
 
@@ -448,15 +346,9 @@ public:
         using Traits = detail::FieldTraits<std::tuple_element_t<I, TupleT>>;
         bool fmt_ok = (fmt == Traits::format_str());
         bool large_off = false;
-        if constexpr (Traits::kIsString) {
-            if (fmt == "U") { fmt_ok = true; large_off = true; }
-        } else if constexpr (Traits::kIsBytes) {
-            if (fmt == "Z") { fmt_ok = true; large_off = true; }
-        }
-        if (!fmt_ok) {
-            err = Error{ErrorCode::TypeMismatch, diag_col, "Arrow column format string mismatch"};
-            return false;
-        }
+        if constexpr (Traits::kIsString) { if (fmt == "U") { fmt_ok = true; large_off = true; } }
+        else if constexpr (Traits::kIsBytes) { if (fmt == "Z") { fmt_ok = true; large_off = true; } }
+        if (!fmt_ok) { err = Error{ErrorCode::TypeMismatch, diag_col, "Arrow column format string mismatch"}; return false; }
         if (!Traits::kNullable && null_count > 0) {
             err = Error{ErrorCode::TypeMismatch, diag_col, "Arrow column contains nulls for non-optional struct field"};
             return false;
@@ -467,15 +359,44 @@ public:
             return false;
         }
         cols_[I] = BoundCol{
-            static_cast<const uint8_t*>(buffers[0]),
-            null_count,
-            buffers[1],
-            (req_bufs == 3) ? static_cast<const char*>(buffers[2]) : nullptr,
-            col_offset,
-            large_off,
-        };
+            static_cast<const uint8_t*>(buffers[0]), null_count, buffers[1],
+            (req_bufs == 3) ? static_cast<const char*>(buffers[2]) : nullptr, col_offset, large_off};
         return true;
     }
+
+private:
+    template <size_t I>
+    FLEXSER_AINLINE void read_cell(size_t r, StructT& target) const {
+        using Traits = detail::FieldTraits<std::tuple_element_t<I, TupleT>>;
+        using T = typename Traits::T;
+        auto& field = serde::detail::unwrap_all(std::get<I>(reflect::detail::tie_fields<kNumColumns>(target)));
+        const BoundCol& c = cols_[I];
+        const size_t idx = c.base_offset + r;
+        auto assign_val = [&](auto& dst) {
+            if constexpr (Traits::kIsBool) dst = detail::get_bit(static_cast<const uint8_t*>(c.buf1), idx);
+            else if constexpr (Traits::kIsPodNum) dst = static_cast<const T*>(c.buf1)[idx];
+            else if constexpr (Traits::kIsString) dst = T(string_at<I>(r));
+            else if constexpr (reflect::is_byte_span_v<T>) {
+                const auto sv = string_at<I>(r);
+                dst = T(reinterpret_cast<typename T::element_type*>(sv.data()), sv.size());
+            } else {
+                const auto sv = string_at<I>(r);
+                const auto* p = reinterpret_cast<const typename T::value_type*>(sv.data());
+                dst = T(p, p + sv.size());
+            }
+        };
+        if constexpr (Traits::kNullable) {
+            if (is_null<I>(r)) { field.reset(); return; }
+            T tmp{};
+            assign_val(tmp);
+            field = std::move(tmp);
+        } else {
+            assign_val(field);
+        }
+    }
+
+    std::array<BoundCol, kNumColumns ? kNumColumns : 1> cols_{};
+    size_t length_ = 0;
 };
 
 } // namespace flexser::core::columnar

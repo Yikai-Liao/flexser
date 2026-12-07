@@ -3,18 +3,12 @@
 
 // ============================================================================
 // core/tape.hpp — Single Authoritative 16-Byte Flat Tape (`TapeNode`)
-// ----------------------------------------------------------------------------
-// Packs 26 lossless semantic `NodeKind`s (`kKindMask = 0x1F`, 5 bits), 3 arena/
-// boolean flags (`0x20`, `0x40`, `0x80`), 10-bit fast key length (`<= 1022B`),
-// and 14-bit fast value length (`<= 16382B`) into `meta` while preserving
-// `sizeof(TapeNode) == 16` and 2-instruction bitmask container classification.
 // ============================================================================
 
 #include "arena.hpp"
 #include "macros.hpp"
 #include "result.hpp"
 
-#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <string_view>
@@ -23,7 +17,6 @@ namespace flexser {
 
 enum class Format : uint8_t {
     Auto = 0,
-    // Foundational 9 formats
     Xml,
     Json,
     Toml,
@@ -33,28 +26,12 @@ enum class Format : uint8_t {
     Bencode,
     MsgPack,
     Arrow,
-    // Batch 1 (#1..#10: 9 -> 19)
     Properties,
     GitConfig,
     Deb822,
     Csv,
     Json5,
     Hjson,
-    Kdl,
-    Ron,
-    Cbor,
-    Midi,
-    // Batch 2 (#11..#20: 19 -> 29)
-    Ubjson,
-    Systemd,
-    Nginx,
-    Edn,
-    Hocon,
-    Hcl,
-    Bson,
-    BPlist,
-    Ion,
-    Resp3,
 };
 
 enum class NodeKind : uint8_t {
@@ -74,17 +51,7 @@ enum class NodeKind : uint8_t {
     Time = 13,
     LocalDateTime = 14,
     OffsetDateTime = 15,
-    // Unified Lossless Semantic Extensions (16..25)
-    Bytes = 16,       // Raw binary byte string (distinct from UTF-8 String)
-    Decimal = 17,     // Exact base-10 decimal / arbitrary-precision BigNumber
-    Symbol = 18,      // Unquoted algebraic symbol / identifier / unit enum variant
-    Keyword = 19,     // Interned/prefixed keyword (e.g. `:kw`)
-    Set = 20,         // Container: unordered mathematical set
-    Tuple = 21,       // Container: positional tuple / S-expression list
-    Tagged = 22,      // Container: Child 0 = Symbol(tag), Child 1 = payload (optional)
-    RecordNode = 23,  // Container: `name()` + unnamed `arg(i)` + named `prop(k)` + `\0block`
-    Ref = 24,         // Leaf: `val_or_end` = target node index in `Document` (DAG ref)
-    Undefined = 25,   // Distinct `undefined` singleton (CBOR 0xf7, BSON 0x06)
+    Bytes = 16,
 };
 
 struct OverflowSpan {
@@ -95,6 +62,7 @@ struct OverflowSpan {
 
 class Document;
 class TapeBuilder;
+class DocumentStorage;
 
 struct alignas(16) TapeNode {
     uint32_t key_or_len;
@@ -102,7 +70,7 @@ struct alignas(16) TapeNode {
     uint32_t val_or_end;
     uint32_t parent;
 
-    static constexpr uint32_t kNullIdx    = 0xFFFFFFFFu;
+    static constexpr uint32_t kNullIdx     = 0xFFFFFFFFu;
     static constexpr uint32_t kMaxFastKey  = 0x3FEu;
     static constexpr uint32_t kMaxFastVal  = 0x3FFEu;
     static constexpr uint32_t kKeySentinel = 0x3FFu;
@@ -111,11 +79,7 @@ struct alignas(16) TapeNode {
     static constexpr uint32_t kContainerKindMask =
         (1u << static_cast<uint32_t>(NodeKind::Object)) |
         (1u << static_cast<uint32_t>(NodeKind::Array)) |
-        (1u << static_cast<uint32_t>(NodeKind::Element)) |
-        (1u << static_cast<uint32_t>(NodeKind::Set)) |
-        (1u << static_cast<uint32_t>(NodeKind::Tuple)) |
-        (1u << static_cast<uint32_t>(NodeKind::Tagged)) |
-        (1u << static_cast<uint32_t>(NodeKind::RecordNode));
+        (1u << static_cast<uint32_t>(NodeKind::Element));
 
     [[nodiscard]] FLEXSER_AINLINE NodeKind kind() const noexcept {
         return static_cast<NodeKind>(meta & kKindMask);
@@ -192,10 +156,6 @@ private:
 static_assert(sizeof(TapeNode) == 16, "TapeNode must be strictly 16 bytes");
 
 namespace detail {
-
-// Canonical internal key isolating `RecordNode` child blocks from named properties.
-inline constexpr char kRecordBlockKeyChars[6] = {'\0', 'b', 'l', 'o', 'c', 'k'};
-inline constexpr std::string_view kRecordBlockKey(kRecordBlockKeyChars, 6u);
 
 struct ArenaAttrRecord {
     std::string_view name;

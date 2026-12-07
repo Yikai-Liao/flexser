@@ -23,9 +23,7 @@
 // ============================================================================
 namespace flexser::simd {
 
-const char* target_name() noexcept {
-    return hwy_detail::target_name_impl();
-}
+const char* target_name() noexcept { return hwy_detail::target_name_impl(); }
 
 HWY_BEFORE_NAMESPACE();
 
@@ -100,10 +98,6 @@ HWY_ATTR size_t find_byte4(
     return len;
 }
 
-HWY_ATTR size_t ident_prefix(std::string_view text) noexcept {
-    return hwy_detail::ascii_prefix<is_ident_char>(text);
-}
-
 HWY_ATTR size_t scan_escaped_copy_wide(const char* buf, size_t len, char* out) noexcept {
     return hwy_detail::scan_escaped_prefix<true, 0x20u, uint8_t('"'), uint8_t('\\')>(buf, len, out);
 }
@@ -132,32 +126,20 @@ constexpr auto kUtf8Dfa = []() constexpr {
         uint64_t row = 0;
         for (uint32_t s = 0; s <= 48; s += 6) row |= (uint64_t{kError} << s);
         tbl[b] = row;
-
-        if (b <= 0x7Fu) {
-            set_tr(b, 0, 0);
-        } else if (b >= 0x80u && b <= 0xBFu) {
-            set_tr(b, 12, 0);
-            set_tr(b, 18, 12);
-            set_tr(b, 24, 18);
+        if (b <= 0x7Fu) set_tr(b, 0, 0);
+        else if (b >= 0x80u && b <= 0xBFu) {
+            set_tr(b, 12, 0); set_tr(b, 18, 12); set_tr(b, 24, 18);
             if (b >= 0xA0u) set_tr(b, 30, 12);
             if (b <= 0x9Fu) set_tr(b, 36, 12);
             if (b >= 0x90u) set_tr(b, 42, 18);
             if (b <= 0x8Fu) set_tr(b, 48, 18);
-        } else if (b >= 0xC2u && b <= 0xDFu) {
-            set_tr(b, 0, 12);
-        } else if (b == 0xE0u) {
-            set_tr(b, 0, 30);
-        } else if ((b >= 0xE1u && b <= 0xECu) || (b >= 0xEEu && b <= 0xEFu)) {
-            set_tr(b, 0, 18);
-        } else if (b == 0xEDu) {
-            set_tr(b, 0, 36);
-        } else if (b == 0xF0u) {
-            set_tr(b, 0, 42);
-        } else if (b >= 0xF1u && b <= 0xF3u) {
-            set_tr(b, 0, 24);
-        } else if (b == 0xF4u) {
-            set_tr(b, 0, 48);
-        }
+        } else if (b >= 0xC2u && b <= 0xDFu) set_tr(b, 0, 12);
+        else if (b == 0xE0u) set_tr(b, 0, 30);
+        else if ((b >= 0xE1u && b <= 0xECu) || (b >= 0xEEu && b <= 0xEFu)) set_tr(b, 0, 18);
+        else if (b == 0xEDu) set_tr(b, 0, 36);
+        else if (b == 0xF0u) set_tr(b, 0, 42);
+        else if (b >= 0xF1u && b <= 0xF3u) set_tr(b, 0, 24);
+        else if (b == 0xF4u) set_tr(b, 0, 48);
     }
     return tbl;
 }();
@@ -166,102 +148,65 @@ constexpr auto kUtf8Dfa = []() constexpr {
     return static_cast<uint32_t>((kUtf8Dfa[b] >> s) & 0x3Fu);
 }
 
-[[nodiscard]] FLEXSER_AINLINE size_t ascii_block_prefix(const uint8_t* buf, size_t len) noexcept {
-    constexpr uint64_t high_bits = 0x8080808080808080ULL;
-    size_t i = 0;
-    for (; len - i >= 8; i += 8) {
-        const auto word = flexser::detail::load_u64_le(buf + i);
-        if ((word & high_bits) != 0) break;
-    }
-    return i;
-}
-
-HWY_BEFORE_NAMESPACE();
-
-[[nodiscard]] HWY_ATTR size_t valid_up_to_simd(const uint8_t* buf, size_t len) noexcept {
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    constexpr uint64_t kHi = 0x8080808080808080ULL;
-    size_t i = 0;
+alignas(16) inline constexpr uint8_t kUtf8T1Hi[16] = {
+    0x02,0x02,0x02,0x02, 0x02,0x02,0x02,0x02, 0x80,0x80,0x80,0x80, 0x21,0x01,0x15,0x49
+};
+alignas(16) inline constexpr uint8_t kUtf8T1Lo[16] = {
+    0xE7,0xA3,0x83,0x83, 0x8B,0xCB,0xCB,0xCB, 0xCB,0xCB,0xCB,0xCB, 0xCB,0xDB,0xCB,0xCB
+};
+alignas(16) inline constexpr uint8_t kUtf8T2Hi[16] = {
+    0x01,0x01,0x01,0x01, 0x01,0x01,0x01,0x01, 0xE6,0xAE,0xBA,0xBA, 0x01,0x01,0x01,0x01
+};
 
-    // Stage 1: Pure-ASCII 64-byte NEON prefix fast-forward (110+ GB/s on ASCII payloads)
+[[nodiscard]] FLEXSER_AINLINE uint8x16_t neon_utf8_err16(
+    uint8x16_t p3, uint8x16_t p2, uint8x16_t p1, uint8x16_t cur,
+    uint8x16_t t1_hi, uint8x16_t t1_lo, uint8x16_t t2_hi) noexcept {
+    const uint8x16_t sc = vandq_u8(
+        vandq_u8(vqtbl1q_u8(t1_hi, vshrq_n_u8(p1, 4)),
+                 vqtbl1q_u8(t1_lo, vandq_u8(p1, vdupq_n_u8(0x0Fu)))),
+        vqtbl1q_u8(t2_hi, vshrq_n_u8(cur, 4)));
+    const uint8x16_t m23 = vandq_u8(
+        vorrq_u8(vcgtq_u8(p2, vdupq_n_u8(0xDFu)), vcgtq_u8(p3, vdupq_n_u8(0xEFu))),
+        vdupq_n_u8(0x80u));
+    return veorq_u8(sc, m23);
+}
+#endif
+
+[[nodiscard]] size_t valid_up_to_simd(const uint8_t* buf, size_t len) noexcept {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    size_t i = 0;
     while (len - i >= 64u) {
-        const uint8x16_t v0 = vld1q_u8(buf + i + 0);
-        const uint8x16_t v1 = vld1q_u8(buf + i + 16);
-        const uint8x16_t v2 = vld1q_u8(buf + i + 32);
-        const uint8x16_t v3 = vld1q_u8(buf + i + 48);
+        const uint8x16_t v0 = vld1q_u8(buf + i + 0),  v1 = vld1q_u8(buf + i + 16);
+        const uint8x16_t v2 = vld1q_u8(buf + i + 32), v3 = vld1q_u8(buf + i + 48);
         if (vmaxvq_u8(vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3))) >= 0x80u) break;
         i += 64u;
     }
-    if (len - i < 32u) {
-        return i + valid_up_to_scalar(buf + i, len - i);
-    }
+    if (len - i < 32u) return i + valid_up_to_scalar(buf + i, len - i);
 
-    alignas(16) static constexpr uint8_t kT1Hi[16] = {
-        0x02,0x02,0x02,0x02, 0x02,0x02,0x02,0x02, 0x80,0x80,0x80,0x80, 0x21,0x01,0x15,0x49
-    };
-    alignas(16) static constexpr uint8_t kT1Lo[16] = {
-        0xE7,0xA3,0x83,0x83, 0x8B,0xCB,0xCB,0xCB, 0xCB,0xCB,0xCB,0xCB, 0xCB,0xDB,0xCB,0xCB
-    };
-    alignas(16) static constexpr uint8_t kT2Hi[16] = {
-        0x01,0x01,0x01,0x01, 0x01,0x01,0x01,0x01, 0xE6,0xAE,0xBA,0xBA, 0x01,0x01,0x01,0x01
-    };
-    const uint8x16_t t1_hi = vld1q_u8(kT1Hi);
-    const uint8x16_t t1_lo = vld1q_u8(kT1Lo);
-    const uint8x16_t t2_hi = vld1q_u8(kT2Hi);
-    const uint8x16_t v_0f  = vdupq_n_u8(0x0Fu);
-    const uint8x16_t v_80  = vdupq_n_u8(0x80u);
-    const uint8x16_t v_df  = vdupq_n_u8(0xDFu);
-    const uint8x16_t v_ef  = vdupq_n_u8(0xEFu);
-
+    const uint8x16_t t1_hi = vld1q_u8(kUtf8T1Hi), t1_lo = vld1q_u8(kUtf8T1Lo), t2_hi = vld1q_u8(kUtf8T2Hi);
     const size_t simd_start = i;
-    uint8x16_t err0 = vdupq_n_u8(0u);
-    uint8x16_t err1 = vdupq_n_u8(0u);
-    uint64_t prev_tail = (i >= 8u) ? flexser::detail::load_u64_le(buf + i - 8u) : 0ULL;
-
+    uint8x16_t err0 = vdupq_n_u8(0u), err1 = vdupq_n_u8(0u);
     if (i < 3u) {
-        const uint8x16_t zero = vdupq_n_u8(0u);
-        const uint8x16_t c0 = vld1q_u8(buf + i);
-        const uint8x16_t p1 = vextq_u8(zero, c0, 15);
-        const uint8x16_t p2 = vextq_u8(zero, c0, 14);
-        const uint8x16_t p3 = vextq_u8(zero, c0, 13);
-        const uint8x16_t sc = vandq_u8(
-            vandq_u8(vqtbl1q_u8(t1_hi, vshrq_n_u8(p1, 4)),
-                     vqtbl1q_u8(t1_lo, vandq_u8(p1, v_0f))),
-            vqtbl1q_u8(t2_hi, vshrq_n_u8(c0, 4)));
-        const uint8x16_t m23 = vandq_u8(vorrq_u8(vcgtq_u8(p2, v_df), vcgtq_u8(p3, v_ef)), v_80);
-        err0 = veorq_u8(sc, m23);
-        prev_tail = flexser::detail::load_u64_le(buf + i + 8u);
+        const uint8x16_t z = vdupq_n_u8(0u), c0 = vld1q_u8(buf + i);
+        err0 = neon_utf8_err16(vextq_u8(z, c0, 13), vextq_u8(z, c0, 14), vextq_u8(z, c0, 15), c0, t1_hi, t1_lo, t2_hi);
         i += 16u;
     }
-
-    auto check16_mem = [&](const uint8_t* ptr) __attribute__((always_inline)) -> uint8x16_t {
-        const uint8x16_t cur_v = vld1q_u8(ptr);
-        const uint8x16_t p1    = vld1q_u8(ptr - 1);
-        const uint8x16_t p2    = vld1q_u8(ptr - 2);
-        const uint8x16_t p3    = vld1q_u8(ptr - 3);
-        const uint8x16_t sc = vandq_u8(
-            vandq_u8(vqtbl1q_u8(t1_hi, vshrq_n_u8(p1, 4)),
-                     vqtbl1q_u8(t1_lo, vandq_u8(p1, v_0f))),
-            vqtbl1q_u8(t2_hi, vshrq_n_u8(cur_v, 4)));
-        const uint8x16_t m23 = vandq_u8(vorrq_u8(vcgtq_u8(p2, v_df), vcgtq_u8(p3, v_ef)), v_80);
-        return veorq_u8(sc, m23);
+    auto check16 = [&](const uint8_t* ptr) __attribute__((always_inline)) {
+        return neon_utf8_err16(vld1q_u8(ptr - 3), vld1q_u8(ptr - 2), vld1q_u8(ptr - 1), vld1q_u8(ptr), t1_hi, t1_lo, t2_hi);
     };
-
-    (void)kHi; (void)prev_tail;
-    uint8x16_t err2 = vdupq_n_u8(0u);
-    uint8x16_t err3 = vdupq_n_u8(0u);
-    // Stage 2: Branchless 64B unrolled Zero-EXT NEON vqtbl1q_u8 (zero mispredicts!)
+    uint8x16_t err2 = vdupq_n_u8(0u), err3 = vdupq_n_u8(0u);
     while (len - i >= 64u) {
-        err0 = vorrq_u8(err0, check16_mem(buf + i + 0));
-        err1 = vorrq_u8(err1, check16_mem(buf + i + 16));
-        err2 = vorrq_u8(err2, check16_mem(buf + i + 32));
-        err3 = vorrq_u8(err3, check16_mem(buf + i + 48));
+        err0 = vorrq_u8(err0, check16(buf + i + 0));
+        err1 = vorrq_u8(err1, check16(buf + i + 16));
+        err2 = vorrq_u8(err2, check16(buf + i + 32));
+        err3 = vorrq_u8(err3, check16(buf + i + 48));
         i += 64u;
     }
     err0 = vorrq_u8(err0, err2);
     err1 = vorrq_u8(err1, err3);
     while (len - i >= 16u) {
-        err0 = vorrq_u8(err0, check16_mem(buf + i));
+        err0 = vorrq_u8(err0, check16(buf + i));
         i += 16u;
     }
     if (vmaxvq_u8(vorrq_u8(err0, err1)) != 0u) [[unlikely]] {
@@ -278,14 +223,11 @@ HWY_BEFORE_NAMESPACE();
 #endif
 }
 
-HWY_AFTER_NAMESPACE();
-
 } // namespace
 
 size_t valid_up_to_scalar(const uint8_t* buf, size_t len) noexcept {
     uint32_t s = kAccept;
-    size_t last_accept = 0;
-    size_t i = 0;
+    size_t last_accept = 0, i = 0;
     while (i < len) {
         if (s == kAccept && len - i >= 8u &&
             (flexser::detail::load_u64_le(buf + i) & 0x8080808080808080ULL) == 0ULL) {
@@ -308,54 +250,22 @@ bool is_valid_l1_fast(const char* s, size_t len) noexcept {
     if (len >= 2u && buf[len - 2u] >= 0xE0u) [[unlikely]] return false;
     if (len >= 3u && buf[len - 3u] >= 0xF0u) [[unlikely]] return false;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    alignas(16) static constexpr uint8_t kT1Hi[16] = {
-        0x02,0x02,0x02,0x02, 0x02,0x02,0x02,0x02, 0x80,0x80,0x80,0x80, 0x21,0x01,0x15,0x49
-    };
-    alignas(16) static constexpr uint8_t kT1Lo[16] = {
-        0xE7,0xA3,0x83,0x83, 0x8B,0xCB,0xCB,0xCB, 0xCB,0xCB,0xCB,0xCB, 0xCB,0xDB,0xCB,0xCB
-    };
-    alignas(16) static constexpr uint8_t kT2Hi[16] = {
-        0x01,0x01,0x01,0x01, 0x01,0x01,0x01,0x01, 0xE6,0xAE,0xBA,0xBA, 0x01,0x01,0x01,0x01
-    };
-    const uint8x16_t t1_hi = vld1q_u8(kT1Hi);
-    const uint8x16_t t1_lo = vld1q_u8(kT1Lo);
-    const uint8x16_t t2_hi = vld1q_u8(kT2Hi);
-    const uint8x16_t v_0f  = vdupq_n_u8(0x0Fu);
-    const uint8x16_t v_80  = vdupq_n_u8(0x80u);
-    const uint8x16_t v_df  = vdupq_n_u8(0xDFu);
-    const uint8x16_t v_ef  = vdupq_n_u8(0xEFu);
-
-    uint8x16_t prev = vdupq_n_u8(0u);
-    uint8x16_t err  = vdupq_n_u8(0u);
+    const uint8x16_t t1_hi = vld1q_u8(kUtf8T1Hi), t1_lo = vld1q_u8(kUtf8T1Lo), t2_hi = vld1q_u8(kUtf8T2Hi);
+    uint8x16_t prev = vdupq_n_u8(0u), err = vdupq_n_u8(0u);
     size_t i = 0u;
     while (i + 16u <= len) {
         const uint8x16_t cur = vld1q_u8(buf + i);
-        const uint8x16_t p1  = vextq_u8(prev, cur, 15);
-        const uint8x16_t p2  = vextq_u8(prev, cur, 14);
-        const uint8x16_t p3  = vextq_u8(prev, cur, 13);
-        const uint8x16_t sc  = vandq_u8(
-            vandq_u8(vqtbl1q_u8(t1_hi, vshrq_n_u8(p1, 4)),
-                     vqtbl1q_u8(t1_lo, vandq_u8(p1, v_0f))),
-            vqtbl1q_u8(t2_hi, vshrq_n_u8(cur, 4)));
-        const uint8x16_t m23 = vandq_u8(vorrq_u8(vcgtq_u8(p2, v_df), vcgtq_u8(p3, v_ef)), v_80);
-        err = vorrq_u8(err, veorq_u8(sc, m23));
+        err = vorrq_u8(err, neon_utf8_err16(
+            vextq_u8(prev, cur, 13), vextq_u8(prev, cur, 14), vextq_u8(prev, cur, 15), cur, t1_hi, t1_lo, t2_hi));
         prev = cur;
         i += 16u;
     }
-    const size_t rem = len - i;
-    if (rem > 0u) {
+    if (len > i) {
         alignas(16) uint8_t tail[16]{};
-        std::memcpy(tail, buf + i, rem);
+        std::memcpy(tail, buf + i, len - i);
         const uint8x16_t cur = vld1q_u8(tail);
-        const uint8x16_t p1  = vextq_u8(prev, cur, 15);
-        const uint8x16_t p2  = vextq_u8(prev, cur, 14);
-        const uint8x16_t p3  = vextq_u8(prev, cur, 13);
-        const uint8x16_t sc  = vandq_u8(
-            vandq_u8(vqtbl1q_u8(t1_hi, vshrq_n_u8(p1, 4)),
-                     vqtbl1q_u8(t1_lo, vandq_u8(p1, v_0f))),
-            vqtbl1q_u8(t2_hi, vshrq_n_u8(cur, 4)));
-        const uint8x16_t m23 = vandq_u8(vorrq_u8(vcgtq_u8(p2, v_df), vcgtq_u8(p3, v_ef)), v_80);
-        err = vorrq_u8(err, veorq_u8(sc, m23));
+        err = vorrq_u8(err, neon_utf8_err16(
+            vextq_u8(prev, cur, 13), vextq_u8(prev, cur, 14), vextq_u8(prev, cur, 15), cur, t1_hi, t1_lo, t2_hi));
     }
     return vmaxvq_u8(err) == 0u;
 #else
@@ -365,15 +275,13 @@ bool is_valid_l1_fast(const char* s, size_t len) noexcept {
 
 size_t valid_up_to(std::string_view sv) noexcept {
     const auto* p = reinterpret_cast<const uint8_t*>(sv.data());
-    const size_t n = sv.size();
-    if (n < 64u) return valid_up_to_scalar(p, n);
-    return valid_up_to_simd(p, n);
+    return sv.size() < 64u ? valid_up_to_scalar(p, sv.size()) : valid_up_to_simd(p, sv.size());
 }
 
 } // namespace flexser::utf8
 
 // ============================================================================
-// 3. Escape Decoding (`flexser::escape`)
+// 3. Escape Decoding (`flexser::escape`) & Numerics (`flexser::num`)
 // ============================================================================
 namespace flexser::escape {
 namespace detail {
@@ -385,9 +293,7 @@ bool decode_u16_escape(const char* src, size_t len, size_t& i, char*& out) noexc
     if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
         uint32_t u2 = 0;
         if (i + 6u > len || src[i] != '\\' || src[i + 1u] != 'u' ||
-            !parse_fixed_hex(src + i + 2u, 4u, u2) || u2 < 0xDC00u || u2 > 0xDFFFu) {
-            return false;
-        }
+            !parse_fixed_hex(src + i + 2u, 4u, u2) || u2 < 0xDC00u || u2 > 0xDFFFu) return false;
         i += 6u;
         return append_u32_utf8_checked(out, 0x10000u + (((u1 - 0xD800u) << 10) | (u2 - 0xDC00u)));
     }
@@ -402,34 +308,22 @@ bool unescape_backslash_from(
     for (const char* found = first; found != nullptr;
          found = i == len ? nullptr : static_cast<const char*>(std::memchr(src + i, '\\', len - i))) {
         const size_t bs_pos = static_cast<size_t>(found - src);
-        if (bs_pos > i) {
-            std::memcpy(out, src + i, bs_pos - i);
-            out += (bs_pos - i);
-        }
+        if (bs_pos > i) { std::memcpy(out, src + i, bs_pos - i); out += (bs_pos - i); }
         i = bs_pos + 1u;
         if (i >= len) return false;
         const auto esc = static_cast<uint8_t>(src[i++]);
         const char simple = kStandardBackslashLut[esc];
-        if (simple != 0) {
-            *out++ = simple;
-        } else if (esc == 'u') {
-            if (!decode_u16_escape(src, len, i, out)) return false;
-        } else if (!strict_standard && esc == 'U') {
+        if (simple != 0) *out++ = simple;
+        else if (esc == 'u') { if (!decode_u16_escape(src, len, i, out)) return false; }
+        else if (!strict_standard && esc == 'U') {
             uint32_t cp = 0;
             if (i + 8u > len || !parse_fixed_hex(src + i, 8u, cp) || !append_u32_utf8_checked(out, cp)) return false;
             i += 8u;
-        } else if (!strict_standard && esc == '0') {
-            *out++ = '\0';
-        } else if (!strict_standard) {
-            *out++ = static_cast<char>(esc);
-        } else {
-            return false;
-        }
+        } else if (!strict_standard && esc == '0') *out++ = '\0';
+        else if (!strict_standard) *out++ = static_cast<char>(esc);
+        else return false;
     }
-    if (i < len) {
-        std::memcpy(out, src + i, len - i);
-        out += len - i;
-    }
+    if (i < len) { std::memcpy(out, src + i, len - i); out += len - i; }
     out_len = static_cast<size_t>(out - dst);
     return true;
 }
@@ -454,36 +348,24 @@ bool validate_backslash_escapes(const char* src, size_t len) noexcept {
 
 } // namespace flexser::escape
 
-// ============================================================================
-// 4. Out-of-Line Numerics & 651-Entry Pow5 Table (`flexser::num`)
-// ============================================================================
 namespace flexser::num {
 namespace detail {
 namespace {
 
-struct Pow5Entry {
-    uint64_t hi;
-    int32_t exp2;
-};
-
-constexpr int kMinDecExp = -342;
-constexpr int kMaxDecExp = 308;
+struct Pow5Entry { uint64_t hi; int32_t exp2; };
+constexpr int kMinDecExp = -342, kMaxDecExp = 308;
 constexpr size_t kPow5Count = static_cast<size_t>(kMaxDecExp - kMinDecExp + 1);
 
 constexpr std::array<Pow5Entry, kPow5Count> kPow5Table = []() consteval {
     std::array<Pow5Entry, kPow5Count> tbl{};
     tbl[static_cast<size_t>(0 - kMinDecExp)] = Pow5Entry{uint64_t{1} << 63, 0};
-
     {
         uint64_t w2 = uint64_t{1} << 63, w1 = 0, w0 = 0;
         int32_t e2 = 0;
         for (int q = 1; q <= kMaxDecExp; ++q) {
             const U128 m0 = mul_u64_u64(w0, 5), m1 = mul_u64_u64(w1, 5), m2 = mul_u64_u64(w2, 5);
-            const uint64_t r0 = m0.lo;
-            const uint64_t r1 = m1.lo + m0.hi;
-            const uint64_t c1 = (r1 < m0.hi) ? 1ULL : 0ULL;
-            const uint64_t r2 = m2.lo + m1.hi + c1;
-            const uint64_t c2 = (r2 < m2.lo || (c1 && r2 == m2.lo)) ? 1ULL : 0ULL;
+            const uint64_t r0 = m0.lo, r1 = m1.lo + m0.hi, c1 = (r1 < m0.hi) ? 1ULL : 0ULL;
+            const uint64_t r2 = m2.lo + m1.hi + c1, c2 = (r2 < m2.lo || (c1 && r2 == m2.lo)) ? 1ULL : 0ULL;
             const uint64_t r3 = m2.hi + c2;
             const int shift = 64 - std::countl_zero(r3);
             e2 += shift;
@@ -502,20 +384,19 @@ constexpr std::array<Pow5Entry, kPow5Count> kPow5Table = []() consteval {
             uint32_t limbs[6] = {
                 static_cast<uint32_t>(w2 >> 32), static_cast<uint32_t>(w2),
                 static_cast<uint32_t>(w1 >> 32), static_cast<uint32_t>(w1),
-                static_cast<uint32_t>(w0 >> 32), static_cast<uint32_t>(w0)
-            };
+                static_cast<uint32_t>(w0 >> 32), static_cast<uint32_t>(w0)};
             uint64_t rem = static_cast<uint64_t>(limbs[0]) >> 30;
-            uint32_t q_limbs[6]{};
+            uint32_t ql[6]{};
             for (int k = 0; k < 6; ++k) {
                 const uint32_t next_bits = (k + 1 < 6) ? (limbs[k + 1] >> 30) : 0u;
                 const uint64_t cur64 = (rem << 32) | ((limbs[k] << 2) | next_bits);
-                q_limbs[k] = static_cast<uint32_t>(cur64 / 5ULL);
+                ql[k] = static_cast<uint32_t>(cur64 / 5ULL);
                 rem = cur64 % 5ULL;
             }
             e2 -= 2;
-            w2 = (static_cast<uint64_t>(q_limbs[0]) << 32) | q_limbs[1];
-            w1 = (static_cast<uint64_t>(q_limbs[2]) << 32) | q_limbs[3];
-            w0 = (static_cast<uint64_t>(q_limbs[4]) << 32) | q_limbs[5];
+            w2 = (static_cast<uint64_t>(ql[0]) << 32) | ql[1];
+            w1 = (static_cast<uint64_t>(ql[2]) << 32) | ql[3];
+            w0 = (static_cast<uint64_t>(ql[4]) << 32) | ql[5];
             if ((w2 >> 63) == 0) {
                 e2 -= 1;
                 w2 = (w2 << 1) | (w1 >> 63);
@@ -530,23 +411,6 @@ constexpr std::array<Pow5Entry, kPow5Count> kPow5Table = []() consteval {
     return tbl;
 }();
 
-static_assert(kPow5Table[static_cast<size_t>(-4 - kMinDecExp)].hi == 0xd1b71758e219652cULL);
-static_assert(kPow5Table[static_cast<size_t>(-4 - kMinDecExp)].exp2 == -10);
-static_assert(kPow5Table[static_cast<size_t>(-8 - kMinDecExp)].hi == 0xabcc77118461cefdULL);
-static_assert(kPow5Table[static_cast<size_t>(-8 - kMinDecExp)].exp2 == -19);
-
-[[nodiscard]] bool parse_special_float(std::string_view rem, bool neg, double& out) noexcept {
-    if (rem == "inf" || rem == ".inf" || rem == ".Inf" || rem == ".INF") {
-        out = neg ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
-        return true;
-    }
-    if (rem == "nan" || rem == ".nan" || rem == ".NaN" || rem == ".NAN") {
-        out = std::numeric_limits<double>::quiet_NaN();
-        return true;
-    }
-    return false;
-}
-
 } // namespace
 
 bool eisel_lemire_table_convert(
@@ -555,29 +419,22 @@ bool eisel_lemire_table_convert(
     const int lz = std::countl_zero(mant);
     const auto& p5 = kPow5Table[static_cast<size_t>(exp10 - kMinDecExp)];
     const U128 prod = mul_u64_u64(mant << lz, p5.hi);
-
     const uint32_t top_bit = static_cast<uint32_t>(prod.hi >> 63);
     const uint64_t z_hi = (top_bit == 0u) ? ((prod.hi << 1) | (prod.lo >> 63)) : prod.hi;
     int32_t biased_exp = (exp10 + p5.exp2 - lz + 63 + static_cast<int32_t>(top_bit)) + 1023;
-
     if (biased_exp <= 0 || biased_exp >= 2046) return false;
     const uint64_t low11 = z_hi & 0x7FFULL;
-    if (!truncated) {
-        if ((z_hi & 0x3FFULL) >= 0x3FEULL || (low11 >= 0x3FFULL && low11 <= 0x401ULL)) return false;
-    } else {
-        if ((z_hi & 0x3FFULL) >= 0x3DFULL || (low11 >= 0x3DFULL && low11 <= 0x401ULL)) return false;
-    }
-
+    const uint64_t tol = truncated ? 0x3DFULL : 0x3FEULL;
+    if ((z_hi & 0x3FFULL) >= tol || (low11 >= tol && low11 <= 0x401ULL)) return false;
     uint64_t mant53 = (z_hi >> 11) + ((z_hi >> 10) & 1ULL);
     if (mant53 >= (uint64_t{1} << 53)) {
         mant53 >>= 1;
         if (++biased_exp >= 2047) return false;
     }
-    const uint64_t ieee_bits =
+    out = std::bit_cast<double>(
         (neg ? (uint64_t{1} << 63) : 0ULL) |
         (static_cast<uint64_t>(biased_exp) << 52) |
-        (mant53 & ((uint64_t{1} << 52) - 1u));
-    out = std::bit_cast<double>(ieee_bits);
+        (mant53 & ((uint64_t{1} << 52) - 1u)));
     return true;
 }
 
@@ -625,9 +482,7 @@ bool parse_f64_raw(const char* p, size_t len, double& out) noexcept {
     uint64_t mant = 0;
     int digits = 0;
     int32_t exp10 = 0;
-    bool saw_digit = false;
-    bool truncated = false;
-
+    bool saw_digit = false, truncated = false;
     while (i < len && static_cast<uint8_t>(p[i] - '0') <= 9u) {
         saw_digit = true;
         const uint8_t d = static_cast<uint8_t>(p[i++] - '0');
@@ -637,23 +492,29 @@ bool parse_f64_raw(const char* p, size_t len, double& out) noexcept {
         }
     }
     if (i < len && p[i] == '.') {
-        ++i;
-        const size_t frac_start = i;
+        const size_t frac_start = ++i;
         while (i < len && static_cast<uint8_t>(p[i] - '0') <= 9u) {
             const uint8_t d = static_cast<uint8_t>(p[i++] - '0');
             if (mant != 0 || d != 0) {
                 if (digits < 19) { mant = mant * 10ULL + d; ++digits; --exp10; }
-                else if (d != 0) { truncated = true; }
-            } else {
-                --exp10;
-            }
+                else if (d != 0) truncated = true;
+            } else --exp10;
         }
         if (!saw_digit && i == frac_start) return false;
         saw_digit = true;
     }
     if (!saw_digit) {
         const size_t sign_off = (p[0] == '-' || p[0] == '+') ? 1u : 0u;
-        return detail::parse_special_float(std::string_view(p + sign_off, len - sign_off), neg, out);
+        const std::string_view rem(p + sign_off, len - sign_off);
+        if (rem == "inf" || rem == ".inf" || rem == ".Inf" || rem == ".INF") {
+            out = neg ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
+            return true;
+        }
+        if (rem == "nan" || rem == ".nan" || rem == ".NaN" || rem == ".NAN") {
+            out = std::numeric_limits<double>::quiet_NaN();
+            return true;
+        }
+        return false;
     }
     if (i < len && (p[i] == 'e' || p[i] == 'E')) {
         ++i;
@@ -699,7 +560,7 @@ std::optional<bool> parse_bool(std::string_view sv) noexcept {
 } // namespace flexser::num
 
 // ============================================================================
-// 5. `ByteSink` Cold Paths (`flexser::detail`)
+// 4. `ByteSink`, `PtrVisitSet`, `FastKeyDedupTable` & `CoreStagingTree`
 // ============================================================================
 namespace flexser::detail {
 
@@ -710,10 +571,8 @@ std::string& ByteSink::recycled_buffer() {
 
 void ByteSink::grow(size_t extra) {
     const size_t used = size();
-    size_t next_cap = owned_.size() * 2u;
     const size_t needed = used + extra + kSimdSlack + 64u;
-    if (next_cap < needed) next_cap = needed;
-    owned_.resize(next_cap);
+    owned_.resize(std::max(owned_.size() * 2u, needed));
     sync_ptrs(used);
 }
 
@@ -751,81 +610,44 @@ void ByteSink::put_backslash_escaped(std::string_view sv) {
 
 } // namespace flexser::detail
 
-// ============================================================================
-// 6. `CoreStagingTree` & `FastKeyDedupTable` (`flexser::core`)
-// ============================================================================
 namespace flexser::core {
 
-void FastKeyDedupTable::reset(size_t min_pow2) {
-    const size_t cap = std::bit_ceil(min_pow2 < 64u ? 64u : min_pow2);
-    count_ = 0;
-    if (slots_.size() < cap) {
-        slots_.assign(cap, Slot{});
-        mask_ = cap - 1u;
-        max_load_ = cap >> 1;
-        shift_ = 64u - static_cast<uint32_t>(std::countr_zero(cap));
-        gen_ = 1u;
-        return;
-    }
-    if (++gen_ == 0u) [[unlikely]] {
-        for (auto& s : slots_) s.gen = 0u;
-        gen_ = 1u;
-    }
-}
-
-void FastKeyDedupTable::release_if_huge(size_t max_slots) noexcept {
-    if (slots_.capacity() > max_slots) {
-        std::vector<Slot>().swap(slots_);
-        mask_ = 0;
-        max_load_ = 0;
-        shift_ = 64u;
-        gen_ = 1u;
-        count_ = 0;
+bool FastKeyDedupTable::insert_long_cold(
+    uint32_t scope_id, uint32_t koff, uint32_t klen, bool karena,
+    const char* src_base, const StringArena& arena) {
+    const std::string_view sv((karena ? arena.base() : src_base) + koff, klen);
+    const uint64_t h = GenerationKeyTable::hash_key(scope_id, sv);
+    for (uint64_t q = h;; ++q) {
+        auto [it, inserted] = long_map_.try_emplace(q, LongSpan{scope_id, koff, klen, karena});
+        if (inserted) return true;
+        const LongSpan& e = it->second;
+        if (e.scope_id == scope_id && e.len == klen &&
+            flexser::detail::fast_eq(std::string_view((e.in_arena ? arena.base() : src_base) + e.off, e.len), sv)) {
+            return false;
+        }
     }
 }
 
-void FastKeyDedupTable::grow() {
-    const size_t old_n = slots_.size();
-    const uint32_t old_gen = gen_;
-    std::vector<Slot> old_slots = std::move(slots_);
-    const size_t new_n = old_n * 2u;
-    slots_.assign(new_n, Slot{});
-    mask_ = new_n - 1u;
-    max_load_ = new_n >> 1;
-    shift_ = 64u - static_cast<uint32_t>(std::countr_zero(new_n));
-    gen_ = 1u;
-    count_ = 0;
-    const size_t mask = new_n - 1u;
-    for (size_t i = 0; i < old_n; ++i) {
-        const Slot& s = old_slots[i];
-        if (s.gen != old_gen) continue;
-        size_t idx = static_cast<size_t>(((s.word ^ (s.word >> 32) ^ s.meta) * 0x9E3779B97F4A7C15ULL) >> shift_);
-        while (slots_[idx].gen == gen_) idx = (idx + 1u) & mask;
-        slots_[idx] = Slot{s.word, gen_, s.meta};
-        ++count_;
+bool FastKeyDedupTable::contains_long_cold(
+    uint32_t scope_id, uint32_t koff, uint32_t klen, bool karena,
+    const char* src_base, const StringArena& arena) const noexcept {
+    if (long_map_.empty()) return false;
+    const std::string_view sv((karena ? arena.base() : src_base) + koff, klen);
+    const uint64_t h = GenerationKeyTable::hash_key(scope_id, sv);
+    for (uint64_t q = h;; ++q) {
+        auto it = long_map_.find(q);
+        if (it == long_map_.end()) return false;
+        const LongSpan& e = it->second;
+        if (e.scope_id == scope_id && e.len == klen &&
+            flexser::detail::fast_eq(std::string_view((e.in_arena ? arena.base() : src_base) + e.off, e.len), sv)) {
+            return true;
+        }
     }
 }
 
-void GenerationKeyTable::reset(size_t min_pow2) {
-    const size_t cap = std::bit_ceil(min_pow2 < 64u ? 64u : min_pow2);
-    count_ = 0;
-    if (slots_.size() < cap) {
-        slots_.assign(cap, Slot{});
-        gen_ = 1u;
-        return;
-    }
-    if (++gen_ == 0u) [[unlikely]] {
-        for (auto& s : slots_) s.gen = 0u;
-        gen_ = 1u;
-    }
-}
-
-void GenerationKeyTable::release_if_huge(size_t max_slots) noexcept {
-    if (slots_.capacity() > max_slots) {
-        std::vector<Slot>().swap(slots_);
-        gen_ = 1u;
-        count_ = 0;
-    }
+MapReuseScratch& MapReuseScratch::tls() noexcept {
+    thread_local MapReuseScratch sc;
+    return sc;
 }
 
 CoreStagingTree::Scratch& CoreStagingTree::tls_scratch() noexcept {
@@ -847,27 +669,21 @@ CoreStagingTree::CoreStagingTree(std::string_view src, StringArena& arena, Scrat
 
 void CoreStagingTree::register_indexed_child(
     uint32_t parent_id, uint32_t child_id, size_t hint_slot, uint64_t hint_hash) {
-    auto key_fn = [this](uint32_t id) { return key_at(id); };
     StagingNode& p = nodes_[parent_id];
     if (p.small_width == kIndexedWidth) {
         const uint64_t h = (hint_slot != kUnprobed) ? hint_hash : GenerationKeyTable::hash_key(parent_id, key_at(child_id));
-        const size_t slot = (hint_slot != kUnprobed) ? hint_slot : keys_.find_slot(parent_id, key_at(child_id), h, key_fn);
-        keys_.insert_at(slot, parent_id, child_id, h, key_fn);
+        keys_.insert_child(parent_id, child_id, h);
         return;
     }
     if (++p.small_width < kIndexedWidth) return;
     for (uint32_t item = p.first; item != 0u; item = nodes_[item].next) {
-        const std::string_view k = key_at(item);
-        const uint64_t h = GenerationKeyTable::hash_key(parent_id, k);
-        const size_t s = keys_.find_slot(parent_id, k, h, key_fn);
-        keys_.insert_at(s, parent_id, item, h, key_fn);
+        keys_.insert_child(parent_id, item, GenerationKeyTable::hash_key(parent_id, key_at(item)));
     }
 }
 
 void CoreStagingTree::emit_tape(TapeBuilder& tape, uint32_t root_id) const {
     TapeNode* out = tape.reserve_raw_batch(nodes_.size() + 2u);
-    TapeNode* const new_base = tape.nodes().data();
-    emit_node_raw(tape, new_base, out, root_id, 0u);
+    emit_node_raw(tape, tape.nodes().data(), out, root_id, 0u);
     tape.commit_raw_batch(out);
     tape.finish();
 }
@@ -891,16 +707,14 @@ void CoreStagingTree::emit_node_raw(
                 emit_node_raw(tape, tape_base, out, c, cur_idx);
             } else {
                 const auto leaf_idx = static_cast<uint32_t>(out - tape_base);
-                uint32_t ck = cn.key_size;
-                uint32_t cv = cn.value_size;
+                uint32_t ck = cn.key_size, cv = cn.value_size;
                 if (ck > TapeNode::kMaxFastKey || cv > TapeNode::kMaxFastVal) [[unlikely]] {
                     if (ck > TapeNode::kMaxFastKey) ck = TapeNode::kKeySentinel;
                     if (cv > TapeNode::kMaxFastVal) cv = TapeNode::kValSentinel;
                     tape.overflows().push_back(OverflowSpan{leaf_idx, cn.key_size, cn.value_size});
                 }
-                const bool bval = (cn.kind == NodeKind::Bool) && cn.value_size > 0u &&
-                                  (val_at(c)[0] == 't' || val_at(c)[0] == 'T' ||
-                                   val_at(c)[0] == '1' || val_at(c)[0] == 'y' || val_at(c)[0] == 'o');
+                const char b0 = (cn.kind == NodeKind::Bool && cn.value_size > 0u) ? val_at(c)[0] : '\0';
+                const bool bval = (b0 == 't' || b0 == 'T' || b0 == '1' || b0 == 'y' || b0 == 'o');
                 *out++ = TapeNode::make_fast_leaf(
                     cn.kind, cur_idx, cn.key, ck, cn.value, cv, bval, cn.key_in_arena(), cn.value_in_arena());
             }
@@ -909,24 +723,45 @@ void CoreStagingTree::emit_node_raw(
     } else {
         uint32_t v_pack = n.value_size;
         if (v_pack > TapeNode::kMaxFastVal) [[unlikely]] {
-            if (k_pack != TapeNode::kKeySentinel) {
-                tape.overflows().push_back(OverflowSpan{cur_idx, n.key_size, n.value_size});
-            }
+            if (k_pack != TapeNode::kKeySentinel) tape.overflows().push_back(OverflowSpan{cur_idx, n.key_size, n.value_size});
             v_pack = TapeNode::kValSentinel;
         }
-        const bool bval = (n.kind == NodeKind::Bool) && n.value_size > 0u &&
-                          (val_at(id)[0] == 't' || val_at(id)[0] == 'T');
+        const char b0 = (n.kind == NodeKind::Bool && n.value_size > 0u) ? val_at(id)[0] : '\0';
         *out++ = TapeNode::make_fast_leaf(
-            n.kind, parent_tape_idx, n.key, k_pack, n.value, v_pack, bval, n.key_in_arena(), n.value_in_arena());
+            n.kind, parent_tape_idx, n.key, k_pack, n.value, v_pack, (b0 == 't' || b0 == 'T'),
+            n.key_in_arena(), n.value_in_arena());
     }
 }
 
 } // namespace flexser::core
 
 // ============================================================================
-// 7. Parameterized Quoted-String Highway Kernels (`flexser::dsl::detail`)
+// 5. Unified 64B SIMD + SWAR Quoted-String Scanner & Unescaper (`flexser::dsl`)
 // ============================================================================
 namespace flexser::dsl::detail {
+
+namespace {
+[[nodiscard]] FLEXSER_NOINLINE_COLD size_t find_raw_utf8_err_offset(
+    const char* start, const char* quote_end, uint8_t esc_flags, const char* base) noexcept {
+    const char* q = start;
+    while (q < quote_end) {
+        const char* seg = q;
+        while (q < quote_end && *q != '\\') ++q;
+        if (q > seg) {
+            const size_t slen = static_cast<size_t>(q - seg);
+            const size_t ok = utf8::valid_up_to(std::string_view(seg, slen));
+            if (ok != slen) return static_cast<size_t>((seg + ok) - base);
+        }
+        if (q < quote_end && *q == '\\') {
+            ++q;
+            char dummy[4];
+            char* dp = dummy;
+            (void)escape::decode_backslash_step(q, quote_end, esc_flags, dp);
+        }
+    }
+    return static_cast<size_t>(start - base);
+}
+} // namespace
 
 HWY_BEFORE_NAMESPACE();
 
@@ -936,7 +771,8 @@ HWY_ATTR ErrorCode scan_or_unescape_quoted_wide(
     bool validate_utf8, bool prefix_has_hi, bool need_output,
     StringArena* opt_arena, std::string* opt_target_str, uint32_t& out_arena_off,
     const char*& out_data, size_t& out_len, bool& out_escaped,
-    const char*& out_after_quote, size_t& out_err_off, const char* base) noexcept {
+    const char*& out_after_quote, size_t& out_err_off, const char* base,
+    bool prefix_already_in_target) noexcept {
     const char* p = cur;
     bool saw_hi = prefix_has_hi;
     const uint8_t qbyte = static_cast<uint8_t>(quote_char);
@@ -947,26 +783,19 @@ HWY_ATTR ErrorCode scan_or_unescape_quoted_wide(
             namespace hn = hwy::HWY_NAMESPACE;
             const hn::CappedTag<uint8_t, 16> d16;
             const size_t N16 = hn::Lanes(d16);
-            const auto v_q16  = hn::Set(d16, qbyte);
-            const auto v_bs16 = hn::Set(d16, uint8_t('\\'));
-            const auto v_20_16 = hn::Set(d16, 0x20u);
-            const auto v_80_16 = hn::Set(d16, 0x80u);
+            const auto v_q16 = hn::Set(d16, qbyte), v_bs16 = hn::Set(d16, uint8_t('\\'));
+            const auto v_20_16 = hn::Set(d16, 0x20u), v_80_16 = hn::Set(d16, 0x80u);
             for (int step16 = 0; step16 < 2 && static_cast<size_t>(end - p) >= N16; ++step16) {
                 const auto v = hn::LoadU(d16, reinterpret_cast<const uint8_t*>(p));
                 if (!hn::AllTrue(d16, hn::Lt(v, v_80_16))) saw_hi = true;
                 const auto m = hn::Or(hn::Or(hn::Eq(v, v_q16), hn::Eq(v, v_bs16)), hn::Lt(v, v_20_16));
-                if (!hn::AllFalse(d16, m)) {
-                    p += static_cast<size_t>(hn::FindKnownFirstTrue(d16, m));
-                    goto at_stop;
-                }
+                if (!hn::AllFalse(d16, m)) { p += static_cast<size_t>(hn::FindKnownFirstTrue(d16, m)); goto at_stop; }
                 p += N16;
             }
             const hn::CappedTag<uint8_t, 64> d64;
             const size_t N64 = hn::Lanes(d64);
-            const auto v_q  = hn::Set(d64, qbyte);
-            const auto v_bs = hn::Set(d64, uint8_t('\\'));
-            const auto v_20 = hn::Set(d64, 0x20u);
-            auto v_any_hi   = hn::Zero(d64);
+            const auto v_q = hn::Set(d64, qbyte), v_bs = hn::Set(d64, uint8_t('\\')), v_20 = hn::Set(d64, 0x20u);
+            auto v_any_hi = hn::Zero(d64);
             while (static_cast<size_t>(end - p) >= N64) {
                 const auto v = hn::LoadU(d64, reinterpret_cast<const uint8_t*>(p));
                 v_any_hi = hn::Or(v_any_hi, v);
@@ -989,18 +818,11 @@ HWY_ATTR ErrorCode scan_or_unescape_quoted_wide(
             out_err_off = static_cast<size_t>(end - base);
             return ErrorCode::UnclosedQuote;
         }
-
     at_stop:
-        if (p >= end) [[unlikely]] {
-            out_err_off = static_cast<size_t>(end - base);
-            return ErrorCode::UnclosedQuote;
-        }
+        if (p >= end) [[unlikely]] { out_err_off = static_cast<size_t>(end - base); return ErrorCode::UnclosedQuote; }
         const uint8_t stop_b = static_cast<uint8_t>(*p);
         if (stop_b < 0x20u) [[unlikely]] {
-            if (escape::is_allowed_raw_ctrl(stop_b, esc_flags)) {
-                ++p;
-                continue;
-            }
+            if (escape::is_allowed_raw_ctrl(stop_b, esc_flags)) { ++p; continue; }
             out_err_off = static_cast<size_t>(p - base);
             return ErrorCode::InvalidSyntax;
         }
@@ -1012,11 +834,14 @@ HWY_ATTR ErrorCode scan_or_unescape_quoted_wide(
         const size_t slen = static_cast<size_t>(p - start);
         if (validate_utf8 && saw_hi && p > vstart) {
             const size_t vlen = static_cast<size_t>(p - vstart);
-            const size_t ok_len = utf8::valid_up_to(std::string_view(vstart, vlen));
-            if (ok_len != vlen) [[unlikely]] {
-                out_err_off = static_cast<size_t>((vstart + ok_len) - base);
+            if (!utf8::is_valid_l1_fast(vstart, vlen)) [[unlikely]] {
+                out_err_off = static_cast<size_t>((vstart + utf8::valid_up_to(std::string_view(vstart, vlen))) - base);
                 return ErrorCode::InvalidUtf8;
             }
+        }
+        if (need_output && opt_target_str != nullptr) {
+            if (!prefix_already_in_target || slen > 64u) opt_target_str->assign(start, slen);
+            else if (opt_target_str->size() != slen) opt_target_str->resize(slen);
         }
         out_escaped = false;
         out_data = start;
@@ -1026,29 +851,23 @@ HWY_ATTR ErrorCode scan_or_unescape_quoted_wide(
     }
 
     const size_t prefix_len = static_cast<size_t>(p - start);
-    if (validate_utf8 && saw_hi && p > vstart) {
-        const size_t vlen = static_cast<size_t>(p - vstart);
-        const size_t ok_len = utf8::valid_up_to(std::string_view(vstart, vlen));
-        if (ok_len != vlen) [[unlikely]] {
-            out_err_off = static_cast<size_t>((vstart + ok_len) - base);
-            return ErrorCode::InvalidUtf8;
-        }
-    }
-
     char stack_unesc[4096];
     static thread_local std::string tls_unesc;
     char* buf = nullptr;
-    size_t cap = 0;
-    size_t pos = 0;
+    size_t cap = 0, pos = 0;
     const bool using_arena = (need_output && opt_arena != nullptr);
+    const bool using_target_str = (need_output && !using_arena && opt_target_str != nullptr);
     bool using_heap_tls = false;
 
     if (need_output) {
         if (using_arena) {
             const size_t max_rem = static_cast<size_t>(end - start);
-            const size_t init_cap = std::min<size_t>(max_rem + 24u, std::max<size_t>(prefix_len + 256u, 256u));
-            buf = opt_arena->alloc_raw(init_cap, out_arena_off);
-            cap = init_cap;
+            cap = std::min<size_t>(max_rem + 24u, std::max<size_t>(prefix_len + 256u, 256u));
+            buf = opt_arena->alloc_raw(cap, out_arena_off);
+        } else if (using_target_str) {
+            if (opt_target_str->size() < prefix_len + 64u) opt_target_str->resize(prefix_len + 128u);
+            buf = opt_target_str->data();
+            cap = opt_target_str->size();
         } else if (prefix_len + 64u <= sizeof(stack_unesc)) [[likely]] {
             buf = stack_unesc;
             cap = sizeof(stack_unesc);
@@ -1059,8 +878,16 @@ HWY_ATTR ErrorCode scan_or_unescape_quoted_wide(
             cap = tls_unesc.size();
         }
         if (prefix_len > 0u) {
-            std::memcpy(buf, start, prefix_len);
+            if (!(using_target_str && prefix_already_in_target && prefix_len <= 64u)) {
+                std::memcpy(buf, start, prefix_len);
+            }
             pos = prefix_len;
+        }
+    } else if (validate_utf8 && saw_hi && p > vstart) {
+        const size_t vlen = static_cast<size_t>(p - vstart);
+        if (!utf8::is_valid_l1_fast(vstart, vlen)) [[unlikely]] {
+            out_err_off = static_cast<size_t>((vstart + utf8::valid_up_to(std::string_view(vstart, vlen))) - base);
+            return ErrorCode::InvalidUtf8;
         }
     }
 
@@ -1073,6 +900,10 @@ HWY_ATTR ErrorCode scan_or_unescape_quoted_wide(
             out_arena_off = new_off;
             buf = nb;
             cap = next;
+        } else if (using_target_str) {
+            opt_target_str->resize(next);
+            buf = opt_target_str->data();
+            cap = opt_target_str->size();
         } else if (!using_heap_tls) {
             using_heap_tls = true;
             if (tls_unesc.size() < next) tls_unesc.resize(next);
@@ -1086,15 +917,8 @@ HWY_ATTR ErrorCode scan_or_unescape_quoted_wide(
         }
     };
 
-#if HWY_TARGET != HWY_SCALAR
-    namespace hn = hwy::HWY_NAMESPACE;
-    const hn::CappedTag<uint8_t, 16> d16;
-    const size_t N16 = hn::Lanes(d16);
-    const auto v_q16  = hn::Set(d16, qbyte);
-    const auto v_bs16 = hn::Set(d16, uint8_t('\\'));
-    const auto v_20_16 = hn::Set(d16, 0x20u);
-    const auto v_80_16 = hn::Set(d16, 0x80u);
-#endif
+    const bool strict_dq = (quote_char == '"' && esc_flags == escape::kEscapeStrict);
+    const char* const safe16 = (end - start >= 16) ? (end - 16) : start;
 
     for (;;) {
         if (*p == '\\') {
@@ -1112,33 +936,67 @@ HWY_ATTR ErrorCode scan_or_unescape_quoted_wide(
 
         const char* const seg_start = p;
         bool seg_hi = false;
-#if HWY_TARGET != HWY_SCALAR
-        while (static_cast<size_t>(end - p) >= N16) {
-            if (need_output && pos + N16 > cap) [[unlikely]] grow_buf(512u);
-            const auto v = hn::LoadU(d16, reinterpret_cast<const uint8_t*>(p));
-            if (need_output) hn::StoreU(v, d16, reinterpret_cast<uint8_t*>(buf + pos));
-            const auto m = hn::Or(hn::Or(hn::Eq(v, v_q16), hn::Eq(v, v_bs16)), hn::Lt(v, v_20_16));
-            if (hn::AllFalse(d16, m)) {
-                if (!hn::AllTrue(d16, hn::Lt(v, v_80_16))) seg_hi = true;
-                p += N16;
-                pos += N16;
-                continue;
-            }
-            const size_t hit = static_cast<size_t>(hn::FindKnownFirstTrue(d16, m));
-            if (!hn::AllTrue(d16, hn::Lt(v, v_80_16))) {
-                for (size_t k = 0; k < hit; ++k) {
-                    if (static_cast<uint8_t>(p[k]) >= 0x80u) { seg_hi = true; break; }
+        if (strict_dq && need_output) [[likely]] {
+            uint64_t hi_words = 0ULL;
+            while (p <= safe16 && pos + 16u <= cap) {
+                const uint64_t w0 = flexser::detail::load_u64_le(p);
+                const uint64_t w1 = flexser::detail::load_u64_le(p + 8u);
+                std::memcpy(buf + pos, &w0, 8u);
+                std::memcpy(buf + pos + 8u, &w1, 8u);
+                const uint64_t m0 = simd::quote_bs_ctrl_mask_u64<'"'>(w0);
+                if (m0 != 0ULL) {
+                    const size_t hit = static_cast<size_t>(std::countr_zero(m0) >> 3);
+                    if (hit > 0u) hi_words |= (w0 << ((8u - hit) * 8u));
+                    p += hit; pos += hit;
+                    if ((hi_words & 0x8080808080808080ULL) != 0ULL) saw_hi = true;
+                    goto seg_stop;
                 }
+                hi_words |= w0;
+                const uint64_t m1 = simd::quote_bs_ctrl_mask_u64<'"'>(w1);
+                if (m1 != 0ULL) {
+                    const size_t hit = static_cast<size_t>(std::countr_zero(m1) >> 3);
+                    if (hit > 0u) hi_words |= (w1 << ((8u - hit) * 8u));
+                    p += 8u + hit; pos += 8u + hit;
+                    if ((hi_words & 0x8080808080808080ULL) != 0ULL) saw_hi = true;
+                    goto seg_stop;
+                }
+                hi_words |= w1;
+                p += 16u; pos += 16u;
             }
-            p += hit;
-            pos += hit;
-            goto seg_stop;
+            if ((hi_words & 0x8080808080808080ULL) != 0ULL) saw_hi = true;
+        }
+#if HWY_TARGET != HWY_SCALAR
+        {
+            namespace hn = hwy::HWY_NAMESPACE;
+            const hn::CappedTag<uint8_t, 64> d64;
+            const size_t N64 = hn::Lanes(d64);
+            const auto v_q = hn::Set(d64, qbyte), v_bs = hn::Set(d64, uint8_t('\\'));
+            const auto v_20 = hn::Set(d64, 0x20u), v_80 = hn::Set(d64, 0x80u);
+            while (static_cast<size_t>(end - p) >= N64) {
+                if (need_output && pos + N64 > cap) [[unlikely]] grow_buf(512u);
+                const auto v = hn::LoadU(d64, reinterpret_cast<const uint8_t*>(p));
+                if (need_output) hn::StoreU(v, d64, reinterpret_cast<uint8_t*>(buf + pos));
+                const auto m = hn::Or(hn::Or(hn::Eq(v, v_q), hn::Eq(v, v_bs)), hn::Lt(v, v_20));
+                if (hn::AllFalse(d64, m)) {
+                    if (!hn::AllTrue(d64, hn::Lt(v, v_80))) { seg_hi = true; saw_hi = true; }
+                    p += N64; pos += N64;
+                    continue;
+                }
+                const size_t hit = static_cast<size_t>(hn::FindKnownFirstTrue(d64, m));
+                if (!hn::AllTrue(d64, hn::Lt(v, v_80))) {
+                    for (size_t k = 0; k < hit; ++k) {
+                        if (static_cast<uint8_t>(p[k]) >= 0x80u) { seg_hi = true; saw_hi = true; break; }
+                    }
+                }
+                p += hit; pos += hit;
+                goto seg_stop;
+            }
         }
 #endif
         while (p < end) {
             const uint8_t b = static_cast<uint8_t>(*p);
             if (b == qbyte || b == uint8_t('\\') || b < 0x20u) goto seg_stop;
-            if (b >= 0x80u) seg_hi = true;
+            if (b >= 0x80u) { seg_hi = true; saw_hi = true; }
             if (need_output) {
                 if (pos == cap) [[unlikely]] grow_buf(128u);
                 buf[pos++] = static_cast<char>(b);
@@ -1149,11 +1007,10 @@ HWY_ATTR ErrorCode scan_or_unescape_quoted_wide(
         return ErrorCode::UnclosedQuote;
 
     seg_stop:
-        if (validate_utf8 && seg_hi) {
+        if (validate_utf8 && seg_hi && (!need_output || esc_flags != escape::kEscapeStrict)) {
             const size_t slen = static_cast<size_t>(p - seg_start);
-            const size_t ok_len = utf8::valid_up_to(std::string_view(seg_start, slen));
-            if (ok_len != slen) [[unlikely]] {
-                out_err_off = static_cast<size_t>((seg_start + ok_len) - base);
+            if (!utf8::is_valid_l1_fast(seg_start, slen)) [[unlikely]] {
+                out_err_off = static_cast<size_t>((seg_start + utf8::valid_up_to(std::string_view(seg_start, slen))) - base);
                 return ErrorCode::InvalidUtf8;
             }
         }
@@ -1172,22 +1029,26 @@ HWY_ATTR ErrorCode scan_or_unescape_quoted_wide(
         }
         if (sb == uint8_t('\\')) continue;
 
+        if (validate_utf8 && need_output && saw_hi && esc_flags == escape::kEscapeStrict) {
+            if (!utf8::is_valid_l1_fast(buf, pos)) [[unlikely]] {
+                out_err_off = find_raw_utf8_err_offset(start, p, esc_flags, base);
+                return ErrorCode::InvalidUtf8;
+            }
+        }
         out_escaped = true;
         out_after_quote = p + 1u;
         if (need_output) {
             if (using_arena) {
                 opt_arena->commit_used(out_arena_off, pos);
                 out_data = buf;
-            } else if (opt_target_str != nullptr) {
-                opt_target_str->assign(buf, pos);
+            } else if (using_target_str) {
+                if (opt_target_str->size() != pos) [[unlikely]] opt_target_str->resize(pos);
                 out_data = opt_target_str->data();
+            } else if (!using_heap_tls) {
+                tls_unesc.assign(buf, pos);
+                out_data = tls_unesc.data();
             } else {
-                if (!using_heap_tls) {
-                    tls_unesc.assign(buf, pos);
-                    out_data = tls_unesc.data();
-                } else {
-                    out_data = buf;
-                }
+                out_data = buf;
             }
             out_len = pos;
         } else {
@@ -1196,125 +1057,6 @@ HWY_ATTR ErrorCode scan_or_unescape_quoted_wide(
         }
         return ErrorCode::Ok;
     }
-}
-
-ErrorCode unescape_quoted_to_string_wide(
-    const char* start, const char* first_bs, const char* end,
-    char quote_char, uint8_t esc_flags,
-    uint8_t utf8_mode, bool prefix_already_copied, std::string& target, const char*& out_after_quote,
-    size_t& out_err_off, const char* base) noexcept {
-    const bool validate_utf8 = (utf8_mode != 0u);
-    const size_t prefix_len = static_cast<size_t>(first_bs - start);
-    if (esc_flags == escape::kEscapeStrict && quote_char == '"' && target.size() >= prefix_len + 8u) [[likely]] {
-        uint64_t hi_post = (utf8_mode == 2u) ? 0x8000000000000000ULL : 0ULL;
-        char* dst = target.data();
-        size_t cap = target.size();
-        if (!prefix_already_copied && prefix_len > 0u) {
-            if (prefix_len <= 64u && cap >= 64u && static_cast<size_t>(end - start) >= 64u) [[likely]] {
-                std::memcpy(dst, start, 16u);
-                if (prefix_len > 16u) std::memcpy(dst + 16u, start + 16u, 16u);
-                if (prefix_len > 32u) std::memcpy(dst + 32u, start + 32u, 16u);
-                if (prefix_len > 48u) std::memcpy(dst + 48u, start + 48u, 16u);
-            } else {
-                std::memcpy(dst, start, prefix_len);
-            }
-        }
-        size_t wpos = prefix_len;
-        const char* p = first_bs;
-        const char* const safe16 = (end - start >= 16) ? (end - 16) : start;
-        const char* const safe8  = (end - start >= 8)  ? (end - 8)  : start;
-        for (;;) {
-            const char* const bs_ptr = p++;
-            if (wpos + 4u > cap) [[unlikely]] {
-                target.resize(cap + 128u);
-                dst = target.data();
-                cap = target.size();
-            }
-            char* up = dst + wpos;
-            const auto st = escape::decode_backslash_step(p, end, escape::kEscapeStrict, up);
-            if (st != escape::EscapeStep::Ok) [[unlikely]] {
-                out_err_off = static_cast<size_t>((st == escape::EscapeStep::Unclosed ? end : bs_ptr) - base);
-                return st == escape::EscapeStep::Unclosed ? ErrorCode::UnclosedQuote : ErrorCode::InvalidEscape;
-            }
-            wpos = static_cast<size_t>(up - dst);
-
-            while (p <= safe16 && wpos + 16u <= cap) {
-                const uint64_t w0 = flexser::detail::load_u64_le(p);
-                const uint64_t w1 = flexser::detail::load_u64_le(p + 8u);
-                std::memcpy(dst + wpos, &w0, 8u);
-                std::memcpy(dst + wpos + 8u, &w1, 8u);
-                const uint64_t m0 = simd::quote_bs_ctrl_mask_u64<'"'>(w0);
-                if (m0 != 0ULL) {
-                    const size_t hit = static_cast<size_t>(std::countr_zero(m0) >> 3);
-                    if (validate_utf8 && hit > 0u) hi_post |= (w0 << ((8u - hit) * 8u));
-                    p += hit; wpos += hit; goto inp_hit;
-                }
-                if (validate_utf8) hi_post |= w0;
-                const uint64_t m1 = simd::quote_bs_ctrl_mask_u64<'"'>(w1);
-                if (m1 != 0ULL) {
-                    const size_t hit = static_cast<size_t>(std::countr_zero(m1) >> 3);
-                    if (validate_utf8 && hit > 0u) hi_post |= (w1 << ((8u - hit) * 8u));
-                    p += 8u + hit; wpos += 8u + hit; goto inp_hit;
-                }
-                if (validate_utf8) hi_post |= w1;
-                p += 16u; wpos += 16u;
-            }
-            while (p <= safe8) {
-                const uint64_t w = flexser::detail::load_u64_le(p);
-                const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
-                if (m == 0ULL) {
-                    if (validate_utf8) hi_post |= w;
-                    if (wpos + 8u > cap) [[unlikely]] { target.resize(cap + 128u); dst = target.data(); cap = target.size(); }
-                    std::memcpy(dst + wpos, &w, 8u);
-                    p += 8u; wpos += 8u;
-                    continue;
-                }
-                const size_t hit = static_cast<size_t>(std::countr_zero(m) >> 3);
-                if (hit > 0u) {
-                    if (validate_utf8) hi_post |= (w << ((8u - hit) * 8u));
-                    if (wpos + hit > cap) [[unlikely]] { target.resize(cap + 128u); dst = target.data(); cap = target.size(); }
-                    std::memcpy(dst + wpos, p, hit);
-                    p += hit; wpos += hit;
-                }
-                goto inp_hit;
-            }
-            while (p < end) {
-                const uint8_t b = static_cast<uint8_t>(*p);
-                if (b == '"' || b == '\\' || b < 0x20u) goto inp_hit;
-                if (validate_utf8) hi_post |= (static_cast<uint64_t>(b) << 56);
-                if (wpos == cap) [[unlikely]] { target.resize(cap + 128u); dst = target.data(); cap = target.size(); }
-                dst[wpos++] = static_cast<char>(b);
-                ++p;
-            }
-            out_err_off = static_cast<size_t>(end - base);
-            return ErrorCode::UnclosedQuote;
-
-        inp_hit:
-            if (static_cast<uint8_t>(*p) < 0x20u) [[unlikely]] {
-                out_err_off = static_cast<size_t>(p - base);
-                return ErrorCode::InvalidSyntax;
-            }
-            if (*p == '\\') continue;
-            if (validate_utf8 && (hi_post & 0x8080808080808080ULL) != 0ULL) {
-                if (!simd::is_valid_utf8_l1(dst, wpos)) [[unlikely]] {
-                    uint32_t dummy = 0; const char* od = nullptr; size_t ol = 0; bool esc_f = false;
-                    return scan_or_unescape_quoted_wide(start, first_bs, end, '"', escape::kEscapeStrict, true, false, false,
-                                                        nullptr, nullptr, dummy, od, ol, esc_f, out_after_quote, out_err_off, base);
-                }
-            }
-            if (wpos != cap) [[unlikely]] target.resize(wpos);
-            out_after_quote = p + 1u;
-            return ErrorCode::Ok;
-        }
-    }
-
-    uint32_t dummy_aoff = 0;
-    const char* out_data = nullptr;
-    size_t out_len = 0;
-    bool escaped = false;
-    return scan_or_unescape_quoted_wide(
-        start, first_bs, end, quote_char, esc_flags, validate_utf8, (utf8_mode == 2u), true,
-        nullptr, &target, dummy_aoff, out_data, out_len, escaped, out_after_quote, out_err_off, base);
 }
 
 HWY_AFTER_NAMESPACE();

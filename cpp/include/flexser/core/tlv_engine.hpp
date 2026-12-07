@@ -1,25 +1,6 @@
 // Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
 #pragma once
 
-// ============================================================================
-// core/tlv_engine.hpp — Deep Tag-Length-Value & Delimited Stream Combinators
-// ----------------------------------------------------------------------------
-// Interface Contract:
-//   - Hidden decisions:
-//       1. SWAR length-prefixed slice and delimited integer register decoders
-//          plus big-endian integer/float primitives.
-//       2. DelimitedTlvDialect<Spec> / DelimitedTlvEmitter<Spec> and
-//          BinaryTagDialect<Spec> / BinaryTagEmitter<Spec> encapsulate all
-//          optimistic struct-sequence & ordered-field register speculation
-//          (dialect::fast, try_parse_ordered_fields, unchecked batch write)
-//          so downstream TLV bindings declare only wire tags and delimiters.
-//   - Caller obligations: Instantiate with a pure wire Spec struct (kFormat,
-//     tag/delimiter constants, and optional extension hook).
-//   - Failure semantics: Register speculation returns false without partial
-//     cursor advancement on rare tags/tails; cursor paths report exact Error
-//     byte offsets on truncated payloads, unsorted keys, or view violations.
-// ============================================================================
-
 #include "dialect.hpp"
 #include "numbers.hpp"
 
@@ -39,18 +20,10 @@ namespace flexser::core::tlv {
 template <size_t Bytes, typename PtrT>
 [[nodiscard]] FLEXSER_AINLINE bool read_be_uint(PtrT& __restrict q, const PtrT end, uint64_t& out) noexcept {
     if (static_cast<size_t>(end - q) < Bytes) [[unlikely]] return false;
-    if constexpr (Bytes == 1u) {
-        out = static_cast<uint8_t>(*q++);
-    } else if constexpr (Bytes == 2u) {
-        uint16_t raw = 0; std::memcpy(&raw, q, 2u); q += 2;
-        out = (std::endian::native == std::endian::little) ? flexser::detail::bswap16(raw) : raw;
-    } else if constexpr (Bytes == 4u) {
-        uint32_t raw = 0; std::memcpy(&raw, q, 4u); q += 4;
-        out = (std::endian::native == std::endian::little) ? flexser::detail::bswap32(raw) : raw;
-    } else {
-        uint64_t raw = 0; std::memcpy(&raw, q, 8u); q += 8;
-        out = (std::endian::native == std::endian::little) ? flexser::detail::bswap64(raw) : raw;
-    }
+    if constexpr (Bytes == 1u) out = static_cast<uint8_t>(*q++);
+    else if constexpr (Bytes == 2u) { uint16_t r = 0; std::memcpy(&r, q, 2u); q += 2; out = (std::endian::native == std::endian::little) ? flexser::detail::bswap16(r) : r; }
+    else if constexpr (Bytes == 4u) { uint32_t r = 0; std::memcpy(&r, q, 4u); q += 4; out = (std::endian::native == std::endian::little) ? flexser::detail::bswap32(r) : r; }
+    else { uint64_t r = 0; std::memcpy(&r, q, 8u); q += 8; out = (std::endian::native == std::endian::little) ? flexser::detail::bswap64(r) : r; }
     return true;
 }
 
@@ -86,81 +59,16 @@ template <typename F, typename PtrT>
     return true;
 }
 
-template <char EndDelim, typename F>
-[[nodiscard]] FLEXSER_AINLINE bool read_swar_delimited_int_reg(
-    const char*& __restrict q, const char* const safe_end, F& fref) noexcept {
-    if (*q == '0') {
-        if (q[1] != EndDelim) [[unlikely]] return false;
-        fref = 0; q += 2; return true;
-    }
-    const bool neg = (*q == '-');
-    if (neg) {
-        if constexpr (std::is_unsigned_v<F>) return false;
-        ++q;
-    }
-    if (static_cast<uint8_t>(*q - '1') >= 9u || q >= safe_end) [[unlikely]] return false;
-    const uint64_t wi = flexser::detail::load_u64_le(q);
-    const uint64_t noni = (wi | (wi - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi)) & 0x8080808080808080ULL;
-    if (noni == 0ULL) [[unlikely]] return false;
-    const size_t r = static_cast<size_t>(std::countr_zero(noni) >> 3);
-    if (q[r] != EndDelim) [[unlikely]] return false;
-    const uint64_t uv = num::detail::swar_parse_1_to_8_digits_le(wi, r);
-    if constexpr (std::is_unsigned_v<F>) {
-        if (uv > static_cast<uint64_t>(std::numeric_limits<F>::max())) [[unlikely]] return false;
-        fref = static_cast<F>(uv);
-    } else {
-        const int64_t sv = neg ? -static_cast<int64_t>(uv) : static_cast<int64_t>(uv);
-        if (sv < static_cast<int64_t>(std::numeric_limits<F>::min()) ||
-            sv > static_cast<int64_t>(std::numeric_limits<F>::max())) [[unlikely]] return false;
-        fref = static_cast<F>(sv);
-    }
-    q += r + 1u;
-    return true;
-}
-
-template <typename F>
-[[nodiscard]] FLEXSER_AINLINE bool read_swar_len_colon_slice_reg(
-    const char*& __restrict q, const char* const safe_end, const char* const end, bool forbid_views, F& fref) {
-    size_t len = 0;
-    if (*q == '0') {
-        if (q[1] != ':') [[unlikely]] return false;
-        q += 2;
-    } else if (static_cast<uint8_t>(*q - '1') < 9u && q < safe_end) {
-        const uint64_t wi = flexser::detail::load_u64_le(q);
-        const uint64_t noni = (wi | (wi - 0x3030303030303030ULL) | (0x3939393939393939ULL - wi)) & 0x8080808080808080ULL;
-        if (noni == 0ULL) [[unlikely]] return false;
-        const size_t r = static_cast<size_t>(std::countr_zero(noni) >> 3);
-        if (q[r] != ':') [[unlikely]] return false;
-        len = static_cast<size_t>(num::detail::swar_parse_1_to_8_digits_le(wi, r));
-        q += r + 1u;
-    } else {
-        return false;
-    }
-    return read_slice_reg(q, end, len, forbid_views, fref);
-}
-
-FLEXSER_AINLINE void write_be16_at(char*& __restrict p, uint8_t tag, uint16_t v) noexcept {
+template <typename UIntT>
+FLEXSER_AINLINE void write_be_at(char*& __restrict p, uint8_t tag, UIntT v) noexcept {
     *p++ = static_cast<char>(tag);
-    const uint16_t be = (std::endian::native == std::endian::little) ? flexser::detail::bswap16(v) : v;
-    std::memcpy(p, &be, 2u); p += 2;
-}
-
-FLEXSER_AINLINE void write_be32_at(char*& __restrict p, uint8_t tag, uint32_t v) noexcept {
-    *p++ = static_cast<char>(tag);
-    const uint32_t be = (std::endian::native == std::endian::little) ? flexser::detail::bswap32(v) : v;
-    std::memcpy(p, &be, 4u); p += 4;
-}
-
-FLEXSER_AINLINE void write_be64_at(char*& __restrict p, uint8_t tag, uint64_t v) noexcept {
-    *p++ = static_cast<char>(tag);
-    const uint64_t be = (std::endian::native == std::endian::little) ? flexser::detail::bswap64(v) : v;
-    std::memcpy(p, &be, 8u); p += 8;
-}
-
-FLEXSER_AINLINE void write_len_colon_bytes_unchecked(char*& __restrict p, const void* data, size_t n) noexcept {
-    p = num::write_u64_radix100(p, n);
-    *p++ = ':';
-    if (n > 0u) { std::memcpy(p, data, n); p += n; }
+    if constexpr (std::endian::native == std::endian::little) {
+        if constexpr (sizeof(UIntT) == 2u) v = flexser::detail::bswap16(v);
+        else if constexpr (sizeof(UIntT) == 4u) v = flexser::detail::bswap32(v);
+        else v = flexser::detail::bswap64(v);
+    }
+    std::memcpy(p, &v, sizeof(UIntT));
+    p += sizeof(UIntT);
 }
 
 template <typename Dialect, typename Sink>
@@ -182,10 +90,8 @@ template <typename Dialect, typename Sink>
                 cur.set_raw_ptr(p);
             }
         }
-        for (; i < count; ++i) {
-            if (!arr.next_element([&](auto& elem, Error& ee) { return Dialect::parse_value(cur, elem, ee); }, ae))
-                return false;
-        }
+        for (; i < count; ++i)
+            if (!arr.next_element([&](auto& elem, Error& ee) { return Dialect::parse_value(cur, elem, ee); }, ae)) return false;
         return true;
     }, err);
     cur.leave_depth();
@@ -204,10 +110,7 @@ template <typename Dialect, typename Sink, typename KeyReaderFn>
                 [&]<size_t K, size_t, auto ent, auto>(Error&) -> dialect::OrderedFieldStep {
                     if (K >= count) return dialect::OrderedFieldStep::EarlyEnd;
                     if constexpr (ent.len > 0u) {
-                        if (cur.match_advance<ent.len>(ent.bytes.data())) [[likely]] {
-                            ++parsed;
-                            return dialect::OrderedFieldStep::Matched;
-                        }
+                        if (cur.match_advance<ent.len>(ent.bytes.data())) [[likely]] { ++parsed; return dialect::OrderedFieldStep::Matched; }
                     }
                     return dialect::OrderedFieldStep::FallbackMidPair;
                 },
@@ -218,8 +121,8 @@ template <typename Dialect, typename Sink, typename KeyReaderFn>
         }
         for (; parsed < count; ++parsed) {
             dialect::StringToken key{};
-            if (!read_key(cur, key, oe)) return false;
-            if (!obj.on_key(key, [&](auto& fs, Error& fe) { return Dialect::parse_value(cur, fs, fe); },
+            if (!read_key(cur, key, oe) ||
+                !obj.on_key(key, [&](auto& fs, Error& fe) { return Dialect::parse_value(cur, fs, fe); },
                             [&](Error& se) { return Dialect::skip_value(cur, se); }, oe)) return false;
         }
         return true;
@@ -232,45 +135,10 @@ template <typename Spec>
 struct DelimitedTlvDialect {
     static constexpr Format kFormat = Spec::kFormat;
     static constexpr bool allows_reopened_paths = false;
-    static constexpr bool kSortedStructKeys = Spec::kSortedKeys;
-    static constexpr KeyFrameSpec kKeySpec{"", "", '\0', nullptr, KeyLenMode::DecimalColon};
-    static constexpr KeyFrameSpec kFirstKeySpec = kKeySpec;
-    static constexpr KeyFrameSpec kNextKeySpec = kKeySpec;
-
-    template <size_t>
-    [[nodiscard]] static FLEXSER_AINLINE bool try_open_struct_reg(
-        const char*& __restrict q, const char* safe_end, const char*) noexcept {
-        if (q >= safe_end || *q != Spec::kDictLead) [[unlikely]] return false;
-        ++q; return true;
-    }
-    template <size_t>
-    [[nodiscard]] static FLEXSER_AINLINE bool try_close_struct_reg(
-        const char*& __restrict q, const char* end) noexcept {
-        if (q >= end || *q != Spec::kEndDelim) [[unlikely]] return false;
-        ++q; return true;
-    }
-
-    template <typename F>
-    [[nodiscard]] static FLEXSER_AINLINE bool try_read_scalar_reg(
-        const char*& __restrict q, const char* safe_end, const char* end, bool, bool forbid_views, F& fref) {
-        if (q >= safe_end) [[unlikely]] return false;
-        if constexpr (std::same_as<F, bool>) {
-            if (q[0] != Spec::kIntLead || (q[1] != '0' && q[1] != '1') || q[2] != Spec::kEndDelim) [[unlikely]]
-                return false;
-            fref = (q[1] == '1'); q += 3; return true;
-        } else if constexpr (std::is_integral_v<F>) {
-            if (*q != Spec::kIntLead) [[unlikely]] return false;
-            return read_swar_delimited_int_reg<Spec::kEndDelim>(++q, safe_end, fref);
-        } else if constexpr (std::same_as<F, std::string_view> || std::same_as<F, std::string> ||
-                             reflect::is_byte_span_v<F> || reflect::is_byte_vector_v<F>) {
-            return read_swar_len_colon_slice_reg(q, safe_end, end, forbid_views, fref);
-        } else {
-            return false;
-        }
-    }
 
     [[nodiscard]] static bool skip_value(dialect::TextCursor& cur, Error& err) noexcept {
-        dialect::ValidateSink sink{}; return parse_value(cur, sink, err);
+        dialect::ValidateSink sink{};
+        return parse_value(cur, sink, err);
     }
 
     template <typename Sink>
@@ -279,76 +147,46 @@ struct DelimitedTlvDialect {
         const size_t val_off = cur.offset();
         const char ch = cur.peek();
         if (ch == Spec::kIntLead) {
-            cur.advance(1u); int64_t v = 0;
+            cur.advance(1u);
+            int64_t v = 0;
             return cur.scan_canonical_int_until<Spec::kEndDelim>(v, err) && sink.on_i64(v, val_off, err);
         }
         if (ch == Spec::kListLead) {
             if (!cur.enter_depth(err)) return false;
             cur.advance(1u);
             const bool ok = sink.enter_array(0u, val_off, [&](auto& arr, Error& e) -> bool {
-                using ArrScopeT = std::remove_cvref_t<decltype(arr)>;
-                if constexpr (dialect::fast::can_decode_seq_scope<ArrScopeT>()) {
-                    if (cur.remaining_depth() >= 2u) [[likely]] {
-                        const char* p = cur.ptr(); size_t di = 0u;
-                        const bool done = dialect::fast::decode_struct_seq<DelimitedTlvDialect>(
-                            p, cur.safe_end_ptr(), cur.end_ptr(), false, arr, std::numeric_limits<size_t>::max(), di,
-                            [](const char* xp) noexcept { return *xp == Spec::kDictLead; },
-                            [](const char*& xp) noexcept {
-                                if (*xp == Spec::kEndDelim) { ++xp; return dialect::fast::SeqSpecStep::Done; }
-                                return dialect::fast::SeqSpecStep::Continue;
-                            });
-                        cur.set_ptr(p);
-                        if (done) [[likely]] return true;
-                    }
-                }
                 while (!cur.consume_if(Spec::kEndDelim)) {
-                    if (cur.eof()) [[unlikely]] return cur.fail(e, ErrorCode::UnexpectedEof, "unclosed list");
-                    if (!arr.next_element([&](auto& elem, Error& ee) { return parse_value(cur, elem, ee); }, e))
-                        return false;
+                    if (cur.eof()) return cur.fail(e, ErrorCode::UnexpectedEof, "unclosed list");
+                    if (!arr.next_element([&](auto& elem, Error& ee) { return parse_value(cur, elem, ee); }, e)) return false;
                 }
                 return true;
             }, err);
-            cur.leave_depth(); return ok;
+            cur.leave_depth();
+            return ok;
         }
-
         if (ch == Spec::kDictLead) {
             if (!cur.enter_depth(err)) return false;
             cur.advance(1u);
             const bool ok = sink.enter_object(0u, val_off, [&](auto& obj, Error& e) -> bool {
-                std::string_view prev_key{}; bool has_prev = false;
-                using ScopeT = std::remove_cvref_t<decltype(obj)>;
-                if constexpr (ScopeT::kIsStructScope) {
-                    const auto st = obj.template try_parse_ordered_fields<kKeySpec, kKeySpec, Spec::kSortedKeys>(
-                        [&]<size_t, size_t I, auto ent, auto>(Error& ke) -> dialect::OrderedFieldStep {
-                            if (cur.consume_if(Spec::kEndDelim)) return dialect::OrderedFieldStep::EarlyEnd;
-                            if (cur.eof()) { ke = Error{ErrorCode::UnexpectedEof, cur.offset(), "unclosed dict"}; return dialect::OrderedFieldStep::Error; }
-                            if constexpr (ent.len > 0u) {
-                                if (cur.match_advance<ent.len>(ent.bytes.data())) [[likely]] {
-                                    prev_key = ScopeT::KeyMap::kNames[I]; has_prev = true; return dialect::OrderedFieldStep::Matched;
-                                }
-                            }
-                            return dialect::OrderedFieldStep::FallbackMidPair;
-                        },
-                        [&](auto& fsink, Error& fe) { return parse_value(cur, fsink, fe); }, e);
-                    if (st == dialect::OrderedFieldStep::EarlyEnd) return true;
-                    if (st == dialect::OrderedFieldStep::Error) return false;
-                    if (st == dialect::OrderedFieldStep::Matched && cur.consume_if(Spec::kEndDelim)) [[likely]] return true;
-                }
+                std::string_view prev_key{};
+                bool has_prev = false;
                 while (!cur.consume_if(Spec::kEndDelim)) {
-                    if (cur.eof()) [[unlikely]] return cur.fail(e, ErrorCode::UnexpectedEof, "unclosed dict");
+                    if (cur.eof()) return cur.fail(e, ErrorCode::UnexpectedEof, "unclosed dict");
                     dialect::StringToken key{};
                     if (!cur.scan_netstring(key, e)) return false;
-                    if (Spec::kSortedKeys && has_prev && !(prev_key < key.bytes)) [[unlikely]] {
+                    if (Spec::kSortedKeys && has_prev && !(prev_key < key.bytes)) {
                         e = Error{ErrorCode::InvalidSyntax, key.offset, "dictionary keys must be strictly sorted"};
                         return false;
                     }
-                    prev_key = key.bytes; has_prev = true;
+                    prev_key = key.bytes;
+                    has_prev = true;
                     if (!obj.on_key(key, [&](auto& fs, Error& fe) { return parse_value(cur, fs, fe); },
                                     [&](Error& se) { return skip_value(cur, se); }, e)) return false;
                 }
                 return true;
             }, err);
-            cur.leave_depth(); return ok;
+            cur.leave_depth();
+            return ok;
         }
         dialect::StringToken tok{};
         return cur.scan_netstring(tok, err) && sink.on_string(tok, err);
@@ -367,9 +205,6 @@ struct DelimitedTlvEmitter {
     static constexpr bool kNeedsExactContainerCount = false;
     static constexpr bool kSortObjectKeys = Spec::kSortedKeys;
     static constexpr bool kOmitNullOptionalFields = Spec::kOmitNullOptionalFields;
-    static constexpr bool kHasFastBatchEmit = true;
-    static constexpr bool kSkipLeadingCommaOnFirstKey = false;
-    static constexpr KeyFrameSpec kWriteKeySpec{"", "", '\0', nullptr, KeyLenMode::DecimalColon};
 
     static void emit_null(flexser::detail::ByteSink& s) { s.put_2chars('0', ':'); }
     static void emit_bool(flexser::detail::ByteSink& s, bool v) {
@@ -391,38 +226,6 @@ struct DelimitedTlvEmitter {
     static void begin_object(flexser::detail::ByteSink& s, size_t) { s.put_char(Spec::kDictLead); }
     static void emit_key(flexser::detail::ByteSink& s, std::string_view k, size_t) { emit_string(s, k); }
     static void end_object(flexser::detail::ByteSink& s) { s.put_char(Spec::kEndDelim); }
-
-    template <typename F>
-    static FLEXSER_AINLINE size_t fast_field_max_bytes(const F& v) noexcept {
-        using Clean = std::remove_cvref_t<F>;
-        if constexpr (std::is_arithmetic_v<Clean>) return 48u;
-        else if constexpr (reflect::is_byte_span_v<Clean> || reflect::is_byte_vector_v<Clean>) return v.size() + 24u;
-        else return std::string_view(v).size() + 24u;
-    }
-    static FLEXSER_AINLINE void write_begin_object_unchecked(char*& __restrict p, size_t) noexcept { *p++ = Spec::kDictLead; }
-    static FLEXSER_AINLINE void write_end_object_unchecked(char*& __restrict p) noexcept { *p++ = Spec::kEndDelim; }
-    static FLEXSER_AINLINE void write_elem_sep_unchecked(char*& __restrict) noexcept {}
-
-    template <typename F>
-    static FLEXSER_AINLINE void write_fast_scalar_unchecked(flexser::detail::ByteSink&, char*& __restrict p, const F& v, size_t) {
-        using Clean = std::remove_cvref_t<F>;
-        if constexpr (std::same_as<Clean, bool>) {
-            p[0] = Spec::kIntLead; p[1] = v ? '1' : '0'; p[2] = Spec::kEndDelim; p += 3;
-        } else if constexpr (std::is_integral_v<Clean> && std::is_signed_v<Clean>) {
-            *p++ = Spec::kIntLead; p = num::write_i64_radix100(p, v); *p++ = Spec::kEndDelim;
-        } else if constexpr (std::is_integral_v<Clean> && std::is_unsigned_v<Clean>) {
-            *p++ = Spec::kIntLead; p = num::write_u64_radix100(p, v); *p++ = Spec::kEndDelim;
-        } else if constexpr (std::is_floating_point_v<Clean>) {
-            char buf[40];
-            char* fend = num::format_f64_into<num::FloatStyle::Shortest, num::NonFiniteStyle::LowerInfNan>(buf, buf + 40, v);
-            write_len_colon_bytes_unchecked(p, buf, static_cast<size_t>(fend - buf));
-        } else if constexpr (reflect::is_byte_span_v<Clean> || reflect::is_byte_vector_v<Clean>) {
-            write_len_colon_bytes_unchecked(p, v.data(), v.size());
-        } else {
-            const std::string_view sv(v);
-            write_len_colon_bytes_unchecked(p, sv.data(), sv.size());
-        }
-    }
 };
 
 template <typename Spec>
@@ -454,7 +257,8 @@ struct BinaryTagDialect {
         const uint8_t tag = *q++;
         if constexpr (std::same_as<F, bool>) {
             if (tag != Spec::kFalseTag && tag != Spec::kTrueTag) [[unlikely]] return false;
-            fref = (tag == Spec::kTrueTag); return true;
+            fref = (tag == Spec::kTrueTag);
+            return true;
         } else if constexpr (std::is_integral_v<F> && std::is_unsigned_v<F>) {
             uint64_t v = tag;
             if (tag > Spec::kPosFixIntMax) {
@@ -465,7 +269,8 @@ struct BinaryTagDialect {
                 if (!ok) [[unlikely]] return false;
             }
             if (v > static_cast<uint64_t>(std::numeric_limits<F>::max())) [[unlikely]] return false;
-            fref = static_cast<F>(v); return true;
+            fref = static_cast<F>(v);
+            return true;
         } else if constexpr (std::is_integral_v<F> && std::is_signed_v<F>) {
             int64_t sv = 0;
             if (tag <= Spec::kPosFixIntMax) sv = tag;
@@ -474,8 +279,7 @@ struct BinaryTagDialect {
                 uint64_t uv = 0;
                 const bool ok = (tag == Spec::kUint8Tag)  ? read_be_uint<1u>(q, end, uv) :
                                 (tag == Spec::kUint16Tag) ? read_be_uint<2u>(q, end, uv) :
-                                (tag == Spec::kUint32Tag) ? read_be_uint<4u>(q, end, uv) :
-                                                            read_be_uint<8u>(q, end, uv);
+                                (tag == Spec::kUint32Tag) ? read_be_uint<4u>(q, end, uv) : read_be_uint<8u>(q, end, uv);
                 if (!ok || uv > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) [[unlikely]] return false;
                 sv = static_cast<int64_t>(uv);
             } else {
@@ -485,19 +289,20 @@ struct BinaryTagDialect {
                                 (tag == Spec::kInt64Tag) ? read_be_sint<8u>(q, end, sv) : false;
                 if (!ok) [[unlikely]] return false;
             }
-            if (sv < static_cast<int64_t>(std::numeric_limits<F>::min()) ||
-                sv > static_cast<int64_t>(std::numeric_limits<F>::max())) [[unlikely]] return false;
-            fref = static_cast<F>(sv); return true;
-        }
-        else if constexpr (std::is_floating_point_v<F>) {
+            if (!std::in_range<F>(sv)) [[unlikely]] return false;
+            fref = static_cast<F>(sv);
+            return true;
+        } else if constexpr (std::is_floating_point_v<F>) {
             uint64_t bits = 0;
             if (tag == Spec::kFloat64Tag && read_be_uint<8u>(q, end, bits)) [[likely]] {
                 const double dv = std::bit_cast<double>(bits);
                 if constexpr (std::same_as<F, float>) { if (std::isfinite(dv) && !std::isfinite(static_cast<float>(dv))) return false; }
-                fref = static_cast<F>(dv); return true;
+                fref = static_cast<F>(dv);
+                return true;
             }
             if (tag == Spec::kFloat32Tag && read_be_uint<4u>(q, end, bits)) {
-                fref = static_cast<F>(std::bit_cast<float>(static_cast<uint32_t>(bits))); return true;
+                fref = static_cast<F>(std::bit_cast<float>(static_cast<uint32_t>(bits)));
+                return true;
             }
             if (tag <= Spec::kPosFixIntMax) { fref = static_cast<F>(tag); return true; }
             return false;
@@ -514,24 +319,29 @@ struct BinaryTagDialect {
                   (tag == Spec::kBin16Tag && read_be_uint<2u>(q, end, n)) ||
                   (tag == Spec::kBin32Tag && read_be_uint<4u>(q, end, n)))) return false;
             return read_slice_reg(q, end, static_cast<size_t>(n), forbid_views, fref);
-        } else {
-            return false;
-        }
+        } else return false;
+    }
+
+    [[nodiscard]] static bool read_len_n(dialect::ByteCursor& cur, uint8_t tag, uint8_t t8, uint8_t t16, uint8_t t32, size_t& out_n, Error& err) noexcept {
+        if (tag == t8)  { uint8_t n = 0;  if (!cur.read_u8(n, err)) return false;   out_n = n; return true; }
+        if (tag == t16) { uint16_t n = 0; if (!cur.read_be16(n, err)) return false; out_n = n; return true; }
+        if (tag == t32) { uint32_t n = 0; if (!cur.read_be32(n, err)) return false; out_n = n; return true; }
+        return false;
     }
 
     [[nodiscard]] static bool read_map_key(dialect::ByteCursor& cur, dialect::StringToken& key, Error& oe) noexcept {
         uint8_t ktag = 0;
         if (!cur.read_u8(ktag, oe)) return false;
         if ((ktag & Spec::kFixStrMask) == Spec::kFixStrBase) return cur.slice_str(ktag & ~Spec::kFixStrMask, key, oe);
-        if (ktag == Spec::kStr8Tag)  { uint8_t n = 0;  return cur.read_u8(n, oe)   && cur.slice_str(n, key, oe); }
-        if (ktag == Spec::kStr16Tag) { uint16_t n = 0; return cur.read_be16(n, oe) && cur.slice_str(n, key, oe); }
-        if (ktag == Spec::kStr32Tag) { uint32_t n = 0; return cur.read_be32(n, oe) && cur.slice_str(n, key, oe); }
+        size_t n = 0;
+        if (read_len_n(cur, ktag, Spec::kStr8Tag, Spec::kStr16Tag, Spec::kStr32Tag, n, oe)) return cur.slice_str(n, key, oe);
         oe = Error{ErrorCode::TypeMismatch, cur.offset() - 1u, "expected string map key"};
         return false;
     }
 
     [[nodiscard]] static bool skip_value(dialect::ByteCursor& cur, Error& err) noexcept {
-        dialect::ValidateSink vs{}; return parse_value(cur, vs, err);
+        dialect::ValidateSink vs{};
+        return parse_value(cur, vs, err);
     }
 
     template <typename Sink>
@@ -549,33 +359,44 @@ struct BinaryTagDialect {
             return parse_counted_array<BinaryTagDialect>(cur, tag & ~Spec::kFixArrMask, val_off, sink, err);
         if ((tag & Spec::kFixMapMask) == Spec::kFixMapBase)
             return parse_counted_map<BinaryTagDialect>(cur, tag & ~Spec::kFixMapMask, val_off, sink, read_map_key, err);
-        switch (tag) {
-            case Spec::kNilTag:     return sink.on_null(val_off, err);
-            case Spec::kFalseTag:   return sink.on_bool(false, val_off, err);
-            case Spec::kTrueTag:    return sink.on_bool(true, val_off, err);
-            case Spec::kUint8Tag:   { uint8_t v = 0;  return cur.read_u8(v, err)   && sink.on_u64(v, val_off, err); }
-            case Spec::kUint16Tag:  { uint16_t v = 0; return cur.read_be16(v, err) && sink.on_u64(v, val_off, err); }
-            case Spec::kUint32Tag:  { uint32_t v = 0; return cur.read_be32(v, err) && sink.on_u64(v, val_off, err); }
-            case Spec::kUint64Tag:  { uint64_t v = 0; return cur.read_be64(v, err) && sink.on_u64(v, val_off, err); }
-            case Spec::kInt8Tag:    { uint8_t v = 0;  return cur.read_u8(v, err)   && sink.on_i64(static_cast<int8_t>(v), val_off, err); }
-            case Spec::kInt16Tag:   { uint16_t v = 0; return cur.read_be16(v, err) && sink.on_i64(static_cast<int16_t>(v), val_off, err); }
-            case Spec::kInt32Tag:   { uint32_t v = 0; return cur.read_be32(v, err) && sink.on_i64(static_cast<int32_t>(v), val_off, err); }
-            case Spec::kInt64Tag:   { uint64_t v = 0; return cur.read_be64(v, err) && sink.on_i64(static_cast<int64_t>(v), val_off, err); }
-            case Spec::kFloat32Tag: { float fv = 0;   return cur.read_f32_be(fv, err) && sink.on_f64(fv, val_off, err); }
-            case Spec::kFloat64Tag: { double dv = 0;  return cur.read_f64_be(dv, err) && sink.on_f64(dv, val_off, err); }
-            case Spec::kStr8Tag:    { uint8_t n = 0;  dialect::StringToken s{}; return cur.read_u8(n, err)   && cur.slice_str(n, s, err) && sink.on_string(s, err); }
-            case Spec::kStr16Tag:   { uint16_t n = 0; dialect::StringToken s{}; return cur.read_be16(n, err) && cur.slice_str(n, s, err) && sink.on_string(s, err); }
-            case Spec::kStr32Tag:   { uint32_t n = 0; dialect::StringToken s{}; return cur.read_be32(n, err) && cur.slice_str(n, s, err) && sink.on_string(s, err); }
-            case Spec::kBin8Tag:    { uint8_t n = 0;  dialect::BytesToken b{}; return cur.read_u8(n, err)   && cur.slice_bytes(n, b, err) && sink.on_bytes(b, err); }
-            case Spec::kBin16Tag:   { uint16_t n = 0; dialect::BytesToken b{}; return cur.read_be16(n, err) && cur.slice_bytes(n, b, err) && sink.on_bytes(b, err); }
-            case Spec::kBin32Tag:   { uint32_t n = 0; dialect::BytesToken b{}; return cur.read_be32(n, err) && cur.slice_bytes(n, b, err) && sink.on_bytes(b, err); }
-            case Spec::kArr16Tag:   { uint16_t n = 0; return cur.read_be16(n, err) && parse_counted_array<BinaryTagDialect>(cur, n, val_off, sink, err); }
-            case Spec::kArr32Tag:   { uint32_t n = 0; return cur.read_be32(n, err) && parse_counted_array<BinaryTagDialect>(cur, n, val_off, sink, err); }
-            case Spec::kMap16Tag:   { uint16_t n = 0; return cur.read_be16(n, err) && parse_counted_map<BinaryTagDialect>(cur, n, val_off, sink, read_map_key, err); }
-            case Spec::kMap32Tag:   { uint32_t n = 0; return cur.read_be32(n, err) && parse_counted_map<BinaryTagDialect>(cur, n, val_off, sink, read_map_key, err); }
-            default:
-                return Spec::parse_extension(tag, val_off, cur, sink, err);
+        if (tag == Spec::kNilTag)   return sink.on_null(val_off, err);
+        if (tag == Spec::kFalseTag || tag == Spec::kTrueTag) return sink.on_bool(tag == Spec::kTrueTag, val_off, err);
+        if (tag == Spec::kFloat32Tag) { float fv = 0;  return cur.read_f32_be(fv, err) && sink.on_f64(fv, val_off, err); }
+        if (tag == Spec::kFloat64Tag) { double dv = 0; return cur.read_f64_be(dv, err) && sink.on_f64(dv, val_off, err); }
+        if (tag >= Spec::kUint8Tag && tag <= Spec::kUint64Tag) {
+            uint64_t v = 0;
+            const uint8_t* p = cur.raw_ptr();
+            const bool ok = (tag == Spec::kUint8Tag)  ? read_be_uint<1u>(p, cur.end_ptr(), v) :
+                            (tag == Spec::kUint16Tag) ? read_be_uint<2u>(p, cur.end_ptr(), v) :
+                            (tag == Spec::kUint32Tag) ? read_be_uint<4u>(p, cur.end_ptr(), v) : read_be_uint<8u>(p, cur.end_ptr(), v);
+            if (!ok) return cur.fail(err, ErrorCode::UnexpectedEof, "truncated uint");
+            cur.set_raw_ptr(p);
+            return sink.on_u64(v, val_off, err);
         }
+        if (tag >= Spec::kInt8Tag && tag <= Spec::kInt64Tag) {
+            int64_t v = 0;
+            const uint8_t* p = cur.raw_ptr();
+            const bool ok = (tag == Spec::kInt8Tag)  ? read_be_sint<1u>(p, cur.end_ptr(), v) :
+                            (tag == Spec::kInt16Tag) ? read_be_sint<2u>(p, cur.end_ptr(), v) :
+                            (tag == Spec::kInt32Tag) ? read_be_sint<4u>(p, cur.end_ptr(), v) : read_be_sint<8u>(p, cur.end_ptr(), v);
+            if (!ok) return cur.fail(err, ErrorCode::UnexpectedEof, "truncated int");
+            cur.set_raw_ptr(p);
+            return sink.on_i64(v, val_off, err);
+        }
+        size_t n = 0;
+        if (tag == Spec::kStr8Tag || tag == Spec::kStr16Tag || tag == Spec::kStr32Tag) {
+            dialect::StringToken s{};
+            return read_len_n(cur, tag, Spec::kStr8Tag, Spec::kStr16Tag, Spec::kStr32Tag, n, err) && cur.slice_str(n, s, err) && sink.on_string(s, err);
+        }
+        if (tag == Spec::kBin8Tag || tag == Spec::kBin16Tag || tag == Spec::kBin32Tag) {
+            dialect::BytesToken b{};
+            return read_len_n(cur, tag, Spec::kBin8Tag, Spec::kBin16Tag, Spec::kBin32Tag, n, err) && cur.slice_bytes(n, b, err) && sink.on_bytes(b, err);
+        }
+        if (tag == Spec::kArr16Tag || tag == Spec::kArr32Tag)
+            return read_len_n(cur, tag, 0xFFu, Spec::kArr16Tag, Spec::kArr32Tag, n, err) && parse_counted_array<BinaryTagDialect>(cur, n, val_off, sink, err);
+        if (tag == Spec::kMap16Tag || tag == Spec::kMap32Tag)
+            return read_len_n(cur, tag, 0xFFu, Spec::kMap16Tag, Spec::kMap32Tag, n, err) && parse_counted_map<BinaryTagDialect>(cur, n, val_off, sink, read_map_key, err);
+        return Spec::parse_extension(tag, val_off, cur, sink, err);
     }
 
     template <typename Sink>
@@ -598,31 +419,31 @@ struct BinaryTagEmitter {
     static FLEXSER_AINLINE void write_u64_at(char*& __restrict p, uint64_t v) noexcept {
         if (v <= Spec::kPosFixIntMax) *p++ = char(v);
         else if (v <= 0xffu) { *p++ = char(Spec::kUint8Tag); *p++ = char(v); }
-        else if (v <= 0xffffu) write_be16_at(p, Spec::kUint16Tag, uint16_t(v));
-        else if (v <= 0xffffffffULL) write_be32_at(p, Spec::kUint32Tag, uint32_t(v));
-        else write_be64_at(p, Spec::kUint64Tag, v);
+        else if (v <= 0xffffu) write_be_at(p, Spec::kUint16Tag, uint16_t(v));
+        else if (v <= 0xffffffffULL) write_be_at(p, Spec::kUint32Tag, uint32_t(v));
+        else write_be_at(p, Spec::kUint64Tag, v);
     }
     static FLEXSER_AINLINE void write_i64_at(char*& __restrict p, int64_t v) noexcept {
         if (v >= 0) { write_u64_at(p, uint64_t(v)); return; }
         if (v >= static_cast<int8_t>(Spec::kNegFixIntMin)) *p++ = char(int8_t(v));
         else if (v >= -128) { *p++ = char(Spec::kInt8Tag); *p++ = char(int8_t(v)); }
-        else if (v >= -32768) write_be16_at(p, Spec::kInt16Tag, uint16_t(int16_t(v)));
-        else if (v >= INT32_MIN) write_be32_at(p, Spec::kInt32Tag, uint32_t(int32_t(v)));
-        else write_be64_at(p, Spec::kInt64Tag, uint64_t(v));
+        else if (v >= -32768) write_be_at(p, Spec::kInt16Tag, uint16_t(int16_t(v)));
+        else if (v >= INT32_MIN) write_be_at(p, Spec::kInt32Tag, uint32_t(int32_t(v)));
+        else write_be_at(p, Spec::kInt64Tag, uint64_t(v));
     }
     static FLEXSER_AINLINE void write_str_hdr_at(char*& __restrict p, size_t n, uint8_t t8, uint8_t t16, uint8_t t32, bool fix) noexcept {
         constexpr size_t kFixMax = static_cast<uint8_t>(~Spec::kFixStrMask);
         if (fix && n <= kFixMax) [[likely]] *p++ = char(Spec::kFixStrBase | uint8_t(n));
         else if (n <= 0xffu) { *p++ = char(t8); *p++ = char(n); }
-        else if (n <= 0xffffu) write_be16_at(p, t16, uint16_t(n));
-        else write_be32_at(p, t32, uint32_t(n));
+        else if (n <= 0xffffu) write_be_at(p, t16, uint16_t(n));
+        else write_be_at(p, t32, uint32_t(n));
     }
 
     static void emit_null(flexser::detail::ByteSink& s) { s.put_u8(Spec::kNilTag); }
     static void emit_bool(flexser::detail::ByteSink& s, bool v) { s.put_u8(v ? Spec::kTrueTag : Spec::kFalseTag); }
     static void emit_u64(flexser::detail::ByteSink& s, uint64_t v) { s.ensure(9u); char* p = s.raw_cursor(); write_u64_at(p, v); s.set_raw_cursor(p); }
     static void emit_i64(flexser::detail::ByteSink& s, int64_t v) { s.ensure(9u); char* p = s.raw_cursor(); write_i64_at(p, v); s.set_raw_cursor(p); }
-    static void emit_f64(flexser::detail::ByteSink& s, double v) { s.put_tag_be64(Spec::kFloat64Tag, std::bit_cast<uint64_t>(v)); }
+    static void emit_f64(flexser::detail::ByteSink& s, double v) { s.put_tag_be(Spec::kFloat64Tag, std::bit_cast<uint64_t>(v)); }
     static void emit_string(flexser::detail::ByteSink& s, std::string_view sv) {
         s.ensure(5u + sv.size()); char* p = s.raw_cursor();
         write_str_hdr_at(p, sv.size(), Spec::kStr8Tag, Spec::kStr16Tag, Spec::kStr32Tag, true);
@@ -637,15 +458,15 @@ struct BinaryTagEmitter {
     }
     static void begin_array(flexser::detail::ByteSink& s, size_t n) {
         if (n <= Spec::kFixArrMax) s.put_u8(uint8_t(Spec::kFixArrBase | n));
-        else if (n <= 0xffffu) s.put_tag_be16(Spec::kArr16Tag, uint16_t(n));
-        else s.put_tag_be32(Spec::kArr32Tag, uint32_t(n));
+        else if (n <= 0xffffu) s.put_tag_be(Spec::kArr16Tag, uint16_t(n));
+        else s.put_tag_be(Spec::kArr32Tag, uint32_t(n));
     }
     static void before_element(flexser::detail::ByteSink&, size_t) {}
     static void end_array(flexser::detail::ByteSink&) {}
     static void begin_object(flexser::detail::ByteSink& s, size_t n) {
         if (n <= Spec::kFixMapMax) s.put_u8(uint8_t(Spec::kFixMapBase | n));
-        else if (n <= 0xffffu) s.put_tag_be16(Spec::kMap16Tag, uint16_t(n));
-        else s.put_tag_be32(Spec::kMap32Tag, uint32_t(n));
+        else if (n <= 0xffffu) s.put_tag_be(Spec::kMap16Tag, uint16_t(n));
+        else s.put_tag_be(Spec::kMap32Tag, uint32_t(n));
     }
     static void emit_key(flexser::detail::ByteSink& s, std::string_view k, size_t) { emit_string(s, k); }
     static void end_object(flexser::detail::ByteSink&) {}
@@ -659,7 +480,7 @@ struct BinaryTagEmitter {
     }
     static FLEXSER_AINLINE void write_begin_object_unchecked(char*& __restrict p, size_t n) noexcept {
         if (n <= Spec::kFixMapMax) [[likely]] *p++ = char(Spec::kFixMapBase | uint8_t(n));
-        else write_be16_at(p, Spec::kMap16Tag, uint16_t(n));
+        else write_be_at(p, Spec::kMap16Tag, uint16_t(n));
     }
     static FLEXSER_AINLINE void write_end_object_unchecked(char*&) noexcept {}
     static FLEXSER_AINLINE void write_elem_sep_unchecked(char*&) noexcept {}
@@ -670,7 +491,7 @@ struct BinaryTagEmitter {
         if constexpr (std::same_as<Clean, bool>) *p++ = char(v ? Spec::kTrueTag : Spec::kFalseTag);
         else if constexpr (std::is_integral_v<Clean> && std::is_signed_v<Clean>) write_i64_at(p, v);
         else if constexpr (std::is_integral_v<Clean> && std::is_unsigned_v<Clean>) write_u64_at(p, v);
-        else if constexpr (std::is_floating_point_v<Clean>) write_be64_at(p, Spec::kFloat64Tag, std::bit_cast<uint64_t>(double(v)));
+        else if constexpr (std::is_floating_point_v<Clean>) write_be_at(p, Spec::kFloat64Tag, std::bit_cast<uint64_t>(double(v)));
         else if constexpr (reflect::is_byte_span_v<Clean> || reflect::is_byte_vector_v<Clean>) {
             write_str_hdr_at(p, v.size(), Spec::kBin8Tag, Spec::kBin16Tag, Spec::kBin32Tag, false);
             if (!v.empty()) { std::memcpy(p, v.data(), v.size()); p += v.size(); }
@@ -713,4 +534,3 @@ struct BinaryTagEmitter {
         dialect::emit_dom_node<EmitterT>(sink, doc.root());                                           \
         return sink.to_string();                                                                      \
     }
-

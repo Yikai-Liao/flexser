@@ -1,20 +1,6 @@
 // Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
 #pragma once
 
-// ============================================================================
-// core/markup_engine.hpp — Shared Tag/Attribute Markup Engine (`core::markup`)
-// ----------------------------------------------------------------------------
-// Interface Contract:
-//   - Hidden decisions: 64B Highway SIMD tag/attribute scanning, fused text
-//     entity/control-char detection, zero-copy `PullParser`, chunk-size-invariant
-//     `StreamReader`, `Writer` state machine, and two-pass `@attr` + child/plural
-//     reflection serializer (`encode_markup_node`).
-//   - Caller/Format obligations: Supply `Format` tag and an optional prologue/DTD
-//     fallback callback (`PrologueFallbackFn`) for legacy encodings or DTD subsets.
-//   - Failure semantics: Returns `Error{code, byte_offset}` on malformed tags,
-//     mismatched closing tags, depth overflow, or invalid UTF-8/characters.
-// ============================================================================
-
 #include "attribute.hpp"
 #include "byte_sink.hpp"
 #include "document.hpp"
@@ -49,15 +35,7 @@ struct WriteOptions {
 };
 
 enum class EventKind : uint8_t {
-    Eof = 0,
-    StartElement,
-    EmptyElement,
-    EndElement,
-    Text,
-    CData,
-    Comment,
-    PI,
-    Error,
+    Eof = 0, StartElement, EmptyElement, EndElement, Text, CData, Comment, PI, Error,
 };
 
 struct PullEvent {
@@ -74,7 +52,6 @@ struct PullEvent {
     [[nodiscard]] constexpr explicit operator bool() const noexcept {
         return kind != EventKind::Eof && kind != EventKind::Error;
     }
-
     [[nodiscard]] std::string_view unescaped_text() const;
     [[nodiscard]] constexpr AttributeRange attributes() const noexcept { return attrs; }
     [[nodiscard]] Attribute attr(std::string_view key) const noexcept { return attrs.find(key); }
@@ -86,6 +63,54 @@ struct PullEvent {
 
 namespace detail {
 
+[[nodiscard]] constexpr bool xml_space(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+[[nodiscard]] constexpr bool is_valid_xml_char_ref(uint32_t cp) noexcept {
+    return cp == 0x9u || cp == 0xAu || cp == 0xDu || (cp >= 0x20u && cp <= 0xD7FFu) ||
+           (cp >= 0xE000u && cp <= 0xFFFDu) || (cp >= 0x10000u && cp <= 0x10FFFFu);
+}
+
+[[nodiscard]] inline bool ascii_ieq(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + 32) : a[i];
+        const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] + 32) : b[i];
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool valid_enc_name(std::string_view enc) noexcept {
+    if (enc.empty() || static_cast<uint8_t>((enc[0] | 0x20) - 'a') >= 26u) return false;
+    for (char c : enc.substr(1u)) {
+        if (static_cast<uint8_t>((c | 0x20) - 'a') >= 26u &&
+            static_cast<uint8_t>(c - '0') > 9u && c != '.' && c != '_' && c != '-') return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline std::string_view sniff_xml_decl_encoding(std::string_view sv) noexcept {
+    if (!sv.starts_with("<?xml") || sv.size() < 7u || !xml_space(sv[5])) return {};
+    const size_t end = sv.find("?>", 5u);
+    if (end == std::string_view::npos) return {};
+    const std::string_view decl = sv.substr(5u, end - 5u);
+    for (size_t pos = decl.find("encoding"); pos != std::string_view::npos; pos = decl.find("encoding", pos + 8u)) {
+        if (pos == 0 || !xml_space(decl[pos - 1u])) continue;
+        size_t p = pos + 8u;
+        while (p < decl.size() && xml_space(decl[p])) ++p;
+        if (p >= decl.size() || decl[p++] != '=') continue;
+        while (p < decl.size() && xml_space(decl[p])) ++p;
+        if (p < decl.size() && (decl[p] == '"' || decl[p] == '\'')) {
+            const char q = decl[p++];
+            const size_t close = decl.find(q, p);
+            if (close != std::string_view::npos) return decl.substr(p, close - p);
+        }
+    }
+    return {};
+}
+
 struct LexedMarkup;
 
 using PrologueFallbackFn = Result<void> (*)(
@@ -94,9 +119,7 @@ using PrologueFallbackFn = Result<void> (*)(
     Result<void> (*char_check_fn)(std::string_view, const ParseOptions&));
 
 [[nodiscard]] Result<void> parse_markup_dom_hwy(
-    Document& doc, std::string_view raw_input, const ParseOptions& opts,
-    Format fmt, PrologueFallbackFn fallback_fn);
-
+    Document& doc, std::string_view raw_input, const ParseOptions& opts, Format fmt, PrologueFallbackFn fallback_fn);
 [[nodiscard]] size_t find_complete_markup_prefix(std::string_view sv) noexcept;
 void put_markup_escaped(flexser::detail::ByteSink& sink, std::string_view s, bool escape_quotes);
 [[nodiscard]] std::string write_markup_dom_string(const Document& doc, WriteOptions opts);
@@ -111,11 +134,9 @@ class PullParser {
 public:
     explicit PullParser(std::string_view input, bool skip_ws_text = true) noexcept;
     explicit PullParser(std::string_view input, ParseOptions opts) noexcept;
-
     template <typename S>
         requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
     explicit PullParser(S&&, bool = true) = delete;
-
     template <typename S>
         requires std::same_as<std::remove_cvref_t<S>, std::string> && (!std::is_lvalue_reference_v<S>)
     explicit PullParser(S&&, ParseOptions) = delete;
@@ -128,7 +149,6 @@ public:
 private:
     enum class InputPart { Document, FirstFragment, LaterFragment };
     friend class StreamReader;
-
     PullParser(std::string_view input, ParseOptions opts, InputPart part) noexcept;
     bool try_next_text(PullEvent& out) noexcept;
     PullEvent materialize_markup_event(size_t lt, const detail::LexedMarkup& tok);
@@ -137,11 +157,10 @@ private:
     const char* buf_ = nullptr;
     size_t len_ = 0, bom_off_ = 0, pos_ = 0, event_offset_ = 0;
     ParseOptions opts_{};
-    bool begins_document_ = true;
+    bool begins_document_ = true, has_err_ = false;
     StringArena scratch_;
     flexser::detail::SmallStack<std::string_view, 64> stack_;
     Error err_{ErrorCode::Ok, 0, {}};
-    bool has_err_ = false;
 };
 
 class StreamReader {
@@ -152,29 +171,23 @@ public:
 
     template <typename Handler>
     [[nodiscard]] Result<void> feed(std::string_view chunk, Handler&& on_event) {
-        if (chunk.empty()) return Result<void>{};
+        if (chunk.empty()) return {};
         if (!bom_checked_) {
             carry_.append(chunk.data(), chunk.size());
-            if (carry_.size() < 3u) return Result<void>{};
+            if (carry_.size() < 3u) return {};
             bom_checked_ = true;
             std::string_view sv(carry_);
-            if (flexser::detail::strip_utf8_bom(sv) > 0) {
-                carry_.erase(0, 3u);
-                total_consumed_ += 3u;
-            }
+            if (flexser::detail::strip_utf8_bom(sv) > 0) { carry_.erase(0, 3u); total_consumed_ += 3u; }
             return drain_buffer(carry_, false, std::forward<Handler>(on_event));
         }
         if (carry_.empty()) {
             const size_t safe_end = detail::find_complete_markup_prefix(chunk);
             if (safe_end > 0) {
-                auto r = emit_slice(chunk.substr(0, safe_end), on_event);
-                if (!r) return r;
+                if (auto r = emit_slice(chunk.substr(0, safe_end), on_event); !r) return r;
                 total_consumed_ += safe_end;
             }
-            if (safe_end < chunk.size()) {
-                carry_.assign(chunk.data() + safe_end, chunk.size() - safe_end);
-            }
-            return Result<void>{};
+            if (safe_end < chunk.size()) carry_.assign(chunk.data() + safe_end, chunk.size() - safe_end);
+            return {};
         }
         carry_.append(chunk.data(), chunk.size());
         return drain_buffer(carry_, false, std::forward<Handler>(on_event));
@@ -184,80 +197,60 @@ public:
     [[nodiscard]] Result<void> finish(Handler&& on_event) {
         bom_checked_ = true;
         std::string_view sv(carry_);
-        if (total_consumed_ == 0 && flexser::detail::strip_utf8_bom(sv) > 0) {
-            carry_.erase(0, 3u);
-            total_consumed_ += 3u;
-        }
-        if (!carry_.empty()) {
-            auto r = drain_buffer(carry_, true, on_event);
-            if (!r) return r;
-        }
-        if (!open_tags_.empty()) {
-            return Error{ErrorCode::UnclosedTag, total_consumed_, "unclosed tag at end of stream"};
-        }
-        if (opts_.strict_xml && !saw_root_) {
-            return Error{ErrorCode::InvalidSyntax, total_consumed_, "empty markup stream"};
-        }
-        return Result<void>{};
+        if (total_consumed_ == 0 && flexser::detail::strip_utf8_bom(sv) > 0) { carry_.erase(0, 3u); total_consumed_ += 3u; }
+        if (!carry_.empty())
+            if (auto r = drain_buffer(carry_, true, on_event); !r) return r;
+        if (!open_tags_.empty()) return Error{ErrorCode::UnclosedTag, total_consumed_, "unclosed tag at end of stream"};
+        if (opts_.strict_xml && !saw_root_) return Error{ErrorCode::InvalidSyntax, total_consumed_, "empty markup stream"};
+        return {};
     }
 
 private:
     template <typename Handler>
     [[nodiscard]] Result<void> drain_buffer(std::string& buf, bool is_final, Handler&& on_event) {
         const size_t safe_end = is_final ? buf.size() : detail::find_complete_markup_prefix(buf);
-        if (safe_end == 0) return Result<void>{};
-        auto r = emit_slice(std::string_view(buf.data(), safe_end), on_event);
-        if (!r) return r;
+        if (safe_end == 0) return {};
+        if (auto r = emit_slice(std::string_view(buf.data(), safe_end), on_event); !r) return r;
         total_consumed_ += safe_end;
         buf.erase(0, safe_end);
-        return Result<void>{};
+        return {};
     }
 
     template <typename Handler>
     [[nodiscard]] Result<void> emit_slice(std::string_view slice, Handler& on_event) {
         ParseOptions slice_opts = opts_;
         slice_opts.check_tag_balance = false;
-        const auto part = std::exchange(at_document_start_, false)
-            ? PullParser::InputPart::FirstFragment : PullParser::InputPart::LaterFragment;
-        PullParser pp(slice, slice_opts, part);
+        PullParser pp(slice, slice_opts, std::exchange(at_document_start_, false)
+            ? PullParser::InputPart::FirstFragment : PullParser::InputPart::LaterFragment);
         while (PullEvent ev = pp.next()) {
             const size_t offset = total_consumed_ + pp.event_offset_;
             if (ev.kind == EventKind::StartElement || ev.kind == EventKind::EmptyElement) {
-                if (open_tags_.empty() && saw_root_) {
+                if (open_tags_.empty() && saw_root_)
                     return Error{ErrorCode::InvalidSyntax, offset, "multiple root elements in markup stream"};
-                }
                 saw_root_ = true;
                 if (ev.kind == EventKind::StartElement) {
-                    if (open_tags_.size() >= opts_.max_depth) {
+                    if (open_tags_.size() >= opts_.max_depth)
                         return Error{ErrorCode::DepthLimitExceeded, offset, "markup stream depth exceeded"};
-                    }
                     open_tags_.emplace_back(ev.name);
                 }
             } else if (ev.kind == EventKind::EndElement) {
-                if (open_tags_.empty() || open_tags_.back() != ev.name) {
+                if (open_tags_.empty() || open_tags_.back() != ev.name)
                     return Error{ErrorCode::MismatchedClosingTag, offset, "mismatched closing tag in markup stream"};
-                }
                 open_tags_.pop_back();
             } else if ((ev.kind == EventKind::Text || ev.kind == EventKind::CData) && open_tags_.empty()) {
                 return Error{ErrorCode::InvalidSyntax, offset, "text/CDATA outside root element"};
             }
             on_event(ev);
         }
-        if (pp.has_error()) {
-            Error e = pp.error();
-            e.offset += total_consumed_;
-            return e;
-        }
-        return Result<void>{};
+        if (pp.has_error()) { Error e = pp.error(); e.offset += total_consumed_; return e; }
+        return {};
     }
 
     ParseOptions opts_{};
     std::string carry_;
     std::vector<std::string> open_tags_;
     size_t total_consumed_ = 0;
-    bool bom_checked_ = false;
-    bool saw_root_ = false;
-    bool at_document_start_ = true;
+    bool bom_checked_ = false, saw_root_ = false, at_document_start_ = true;
 };
 
 class Writer {
@@ -265,7 +258,7 @@ public:
     explicit Writer(size_t reserve_bytes = 1024) : sink_(reserve_bytes) {}
 
     void open_tag(std::string_view tag) {
-        close_pending_open_bracket();
+        close_pending();
         sink_.put_char('<');
         sink_.put_sv(tag);
         in_open_tag_ = true;
@@ -284,21 +277,15 @@ public:
 
     template <typename T>
     void text(const T& val) {
-        close_pending_open_bracket();
+        close_pending();
         write_scalar_val(val, false);
     }
 
     void close_tag() {
         if (stack_.empty()) return;
         const std::string_view tag = stack_.pop();
-        if (in_open_tag_) {
-            sink_.put_2chars('/', '>');
-            in_open_tag_ = false;
-        } else {
-            sink_.put_2chars('<', '/');
-            sink_.put_sv(tag);
-            sink_.put_char('>');
-        }
+        if (in_open_tag_) { sink_.put_2chars('/', '>'); in_open_tag_ = false; }
+        else { sink_.put_2chars('<', '/'); sink_.put_sv(tag); sink_.put_char('>'); }
     }
 
     [[nodiscard]] std::string finish() {
@@ -307,27 +294,15 @@ public:
     }
 
 private:
-    void close_pending_open_bracket() {
-        if (in_open_tag_) {
-            sink_.put_char('>');
-            in_open_tag_ = false;
-        }
+    void close_pending() {
+        if (in_open_tag_) { sink_.put_char('>'); in_open_tag_ = false; }
     }
 
     template <typename T>
     void write_scalar_val(const T& val, bool escape_quotes) {
-        using Clean = std::remove_cvref_t<T>;
-        if constexpr (std::is_same_v<Clean, bool>) {
-            sink_.put_bool(val);
-        } else if constexpr (std::is_integral_v<Clean> && std::is_signed_v<Clean>) {
-            sink_.put_i64(static_cast<int64_t>(val));
-        } else if constexpr (std::is_integral_v<Clean> && std::is_unsigned_v<Clean>) {
-            sink_.put_u64(static_cast<uint64_t>(val));
-        } else if constexpr (std::is_floating_point_v<Clean>) {
-            sink_.put_f64(val);
-        } else {
-            detail::put_markup_escaped(sink_, std::string_view(val), escape_quotes);
-        }
+        sink_.put_scalar_or_str<num::FloatStyle::ForceDecimal>(val, [&](std::string_view sv) {
+            detail::put_markup_escaped(sink_, sv, escape_quotes);
+        });
     }
 
     flexser::detail::ByteSink sink_;
@@ -338,52 +313,37 @@ private:
 namespace detail {
 
 template <typename T>
-void encode_markup_node(Writer& w, std::string_view tag, const T& val);
+void encode_markup_node(Writer& w, std::string_view tag, const T& raw_val);
 
-template <typename F>
-void encode_markup_attr_pass(Writer& w, std::string_view fname, const F& raw_field) {
+template <bool AttrPass, typename F>
+void encode_markup_field(Writer& w, std::string_view fname, const F& raw_field) {
     const auto& field = serde::detail::unwrap_rename(raw_field);
     using Clean = std::remove_cvref_t<decltype(field)>;
-    if constexpr (reflect::is_attr_v<Clean>) {
-        using Inner = typename Clean::value_type;
-        if constexpr (reflect::is_optional_v<Inner>) {
-            if (field.get().has_value()) w.attr(fname, *field.get());
-        } else {
-            w.attr(fname, field.get());
+    if constexpr (AttrPass) {
+        if constexpr (reflect::is_attr_v<Clean>) {
+            if constexpr (reflect::is_optional_v<typename Clean::value_type>) {
+                if (field.get().has_value()) w.attr(fname, *field.get());
+            } else w.attr(fname, field.get());
         }
-    }
-}
-
-template <typename F>
-void encode_markup_child_pass(Writer& w, std::string_view fname, const F& raw_field) {
-    const auto& field = serde::detail::unwrap_rename(raw_field);
-    using Clean = std::remove_cvref_t<decltype(field)>;
-    if constexpr (reflect::is_attr_v<Clean>) {
-        return;
-    } else if constexpr (reflect::is_text_v<Clean>) {
-        using Inner = typename Clean::value_type;
-        if constexpr (reflect::is_optional_v<Inner>) {
-            if (field.get().has_value()) w.text(*field.get());
-        } else {
-            w.text(field.get());
-        }
-    } else if constexpr (reflect::is_optional_v<Clean>) {
-        if (field.has_value()) encode_markup_node(w, fname, *field);
-    } else if constexpr (reflect::is_vector_v<Clean>) {
-        const std::string_view item_tag = reflect::singularize_plural(fname);
-        if (item_tag != fname) {
+    } else if constexpr (!reflect::is_attr_v<Clean>) {
+        if constexpr (reflect::is_text_v<Clean>) {
+            if constexpr (reflect::is_optional_v<typename Clean::value_type>) {
+                if (field.get().has_value()) w.text(*field.get());
+            } else w.text(field.get());
+        } else if constexpr (reflect::is_optional_v<Clean>) {
+            if (field.has_value()) encode_markup_node(w, fname, *field);
+        } else if constexpr (reflect::is_vector_v<Clean>) {
+            const std::string_view item_tag = reflect::singularize_plural(fname);
+            if (item_tag != fname) {
+                w.open_tag(fname);
+                for (const auto& item : field) encode_markup_node(w, item_tag, item);
+                w.close_tag();
+            } else for (const auto& item : field) encode_markup_node(w, fname, item);
+        } else if constexpr (reflect::is_string_map_v<Clean>) {
             w.open_tag(fname);
-            for (const auto& item : field) encode_markup_node(w, item_tag, item);
+            for (const auto& [k, v] : field) encode_markup_node(w, k, v);
             w.close_tag();
-        } else {
-            for (const auto& item : field) encode_markup_node(w, fname, item);
-        }
-    } else if constexpr (reflect::is_string_map_v<Clean>) {
-        w.open_tag(fname);
-        for (const auto& [k, v] : field) encode_markup_node(w, k, v);
-        w.close_tag();
-    } else {
-        encode_markup_node(w, fname, field);
+        } else encode_markup_node(w, fname, field);
     }
 }
 
@@ -391,32 +351,19 @@ template <typename T>
 void encode_markup_node(Writer& w, std::string_view tag, const T& raw_val) {
     const auto& val = serde::detail::unwrap_rename(raw_val);
     using Clean = std::remove_cvref_t<decltype(val)>;
+    w.open_tag(tag);
     if constexpr (reflect::is_vector_v<Clean>) {
-        w.open_tag(tag);
         const std::string_view item_tag = reflect::singularize_plural(tag);
         const std::string_view sub_tag = (item_tag != tag) ? item_tag : std::string_view("item");
         for (const auto& item : val) encode_markup_node(w, sub_tag, item);
-        w.close_tag();
     } else if constexpr (reflect::is_string_map_v<Clean>) {
-        w.open_tag(tag);
         for (const auto& [k, v] : val) encode_markup_node(w, k, v);
-        w.close_tag();
     } else if constexpr (reflect::ReflectableAggregate<Clean>) {
-        w.open_tag(tag);
-        reflect::for_each_field(val, [&](std::string_view fn, const auto& f, auto) {
-            encode_markup_attr_pass(w, fn, f);
-        });
-        reflect::for_each_field(val, [&](std::string_view fn, const auto& f, auto) {
-            encode_markup_child_pass(w, fn, f);
-        });
-        w.close_tag();
-    } else {
-        w.open_tag(tag);
-        w.text(val);
-        w.close_tag();
-    }
+        reflect::for_each_field(val, [&](std::string_view fn, const auto& f, auto) { encode_markup_field<true>(w, fn, f); });
+        reflect::for_each_field(val, [&](std::string_view fn, const auto& f, auto) { encode_markup_field<false>(w, fn, f); });
+    } else w.text(val);
+    w.close_tag();
 }
 
 } // namespace detail
-
 } // namespace flexser::core::markup

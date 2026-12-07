@@ -2,11 +2,7 @@
 #pragma once
 
 // ============================================================================
-// core/numbers.hpp — Fast Inline SWAR/Radix-100 + Out-of-Line Pow5 Table
-// ----------------------------------------------------------------------------
-// Moves the 651-entry 192-bit `kPow5Table` out of headers into `libflexser` so
-// user `.cpp` files skip 651 constexpr multi-precision divisions on every TU
-// while keeping the `exp10 in [-22, 22]` `(mant >> 53) == 0` fast path 100% inline!
+// core/numbers.hpp — Single Authority for SWAR, Eisel-Lemire & Radix-100 Numerics
 // ============================================================================
 
 #include "macros.hpp"
@@ -29,8 +25,7 @@
 namespace flexser::num {
 
 [[nodiscard]] constexpr std::string_view trim_ascii(std::string_view s) noexcept {
-    size_t b = 0;
-    size_t e = s.size();
+    size_t b = 0, e = s.size();
     while (b < e && static_cast<uint8_t>(s[b]) <= 0x20u) ++b;
     while (e > b && static_cast<uint8_t>(s[e - 1]) <= 0x20u) --e;
     return s.substr(b, e - b);
@@ -44,14 +39,10 @@ namespace detail {
 
 [[nodiscard]] FLEXSER_AINLINE NumLexKind scan_strict_decimal(const char* p, size_t len) noexcept {
     if (len == 0) return NumLexKind::Invalid;
-    size_t i = 0;
-    if (p[0] == '-') {
-        if (len == 1) return NumLexKind::Invalid;
-        i = 1;
-    }
+    size_t i = (p[0] == '-') ? 1u : 0u;
+    if (i == len) return NumLexKind::Invalid;
     if (p[i] == '0') {
-        ++i;
-        if (i < len && static_cast<uint8_t>(p[i] - '0') <= 9u) return NumLexKind::Invalid;
+        if (++i < len && static_cast<uint8_t>(p[i] - '0') <= 9u) return NumLexKind::Invalid;
     } else if (static_cast<uint8_t>(p[i] - '1') <= 8u) {
         do { ++i; } while (i < len && static_cast<uint8_t>(p[i] - '0') <= 9u);
     } else {
@@ -62,8 +53,7 @@ namespace detail {
     bool is_flt = false;
     if (p[i] == '.') {
         is_flt = true;
-        ++i;
-        if (i >= len || static_cast<uint8_t>(p[i] - '0') > 9u) return NumLexKind::Invalid;
+        if (++i >= len || static_cast<uint8_t>(p[i] - '0') > 9u) return NumLexKind::Invalid;
         do { ++i; } while (i < len && static_cast<uint8_t>(p[i] - '0') <= 9u);
     }
     if (i < len && (p[i] == 'e' || p[i] == 'E')) {
@@ -94,6 +84,14 @@ namespace detail {
     return true;
 }
 
+[[nodiscard]] FLEXSER_AINLINE uint32_t swar_digit_run8(const char* p) noexcept {
+    const uint64_t w = ::flexser::detail::load_u64_le(p);
+    const uint64_t d = w - 0x3030303030303030ULL;
+    const uint64_t gt9 = w + 0x4646464646464646ULL;
+    const uint64_t mask = (d | gt9) & 0x8080808080808080ULL;
+    return mask == 0 ? 8u : static_cast<uint32_t>(std::countr_zero(mask) >> 3);
+}
+
 [[nodiscard]] FLEXSER_AINLINE uint64_t fold_8_digits_le(uint64_t w) noexcept {
     uint64_t v = w - 0x3030303030303030ULL;
     v = ((v * 2561ULL) >> 8) & 0x00FF00FF00FF00FFULL;
@@ -102,21 +100,9 @@ namespace detail {
 }
 
 [[nodiscard]] FLEXSER_AINLINE bool all_8_ascii_digits(uint64_t w) noexcept {
-    const uint64_t sub = w - 0x3030303030303030ULL;
-    const uint64_t add = w + 0x4646464646464646ULL;
-    return ((sub | add) & 0x8080808080808080ULL) == 0;
+    return (((w - 0x3030303030303030ULL) | (w + 0x4646464646464646ULL)) & 0x8080808080808080ULL) == 0;
 }
 
-[[nodiscard]] FLEXSER_AINLINE size_t swar_digit_run8(const char* p) noexcept {
-    uint64_t w = 0;
-    std::memcpy(&w, p, 8u);
-    constexpr uint64_t kZero = 0x3030303030303030ULL;
-    constexpr uint64_t kNine = 0x3939393939393939ULL;
-    const uint64_t non = (w | (w - kZero) | (kNine - w)) & 0x8080808080808080ULL;
-    return non == 0ULL ? 8u : static_cast<size_t>(std::countr_zero(non) >> 3);
-}
-
-// Branchless SWAR conversion of `1 <= r <= 8` leading ASCII digits in `raw_le` (little-endian).
 [[nodiscard]] FLEXSER_AINLINE uint64_t swar_parse_1_to_8_digits_le(uint64_t raw_le, size_t r) noexcept {
     uint64_t v = (raw_le & 0x0F0F0F0F0F0F0F0FULL) << ((8u - r) * 8u);
     v = ((v & 0x00FF00FF00FF00FFULL) * 10ULL) + ((v >> 8) & 0x00FF00FF00FF00FFULL);
@@ -127,6 +113,59 @@ namespace detail {
 inline constexpr std::array<uint64_t, 9> kPow10U64_8 = {
     1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL, 10000000ULL, 100000000ULL
 };
+
+// Shared safe-zone (`p < end - 64`) SWAR decimal integer reader parameterized by `StopLut` and `IntT`.
+template <const auto& StopLut, typename IntT>
+[[nodiscard]] FLEXSER_AINLINE bool scan_swar_int(const char*& __restrict p, IntT& out) noexcept {
+    constexpr uint64_t kZero = 0x3030303030303030ULL;
+    constexpr uint64_t kNine = 0x3939393939393939ULL;
+    constexpr uint64_t kHi   = 0x8080808080808080ULL;
+    const uint32_t neg = (std::is_signed_v<IntT> && *p == '-') ? 1u : 0u;
+    if (!neg && *p == '0') {
+        if (!StopLut[static_cast<uint8_t>(p[1])]) [[unlikely]] return false;
+        out = 0;
+        ++p;
+        return true;
+    }
+    if (static_cast<uint8_t>(p[neg] - '1') >= 9u) [[unlikely]] return false;
+    const uint64_t wi = flexser::detail::load_u64_le(p + neg);
+    const uint64_t noni = (wi | (wi - kZero) | (kNine - wi)) & kHi;
+    if (noni != 0ULL) [[likely]] {
+        const size_t r = static_cast<size_t>(std::countr_zero(noni) >> 3);
+        if (!StopLut[static_cast<uint8_t>(p[neg + r])]) [[unlikely]] return false;
+        const uint64_t uv = swar_parse_1_to_8_digits_le(wi, r);
+        if constexpr (std::is_unsigned_v<IntT>) {
+            if (uv > static_cast<uint64_t>(std::numeric_limits<IntT>::max())) [[unlikely]] return false;
+            out = static_cast<IntT>(uv);
+        } else {
+            const int64_t sv = neg ? -static_cast<int64_t>(uv) : static_cast<int64_t>(uv);
+            if (sv < static_cast<int64_t>(std::numeric_limits<IntT>::min()) ||
+                sv > static_cast<int64_t>(std::numeric_limits<IntT>::max())) [[unlikely]] return false;
+            out = static_cast<IntT>(sv);
+        }
+        p += neg + r;
+        return true;
+    }
+    if constexpr (sizeof(IntT) == 8u) {
+        const uint64_t wi2 = flexser::detail::load_u64_le(p + neg + 8u);
+        const uint64_t noni2 = (wi2 | (wi2 - kZero) | (kNine - wi2)) & kHi;
+        if (noni2 != 0ULL) [[likely]] {
+            const size_t r2 = static_cast<size_t>(std::countr_zero(noni2) >> 3);
+            if (!StopLut[static_cast<uint8_t>(p[neg + 8u + r2])]) [[unlikely]] return false;
+            const uint64_t uv = swar_parse_1_to_8_digits_le(wi, 8u) * kPow10U64_8[r2] +
+                                swar_parse_1_to_8_digits_le(wi2, r2);
+            if constexpr (std::is_unsigned_v<IntT>) {
+                out = uv;
+            } else {
+                if (uv > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) [[unlikely]] return false;
+                out = neg ? -static_cast<int64_t>(uv) : static_cast<int64_t>(uv);
+            }
+            p += neg + 8u + r2;
+            return true;
+        }
+    }
+    return false;
+}
 
 struct U128 { uint64_t hi; uint64_t lo; };
 
@@ -143,7 +182,6 @@ struct U128 { uint64_t hi; uint64_t lo; };
 #endif
 }
 
-// Compiled out-of-line in `src/core/core_runtime.cpp`
 [[nodiscard]] bool eisel_lemire_table_convert(
     uint64_t mant, int32_t exp10, bool neg, double& out, bool truncated) noexcept;
 [[nodiscard]] std::optional<uint64_t> parse_u64_long_or_prefixed(std::string_view sv) noexcept;
@@ -160,10 +198,7 @@ template <typename T>
     return true;
 }
 
-struct SmallPow5Entry {
-    uint64_t hi;
-    int32_t exp2;
-};
+struct SmallPow5Entry { uint64_t hi; int32_t exp2; };
 
 inline constexpr std::array<SmallPow5Entry, 22> kNegPow5_1_to_22 = []() consteval {
     std::array<SmallPow5Entry, 22> tbl{};
@@ -173,20 +208,19 @@ inline constexpr std::array<SmallPow5Entry, 22> kNegPow5_1_to_22 = []() consteva
         uint32_t limbs[6] = {
             static_cast<uint32_t>(w2 >> 32), static_cast<uint32_t>(w2),
             static_cast<uint32_t>(w1 >> 32), static_cast<uint32_t>(w1),
-            static_cast<uint32_t>(w0 >> 32), static_cast<uint32_t>(w0)
-        };
+            static_cast<uint32_t>(w0 >> 32), static_cast<uint32_t>(w0)};
         uint64_t rem = static_cast<uint64_t>(limbs[0]) >> 30;
-        uint32_t q_limbs[6]{};
+        uint32_t ql[6]{};
         for (int k = 0; k < 6; ++k) {
             const uint32_t next_bits = (k + 1 < 6) ? (limbs[k + 1] >> 30) : 0u;
             const uint64_t cur64 = (rem << 32) | ((limbs[k] << 2) | next_bits);
-            q_limbs[k] = static_cast<uint32_t>(cur64 / 5ULL);
+            ql[k] = static_cast<uint32_t>(cur64 / 5ULL);
             rem = cur64 % 5ULL;
         }
         e2 -= 2;
-        w2 = (static_cast<uint64_t>(q_limbs[0]) << 32) | q_limbs[1];
-        w1 = (static_cast<uint64_t>(q_limbs[2]) << 32) | q_limbs[3];
-        w0 = (static_cast<uint64_t>(q_limbs[4]) << 32) | q_limbs[5];
+        w2 = (static_cast<uint64_t>(ql[0]) << 32) | ql[1];
+        w1 = (static_cast<uint64_t>(ql[2]) << 32) | ql[3];
+        w0 = (static_cast<uint64_t>(ql[4]) << 32) | ql[5];
         if ((w2 >> 63) == 0) {
             e2 -= 1;
             w2 = (w2 << 1) | (w1 >> 63);
@@ -200,15 +234,11 @@ inline constexpr std::array<SmallPow5Entry, 22> kNegPow5_1_to_22 = []() consteva
     return tbl;
 }();
 
-static_assert(kNegPow5_1_to_22[3].hi == 0xd1b71758e219652cULL);
-static_assert(kNegPow5_1_to_22[7].hi == 0xabcc77118461cefdULL);
-
 [[nodiscard]] FLEXSER_AINLINE bool eisel_lemire_convert(
-    uint64_t mant, int /*digits*/, int32_t exp10, bool neg, double& out, bool truncated = false) noexcept {
+    uint64_t mant, int, int32_t exp10, bool neg, double& out, bool truncated = false) noexcept {
     static constexpr double kExactPow10[23] = {
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
-        1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
-    };
+        1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
     if (!truncated) [[likely]] {
         if (exp10 < 0 && exp10 >= -22) [[likely]] {
             const int lz = std::countl_zero(mant);
@@ -242,32 +272,20 @@ static_assert(kNegPow5_1_to_22[7].hi == 0xabcc77118461cefdULL);
     return eisel_lemire_table_convert(mant, exp10, neg, out, truncated);
 }
 
-template <int DecNegExp, uint64_t P5Hi, int32_t P5Exp2>
-[[nodiscard]] FLEXSER_AINLINE bool matches_scaled_pow10(uint64_t scaled, double abs_v, double div_pow10) noexcept {
+[[nodiscard]] FLEXSER_AINLINE bool matches_scaled_e_minus8(uint64_t scaled, double abs_v) noexcept {
     const int lz = std::countl_zero(scaled);
-    const U128 prod = mul_u64_u64(scaled << lz, P5Hi);
+    const U128 prod = mul_u64_u64(scaled << lz, 0xabcc77118461cefdULL);
     const uint32_t top_bit = static_cast<uint32_t>(prod.hi >> 63);
     const uint64_t z_hi = (top_bit == 0u) ? ((prod.hi << 1) | (prod.lo >> 63)) : prod.hi;
     const uint64_t low11 = z_hi & 0x7FFULL;
     if ((z_hi & 0x3FFULL) >= 0x3FEULL || (low11 >= 0x3FFULL && low11 <= 0x401ULL)) [[unlikely]] {
-        return static_cast<double>(scaled) / div_pow10 == abs_v;
+        return static_cast<double>(scaled) / 100000000.0 == abs_v;
     }
-    int32_t biased_exp = (DecNegExp + P5Exp2 - lz + 63 + static_cast<int32_t>(top_bit)) + 1023;
+    int32_t biased_exp = (-27 - lz + 63 + static_cast<int32_t>(top_bit)) + 1023;
     uint64_t mant53 = (z_hi >> 11) + ((z_hi >> 10) & 1ULL);
-    if (mant53 >= (uint64_t{1} << 53)) {
-        mant53 >>= 1;
-        ++biased_exp;
-    }
+    if (mant53 >= (uint64_t{1} << 53)) { mant53 >>= 1; ++biased_exp; }
     const uint64_t bits = (static_cast<uint64_t>(biased_exp) << 52) | (mant53 & ((uint64_t{1} << 52) - 1u));
     return bits == std::bit_cast<uint64_t>(abs_v);
-}
-
-[[nodiscard]] FLEXSER_AINLINE bool matches_scaled_e_minus4(uint64_t scaled, double abs_v) noexcept {
-    return matches_scaled_pow10<-4, 0xd1b71758e219652cULL, -10>(scaled, abs_v, 10000.0);
-}
-
-[[nodiscard]] FLEXSER_AINLINE bool matches_scaled_e_minus8(uint64_t scaled, double abs_v) noexcept {
-    return matches_scaled_pow10<-8, 0xabcc77118461cefdULL, -19>(scaled, abs_v, 100000000.0);
 }
 
 template <typename T>
@@ -289,23 +307,19 @@ template <typename T>
         if (p[i] == '0') {
             if (i + 1u != len) return false;
         } else if (static_cast<uint8_t>(p[i] - '1') <= 8u) {
-            const size_t d_len = len - i;
-            if (d_len <= 19u) [[likely]] {
-                do {
-                    const uint8_t d = static_cast<uint8_t>(p[i] - '0');
-                    if (d > 9u) return false;
-                    acc = acc * 10ULL + d;
-                    ++i;
-                } while (i < len);
-            } else {
-                return fallback_parse_strict_int<T>(p, len, out);
-            }
+            if (len - i > 19u) [[unlikely]] return fallback_parse_strict_int<T>(p, len, out);
+            do {
+                const uint8_t d = static_cast<uint8_t>(p[i++] - '0');
+                if (d > 9u) return false;
+                acc = acc * 10ULL + d;
+            } while (i < len);
         } else {
             return false;
         }
         if constexpr (std::is_signed_v<T>) {
             constexpr uint64_t kMaxPos = static_cast<uint64_t>(std::numeric_limits<T>::max());
-            constexpr uint64_t kMaxNeg = static_cast<uint64_t>(-(static_cast<int64_t>(std::numeric_limits<T>::min() + 1))) + 1ULL;
+            constexpr uint64_t kMaxNeg =
+                static_cast<uint64_t>(-(static_cast<int64_t>(std::numeric_limits<T>::min() + 1))) + 1ULL;
             if (neg) {
                 if (acc > kMaxNeg) return false;
                 out = (acc == kMaxNeg) ? std::numeric_limits<T>::min() : static_cast<T>(-static_cast<int64_t>(acc));
@@ -320,72 +334,41 @@ template <typename T>
         return true;
     } else if constexpr ((std::same_as<T, double> || std::same_as<T, float>) &&
                          std::numeric_limits<T>::is_iec559 && FLT_EVAL_METHOD == 0) {
-        size_t i = 0;
         const bool neg = (p[0] == '-');
-        if (neg) {
-            if (len == 1) return false;
-            i = 1;
-        }
+        size_t i = neg ? 1u : 0u;
+        if (i == len) return false;
         uint64_t mant = 0;
         int digits = 0;
         int32_t exp10 = 0;
         bool truncated = false;
 
-        if (len - i <= 18u) [[likely]] {
-            if (p[i] == '0') {
-                ++i;
-                if (i < len && static_cast<uint8_t>(p[i] - '0') <= 9u) return false;
-            } else if (static_cast<uint8_t>(p[i] - '1') <= 8u) {
-                do {
-                    mant = mant * 10ULL + static_cast<uint8_t>(p[i] - '0');
-                    ++i;
-                } while (i < len && static_cast<uint8_t>(p[i] - '0') <= 9u);
-            } else {
-                return false;
-            }
-            if (i < len && p[i] == '.') {
-                const size_t frac_start = ++i;
-                if (i >= len || static_cast<uint8_t>(p[i] - '0') > 9u) return false;
-                do {
-                    mant = mant * 10ULL + static_cast<uint8_t>(p[i] - '0');
-                    ++i;
-                } while (i < len && static_cast<uint8_t>(p[i] - '0') <= 9u);
-                exp10 = -static_cast<int32_t>(i - frac_start);
-            }
+        if (p[i] == '0') {
+            if (++i < len && static_cast<uint8_t>(p[i] - '0') <= 9u) return false;
+        } else if (static_cast<uint8_t>(p[i] - '1') <= 8u) {
+            do {
+                const uint8_t d = static_cast<uint8_t>(p[i++] - '0');
+                if (digits < 19) { mant = mant * 10ULL + d; ++digits; }
+                else { ++exp10; if (d != 0) truncated = true; }
+            } while (i < len && static_cast<uint8_t>(p[i] - '0') <= 9u);
         } else {
-            if (p[i] == '0') {
-                ++i;
-                if (i < len && static_cast<uint8_t>(p[i] - '0') <= 9u) return false;
-            } else if (static_cast<uint8_t>(p[i] - '1') <= 8u) {
-                do {
-                    const uint8_t d = static_cast<uint8_t>(p[i] - '0');
-                    if (digits < 19) { mant = mant * 10ULL + d; ++digits; }
-                    else { ++exp10; if (d != 0) truncated = true; }
-                    ++i;
-                } while (i < len && static_cast<uint8_t>(p[i] - '0') <= 9u);
-            } else {
-                return false;
-            }
-            if (i < len && p[i] == '.') {
-                ++i;
-                if (i >= len || static_cast<uint8_t>(p[i] - '0') > 9u) return false;
-                do {
-                    const uint8_t d = static_cast<uint8_t>(p[i] - '0');
-                    if (mant != 0 || d != 0) {
-                        if (digits < 19) { mant = mant * 10ULL + d; ++digits; --exp10; }
-                        else if (d != 0) { truncated = true; }
-                    } else {
-                        --exp10;
-                    }
-                    ++i;
-                } while (i < len && static_cast<uint8_t>(p[i] - '0') <= 9u);
-            }
+            return false;
         }
-
+        if (i < len && p[i] == '.') {
+            if (++i >= len || static_cast<uint8_t>(p[i] - '0') > 9u) return false;
+            do {
+                const uint8_t d = static_cast<uint8_t>(p[i++] - '0');
+                if (mant != 0 || d != 0) {
+                    if (digits < 19) { mant = mant * 10ULL + d; ++digits; --exp10; }
+                    else if (d != 0) truncated = true;
+                } else {
+                    --exp10;
+                }
+            } while (i < len && static_cast<uint8_t>(p[i] - '0') <= 9u);
+        }
         if (i < len && (p[i] == 'e' || p[i] == 'E')) {
             ++i;
-            bool exp_neg = false;
-            if (i < len && (p[i] == '+' || p[i] == '-')) { exp_neg = (p[i] == '-'); ++i; }
+            const bool exp_neg = (i < len && p[i] == '-');
+            if (i < len && (p[i] == '+' || p[i] == '-')) ++i;
             if (i >= len || static_cast<uint8_t>(p[i] - '0') > 9u) return false;
             int32_t e_acc = 0;
             do {
@@ -394,12 +377,8 @@ template <typename T>
             } while (i < len && static_cast<uint8_t>(p[i] - '0') <= 9u);
             exp10 += exp_neg ? -e_acc : e_acc;
         }
-
         if (i != len) [[unlikely]] return false;
-        if (mant == 0) {
-            out = neg ? static_cast<T>(-0.0) : static_cast<T>(0.0);
-            return true;
-        }
+        if (mant == 0) { out = neg ? static_cast<T>(-0.0) : static_cast<T>(0.0); return true; }
 
         if constexpr (std::same_as<T, double>) {
             return eisel_lemire_convert(mant, digits, exp10, neg, out, truncated) ||
@@ -462,7 +441,6 @@ template <typename T>
     if (sv.empty()) return std::nullopt;
     const char* p = sv.data();
     const size_t len = sv.size();
-
     if constexpr (std::endian::native == std::endian::little) {
         if (len == 8u) {
             uint64_t w = 0;
@@ -491,8 +469,6 @@ template <typename T>
     return detail::parse_u64_long_or_prefixed(sv);
 }
 
-// Canonical signed decimal integer (`[+-]?(0|[1-9][0-9]*)`), rejecting leading zeros (`00`, `-01`).
-// Single authority for strict base-10 integer tokens across YAML, TOML, JSON, CSV, and config dialects.
 [[nodiscard]] FLEXSER_AINLINE bool parse_decimal_i64(std::string_view v, int64_t& out) noexcept {
     if (v.empty()) [[unlikely]] return false;
     const char* p = v.data();
@@ -501,8 +477,7 @@ template <typename T>
     if (*p == '-' || *p == '+') {
         neg = (*p == '-');
         ++p;
-        --n;
-        if (n == 0u) [[unlikely]] return false;
+        if (--n == 0u) [[unlikely]] return false;
     }
     if (*p == '0') {
         if (n != 1u) [[unlikely]] return false;
@@ -515,17 +490,6 @@ template <typename T>
             std::memcpy(&w, p, 8u);
             if (!detail::all_8_ascii_digits(w)) return false;
             const int64_t iv = static_cast<int64_t>(detail::fold_8_digits_le(w));
-            out = neg ? -iv : iv;
-            return true;
-        }
-        if (n == 4u) {
-            uint32_t w4 = 0;
-            std::memcpy(&w4, p, 4u);
-            const uint32_t sub = w4 - 0x30303030u;
-            const uint32_t add = w4 + 0x46464646u;
-            if (((sub | add) & 0x80808080u) != 0u) return false;
-            uint32_t t = ((sub * 2561u) >> 8) & 0x00FF00FFu;
-            const int64_t iv = static_cast<int64_t>((t & 0xFFFFu) * 100u + (t >> 16));
             out = neg ? -iv : iv;
             return true;
         }
@@ -592,17 +556,13 @@ template <typename T>
     } else if constexpr (std::is_floating_point_v<T>) {
         if constexpr (std::same_as<T, float>) {
             sv = trim_ascii(sv);
-            if (sv.empty()) return std::nullopt;
-            if (sv.find('_') == std::string_view::npos) {
+            if (!sv.empty() && sv.find('_') == std::string_view::npos) {
                 float fv = 0.0f;
                 if (detail::read_strict_number<float>(sv, fv)) return fv;
             }
-            const auto dv = parse_f64(sv);
-            return dv ? std::optional<float>(static_cast<float>(*dv)) : std::nullopt;
-        } else {
-            const auto v = parse_f64(sv);
-            return v ? std::optional<T>(static_cast<T>(*v)) : std::nullopt;
         }
+        const auto v = parse_f64(sv);
+        return v ? std::optional<T>(static_cast<T>(*v)) : std::nullopt;
     } else if constexpr (std::is_same_v<T, std::string_view>) {
         return sv;
     } else if constexpr (std::is_same_v<T, std::string>) {
@@ -630,7 +590,7 @@ FLEXSER_AINLINE char* write_u64_radix100(char* out, uint64_t v) noexcept {
     if (v < 10000ULL) {
         const uint32_t hi = static_cast<uint32_t>(v / 100ULL);
         const uint32_t lo = static_cast<uint32_t>(v % 100ULL);
-        if (hi < 10u) { *out++ = static_cast<char>('0' + hi); }
+        if (hi < 10u) *out++ = static_cast<char>('0' + hi);
         else { std::memcpy(out, &kDigitPairs[static_cast<size_t>(hi * 2)], 2); out += 2; }
         std::memcpy(out, &kDigitPairs[static_cast<size_t>(lo * 2)], 2);
         return out + 2;
@@ -668,10 +628,9 @@ FLEXSER_AINLINE char* format_f64_into(char* first, char* last, T v) noexcept {
             if (v < 0) { std::memcpy(first, "-inf", 4); return first + 4; }
             std::memcpy(first, "inf", 3);
             return first + 3;
-        } else {
-            std::memcpy(first, "null", 4);
-            return first + 4;
         }
+        std::memcpy(first, "null", 4);
+        return first + 4;
     }
 
     if (v == static_cast<T>(0)) {
@@ -686,8 +645,7 @@ FLEXSER_AINLINE char* format_f64_into(char* first, char* last, T v) noexcept {
         const bool neg = std::signbit(v);
         const double abs_v = neg ? -v : v;
         auto emit_4frac_trimmed = [&](char* out, uint32_t frac) noexcept -> char* {
-            const uint32_t hi2 = frac / 100u;
-            const uint32_t lo2 = frac - hi2 * 100u;
+            const uint32_t hi2 = frac / 100u, lo2 = frac - hi2 * 100u;
             if (lo2 == 0u) {
                 if ((hi2 % 10u) == 0u) *out++ = static_cast<char>('0' + (hi2 / 10u));
                 else { std::memcpy(out, &kDigitPairs[static_cast<size_t>(hi2 * 2u)], 2u); out += 2; }
@@ -709,8 +667,7 @@ FLEXSER_AINLINE char* format_f64_into(char* first, char* last, T v) noexcept {
                 out = write_u64_radix100(out, int_part);
                 if (frac8 != 0u) {
                     *out++ = '.';
-                    const uint32_t hi4 = frac8 / 10000u;
-                    const uint32_t lo4 = frac8 - hi4 * 10000u;
+                    const uint32_t hi4 = frac8 / 10000u, lo4 = frac8 - hi4 * 10000u;
                     if (lo4 == 0u) {
                         out = emit_4frac_trimmed(out, hi4);
                     } else {
