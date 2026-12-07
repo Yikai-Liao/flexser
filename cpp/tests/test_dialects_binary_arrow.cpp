@@ -364,7 +364,80 @@ static void test_unified_brace_and_config_dialects() {
     assert(!flexser::deb822::validate(" orphaned_continuation\n").has_value());
 }
 
+struct UnifiedSubCfg {
+    std::string host;
+    int64_t port = 0;
+    bool tls = false;
+};
+
+struct UnifiedAppCfg {
+    UnifiedSubCfg primary;
+    std::vector<UnifiedSubCfg> replicas;
+};
+
+void test_frame_codec_unified_fast_paths() {
+    // 1. Bencode PreFormattedKeys (DecimalColon) fast struct & sequence roundtrip
+    std::vector<DialectItem> items = {
+        {7, "alpha", 12.5, true},
+        {8, "beta", -3.25, false},
+    };
+    const std::string benc = flexser::to_bencode(items);
+    auto benc_rt = flexser::from_bencode<std::vector<DialectItem>>(benc);
+    assert(benc_rt.has_value() && benc_rt->size() == 2);
+    assert((*benc_rt)[0].id == 7 && (*benc_rt)[0].name == "alpha" && (*benc_rt)[0].active);
+    assert((*benc_rt)[1].id == 8 && (*benc_rt)[1].name == "beta" && !(*benc_rt)[1].active);
+
+    // 2. CSV header-compiled column permutation + reuse with omitted columns
+    constexpr std::string_view kPermCsv =
+        "active,name,extra_col,id,score\ntrue,perm_one,ignored,42,9.5\nfalse,\"quoted,\"\"two\"\"\",skip,43,1.25\n";
+    std::vector<DialectItem> csv_rows = {{999, "stale", 99.0, false}};
+    assert(flexser::csv::read_direct_into(kPermCsv, csv_rows).has_value());
+    assert(csv_rows.size() == 2);
+    assert(csv_rows[0].id == 42 && csv_rows[0].name == "perm_one" && csv_rows[0].active && csv_rows[0].score == 9.5);
+    assert(csv_rows[1].id == 43 && csv_rows[1].name == "quoted,\"two\"" && !csv_rows[1].active);
+
+    // 3. Generalized zero-staging TOML (flat struct, [section] + [[aot]], zero-alloc writer, >8B map reuse)
+    const UnifiedSubCfg flat_in{"db.internal", 5432, true};
+    const std::string flat_toml = flexser::to_toml(flat_in);
+    auto flat_toml_rt = flexser::from_toml<UnifiedSubCfg>(flat_toml);
+    assert(flat_toml_rt.has_value() && flat_toml_rt->host == "db.internal" && flat_toml_rt->port == 5432 && flat_toml_rt->tls);
+
+    const UnifiedAppCfg app_in{{"leader.local", 6379, true}, {{"r1.local", 6380, false}, {"r2.local", 6381, true}}};
+    const std::string app_toml = flexser::to_toml(app_in);
+    auto app_toml_rt = flexser::from_toml<UnifiedAppCfg>(app_toml);
+    assert(app_toml_rt.has_value() && app_toml_rt->primary.host == "leader.local" && app_toml_rt->replicas.size() == 2);
+    assert(app_toml_rt->replicas[1].host == "r2.local" && app_toml_rt->replicas[1].port == 6381 && app_toml_rt->replicas[1].tls);
+
+    // 4. Generalized zero-DOM YAML (flat struct, root sequence, nested block struct + sequence)
+    const std::string flat_yaml = flexser::to_yaml(flat_in);
+    auto flat_yaml_rt = flexser::from_yaml<UnifiedSubCfg>(flat_yaml);
+    assert(flat_yaml_rt.has_value() && flat_yaml_rt->host == "db.internal" && flat_yaml_rt->port == 5432 && flat_yaml_rt->tls);
+
+    const std::string seq_yaml = flexser::to_yaml(app_in.replicas);
+    auto seq_yaml_rt = flexser::from_yaml<std::vector<UnifiedSubCfg>>(seq_yaml);
+    assert(seq_yaml_rt.has_value() && seq_yaml_rt->size() == 2 && (*seq_yaml_rt)[0].host == "r1.local");
+
+    const std::string app_yaml = flexser::to_yaml(app_in);
+    auto app_yaml_rt = flexser::from_yaml<UnifiedAppCfg>(app_yaml);
+    assert(app_yaml_rt.has_value() && app_yaml_rt->primary.port == 6379 && app_yaml_rt->replicas.size() == 2);
+
+    // 5. >8-byte map key reuse with shared 8-byte prefix + wire-order prediction tape
+    struct LongKeyMapDoc { std::map<std::string, UnifiedSubCfg> endpoints; };
+    constexpr std::string_view kLongMapToml1 =
+        "[endpoints.service_node_alpha]\nhost = \"a\"\nport = 1\ntls = true\n"
+        "[endpoints.service_node_beta]\nhost = \"b\"\nport = 2\ntls = false\n";
+    constexpr std::string_view kLongMapToml2 =
+        "[endpoints.service_node_alpha]\nhost = \"a2\"\nport = 10\ntls = false\n"
+        "[endpoints.service_node_beta]\nhost = \"b2\"\nport = 20\ntls = true\n";
+    LongKeyMapDoc ldoc{};
+    assert(flexser::toml::read_direct_into(kLongMapToml1, ldoc).has_value());
+    assert(ldoc.endpoints.size() == 2 && ldoc.endpoints["service_node_beta"].port == 2);
+    assert(flexser::toml::read_direct_into(kLongMapToml2, ldoc).has_value());
+    assert(ldoc.endpoints.size() == 2 && ldoc.endpoints["service_node_alpha"].host == "a2" && ldoc.endpoints["service_node_beta"].port == 20);
+}
+
 int main() {
+    test_frame_codec_unified_fast_paths();
     test_unified_brace_and_config_dialects();
     test_bencode_dialect();
     test_msgpack_dialect_and_transcoding();

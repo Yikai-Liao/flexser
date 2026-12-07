@@ -44,13 +44,6 @@ using dsl::StringOrigin;
 using dsl::StringToken;
 using dsl::TextCursor;
 
-enum class OrderedFieldStep : uint8_t {
-    Matched = 0,
-    EarlyEnd = 1,
-    FallbackMidPair = 2,
-    Error = 3,
-};
-
 template <typename AggT, bool Sorted>
 consteval auto sorted_field_perm() noexcept {
     constexpr size_t N = reflect::field_count_v<AggT>;
@@ -82,11 +75,6 @@ struct ValidateSink {
 
     struct ObjectScope {
         static constexpr bool kIsStructScope = false;
-        template <typename ValueFn>
-        [[nodiscard]] FLEXSER_AINLINE bool field(const StringToken&, ValueFn&& fn, Error& err) {
-            ValidateSink f{};
-            return fn(f, err);
-        }
         template <typename ValueFn, typename SkipFn>
         [[nodiscard]] FLEXSER_AINLINE bool on_key(
             const StringToken&, ValueFn&& parse_val, SkipFn&&, Error& err) noexcept {
@@ -117,67 +105,20 @@ struct ValidateSink {
     }
 };
 
-struct TapeBatchState {
-    TapeBuilder& tb;
-    TapeNode* out = nullptr;
-    TapeNode* cap_end = nullptr;
+struct TapeSinkState {
+    core::RawTapeEmitter emit;
     const char* in_base = nullptr;
     size_t in_len = 0;
 
-    TapeBatchState(TapeBuilder& builder, const char* base, size_t len, size_t initial_extra)
-        : tb(builder), in_base(base), in_len(len) {
-        out = tb.reserve_raw_batch(initial_extra);
-        cap_end = tb.nodes().data() + tb.nodes().capacity();
-    }
-
-    FLEXSER_NOINLINE_COLD void grow_batch() {
-        tb.commit_raw_batch(out);
-        out = tb.reserve_raw_batch(std::max<size_t>(256u, tb.nodes().size()));
-        cap_end = tb.nodes().data() + tb.nodes().capacity();
-    }
-
-    [[nodiscard]] FLEXSER_AINLINE uint32_t current_idx() const noexcept {
-        return static_cast<uint32_t>(out - tb.nodes().data());
-    }
-
-    FLEXSER_AINLINE void emit_leaf_raw(
-        NodeKind kind, uint32_t parent, uint32_t koff, uint32_t klen, bool karena,
-        uint32_t voff, uint32_t vlen, bool varena, bool bflag) {
-        if (out == cap_end) [[unlikely]] grow_batch();
-        const uint32_t idx = current_idx();
-        uint32_t kp = klen, vp = vlen;
-        if (kp > TapeNode::kMaxFastKey || vp > TapeNode::kMaxFastVal) [[unlikely]] {
-            if (kp > TapeNode::kMaxFastKey) kp = TapeNode::kKeySentinel;
-            if (vp > TapeNode::kMaxFastVal) vp = TapeNode::kValSentinel;
-            tb.overflows().push_back(OverflowSpan{idx, klen, vlen});
-        }
-        *out++ = TapeNode::make_fast_leaf(kind, parent, koff, kp, voff, vp, bflag, karena, varena);
-    }
-
-    [[nodiscard]] FLEXSER_AINLINE uint32_t open_container_raw(
-        NodeKind kind, uint32_t parent, uint32_t koff, uint32_t klen, bool karena) {
-        if (out == cap_end) [[unlikely]] grow_batch();
-        const uint32_t idx = current_idx();
-        uint32_t kp = klen;
-        if (kp > TapeNode::kMaxFastKey) [[unlikely]] {
-            kp = TapeNode::kKeySentinel;
-            tb.overflows().push_back(OverflowSpan{idx, klen, 0u});
-        }
-        *out++ = TapeNode::make_container(kind, parent, koff, kp, idx + 1u, karena);
-        return idx;
-    }
-
-    FLEXSER_AINLINE void close_container_raw(uint32_t idx) noexcept {
-        tb.nodes().data()[idx].val_or_end = current_idx();
-    }
-    FLEXSER_AINLINE void finish() noexcept { tb.commit_raw_batch(out); tb.finish(); }
+    TapeSinkState(TapeBuilder& builder, const char* base, size_t len, size_t initial_extra)
+        : emit(builder, initial_extra), in_base(base), in_len(len) {}
 };
 
 class TapeValueSink {
 public:
     using target_type = void;
 
-    constexpr TapeValueSink(TapeBatchState& st, uint32_t parent_idx,
+    constexpr TapeValueSink(TapeSinkState& st, uint32_t parent_idx,
                             uint32_t key_off = 0, uint32_t key_len = 0, bool key_arena = false) noexcept
         : st_(st), parent_(parent_idx), koff_(key_off), klen_(key_len), karena_(key_arena) {}
 
@@ -185,7 +126,7 @@ public:
         static constexpr bool kIsContiguousArithScope = false;
         static constexpr bool kIsNestedArithVecScope = false;
         static constexpr bool kIsReflectableStructSeqScope = false;
-        TapeBatchState& st;
+        TapeSinkState& st;
         uint32_t arr_idx;
         template <typename ElemFn>
         [[nodiscard]] FLEXSER_AINLINE bool next_element(ElemFn&& fn, Error& err) {
@@ -196,12 +137,8 @@ public:
 
     struct ObjectScope {
         static constexpr bool kIsStructScope = false;
-        TapeBatchState& st;
+        TapeSinkState& st;
         uint32_t obj_idx;
-        template <typename ValueFn>
-        [[nodiscard]] FLEXSER_AINLINE bool field(const StringToken& key, ValueFn&& fn, Error& err) {
-            return on_key(key, fn, nullptr, err);
-        }
         template <typename ValueFn, typename SkipFn>
         [[nodiscard]] FLEXSER_AINLINE bool on_key(const StringToken& key, ValueFn&& parse_val, SkipFn&&, Error& err) {
             uint32_t koff = 0; bool karena = false;
@@ -212,11 +149,11 @@ public:
     };
 
     [[nodiscard]] FLEXSER_AINLINE bool on_null(size_t, Error&) {
-        st_.emit_leaf_raw(NodeKind::Null, parent_, koff_, klen_, karena_, 0u, 0u, false, false);
+        (void)st_.emit.emit_leaf(NodeKind::Null, parent_, koff_, klen_, karena_, 0u, 0u, false, false);
         return true;
     }
     [[nodiscard]] FLEXSER_AINLINE bool on_bool(bool v, size_t, Error&) {
-        st_.emit_leaf_raw(NodeKind::Bool, parent_, koff_, klen_, karena_, 0u, 0u, false, v);
+        (void)st_.emit.emit_leaf(NodeKind::Bool, parent_, koff_, klen_, karena_, 0u, 0u, false, v);
         return true;
     }
     [[nodiscard]] FLEXSER_AINLINE bool on_number(const NumberToken& tok, Error&) {
@@ -224,27 +161,27 @@ public:
     }
     [[nodiscard]] FLEXSER_AINLINE bool on_i64(int64_t v, size_t, Error&) {
         uint32_t aoff = 0;
-        char* dst = st_.tb.arena().alloc_raw(24u, aoff);
+        char* dst = st_.emit.tb.arena().alloc_raw(24u, aoff);
         const auto len = static_cast<uint32_t>(num::write_i64_radix100(dst, v) - dst);
-        st_.tb.arena().commit_used(aoff, len);
-        st_.emit_leaf_raw(NodeKind::Int, parent_, koff_, klen_, karena_, aoff, len, true, false);
+        st_.emit.tb.arena().commit_used(aoff, len);
+        (void)st_.emit.emit_leaf(NodeKind::Int, parent_, koff_, klen_, karena_, aoff, len, true, false);
         return true;
     }
     [[nodiscard]] FLEXSER_AINLINE bool on_u64(uint64_t v, size_t, Error&) {
         uint32_t aoff = 0;
-        char* dst = st_.tb.arena().alloc_raw(24u, aoff);
+        char* dst = st_.emit.tb.arena().alloc_raw(24u, aoff);
         const auto len = static_cast<uint32_t>(num::write_u64_radix100(dst, v) - dst);
-        st_.tb.arena().commit_used(aoff, len);
-        st_.emit_leaf_raw(NodeKind::Int, parent_, koff_, klen_, karena_, aoff, len, true, false);
+        st_.emit.tb.arena().commit_used(aoff, len);
+        (void)st_.emit.emit_leaf(NodeKind::Int, parent_, koff_, klen_, karena_, aoff, len, true, false);
         return true;
     }
     [[nodiscard]] FLEXSER_AINLINE bool on_f64(double v, size_t, Error&) {
         uint32_t aoff = 0;
-        char* dst = st_.tb.arena().alloc_raw(40u, aoff);
+        char* dst = st_.emit.tb.arena().alloc_raw(40u, aoff);
         const auto len = static_cast<uint32_t>(
             num::format_f64_into<num::FloatStyle::Shortest, num::NonFiniteStyle::LowerInfNan>(dst, dst + 40, v) - dst);
-        st_.tb.arena().commit_used(aoff, len);
-        st_.emit_leaf_raw(NodeKind::Float, parent_, koff_, klen_, karena_, aoff, len, true, false);
+        st_.emit.tb.arena().commit_used(aoff, len);
+        (void)st_.emit.emit_leaf(NodeKind::Float, parent_, koff_, klen_, karena_, aoff, len, true, false);
         return true;
     }
     [[nodiscard]] FLEXSER_AINLINE bool on_string(const StringToken& tok, Error&) {
@@ -256,24 +193,24 @@ public:
 
     template <bool Append = false, typename BodyFn>
     [[nodiscard]] FLEXSER_AINLINE bool enter_array(size_t, size_t, BodyFn&& body, Error& err) {
-        const uint32_t idx = st_.open_container_raw(NodeKind::Array, parent_, koff_, klen_, karena_);
+        const uint32_t idx = st_.emit.emit_container(NodeKind::Array, parent_, koff_, klen_, karena_);
         ArrayScope scope{st_, idx};
         if (!body(scope, err)) return false;
-        st_.close_container_raw(idx);
+        st_.emit.close_container(idx);
         return true;
     }
 
     template <bool Merge = false, typename BodyFn>
     [[nodiscard]] FLEXSER_AINLINE bool enter_object(size_t, size_t, BodyFn&& body, Error& err) {
-        const uint32_t idx = st_.open_container_raw(NodeKind::Object, parent_, koff_, klen_, karena_);
+        const uint32_t idx = st_.emit.emit_container(NodeKind::Object, parent_, koff_, klen_, karena_);
         ObjectScope scope{st_, idx};
         if (!body(scope, err)) return false;
-        st_.close_container_raw(idx);
+        st_.emit.close_container(idx);
         return true;
     }
 
     static FLEXSER_AINLINE void resolve_span(
-        TapeBatchState& st, std::string_view bytes, StringOrigin origin, uint32_t& out_off, bool& out_arena) {
+        TapeSinkState& st, std::string_view bytes, StringOrigin origin, uint32_t& out_off, bool& out_arena) {
         if (bytes.empty()) { out_off = 0u; out_arena = false; return; }
         if (origin == StringOrigin::InputBorrowed && st.in_base != nullptr) [[likely]] {
             const auto b = reinterpret_cast<uintptr_t>(st.in_base);
@@ -284,7 +221,7 @@ public:
                 return;
             }
         }
-        out_off = st.tb.arena().append(bytes);
+        out_off = st.emit.tb.arena().append(bytes);
         out_arena = true;
     }
 
@@ -292,11 +229,11 @@ private:
     [[nodiscard]] FLEXSER_AINLINE bool emit_sv_leaf(NodeKind kind, std::string_view sv, StringOrigin orig) {
         uint32_t voff = 0; bool varena = false;
         resolve_span(st_, sv, orig, voff, varena);
-        st_.emit_leaf_raw(kind, parent_, koff_, klen_, karena_, voff, static_cast<uint32_t>(sv.size()), varena, false);
+        (void)st_.emit.emit_leaf(kind, parent_, koff_, klen_, karena_, voff, static_cast<uint32_t>(sv.size()), varena, false);
         return true;
     }
 
-    TapeBatchState& st_;
+    TapeSinkState& st_;
     uint32_t parent_ = 0, koff_ = 0, klen_ = 0;
     bool karena_ = false;
 };
@@ -582,30 +519,78 @@ private:
             if constexpr (kRefIter) {
                 sc = &s;
                 const size_t n = map.size();
-                if (++s.gen == 0u) [[unlikely]] { s.short_map.clear(); s.cached_map = nullptr; s.gen = 1u; }
+                if (++s.gen == 0u) [[unlikely]] {
+                    s.key_to_slot.clear();
+                    s.slots.clear();
+                    s.wire_slots.clear();
+                    s.cached_map = nullptr;
+                    s.gen = 1u;
+                }
                 const auto fit = map.begin();
                 const std::string_view fksv(fit->first);
-                const uint64_t ftag = core::make_short_key_tag(fksv.data(), fksv.size());
+                const uint64_t ftag = core::make_map_key_tag(fksv.data(), fksv.size());
                 const void* fv = &fit->second;
-                if (ftag != 0ULL && s.cached_map == &map && s.cached_size == n &&
+                if (s.cached_map == &map && s.cached_size == n &&
                     s.cached_first_val == fv && s.cached_first_tag == ftag) [[likely]] {
+                    s.wire_cursor = 0u;
+                    s.recording_wire = (s.wire_slots.size() != n);
+                    if (s.recording_wire) s.wire_slots.clear();
                     reuse_active = true;
                     return;
                 }
                 s.cached_map = nullptr;
-                s.short_map.clear();
-                s.short_map.reserve(n);
+                s.key_to_slot.clear();
+                s.key_to_slot.reserve(n);
+                s.slots.clear();
+                s.slots.reserve(n);
+                s.wire_slots.clear();
+                s.wire_slots.reserve(n);
                 for (auto& kv : map) {
                     const std::string_view ksv(kv.first);
-                    const uint64_t tag = core::make_short_key_tag(ksv.data(), ksv.size());
-                    if (tag == 0ULL) { map.clear(); return; }
-                    s.short_map.emplace(tag, core::ReuseVal{reinterpret_cast<uintptr_t>(&kv), 0u});
+                    const uint64_t tag = core::make_map_key_tag(ksv.data(), ksv.size());
+                    const uint32_t idx = s.slots.push_back(core::ReuseVal{reinterpret_cast<uintptr_t>(&kv), 0u});
+                    if (!s.key_to_slot.emplace(tag, idx).second) [[unlikely]] {
+                        map.clear();
+                        return;
+                    }
                 }
                 s.cached_map = &map;
                 s.cached_size = n;
                 s.cached_first_val = fv;
                 s.cached_first_tag = ftag;
+                s.wire_cursor = 0u;
+                s.recording_wire = true;
                 reuse_active = true;
+            }
+        }
+
+        [[nodiscard]] FLEXSER_AINLINE typename MapT::mapped_type* try_match_wire_bracket_key(
+            const char* bk0, size_t avail, bool in_safe_zone, size_t& out_klen,
+            bool& out_dup, core::ReuseVal*& out_slot, const typename MapT::key_type** out_kp) noexcept {
+            if constexpr (kRefIter) {
+                if (sc->recording_wire || sc->wire_cursor >= sc->wire_slots.size()) return nullptr;
+                const core::OrderedReuseSlot& ws = sc->wire_slots[sc->wire_cursor];
+                if (avail < static_cast<size_t>(ws.key_len) + 2u) return nullptr;
+                if (bk0[ws.key_len] != ']' || bk0[ws.key_len + 1u] != '\n') return nullptr;
+                auto& rv = sc->slots[ws.slot_idx];
+                auto* pair_p = reinterpret_cast<PairPtr>(rv.pair_ptr);
+                if (ws.key_len <= 8u && in_safe_zone) [[likely]] {
+                    const uint64_t mask = (ws.key_len == 8u) ? ~0ULL : ((1ULL << (ws.key_len * 8u)) - 1ULL);
+                    if (((flexser::detail::load_u64_le(bk0) ^ ws.raw_w0) & mask) != 0ULL) return nullptr;
+                } else {
+                    const std::string_view stored(pair_p->first);
+                    if (stored.size() != ws.key_len || (ws.key_len > 0u && std::memcmp(bk0, stored.data(), ws.key_len) != 0))
+                        return nullptr;
+                }
+                ++sc->wire_cursor;
+                out_klen = ws.key_len;
+                out_slot = &rv;
+                out_dup = (rv.gen == sc->gen);
+                *out_kp = &pair_p->first;
+                return &pair_p->second;
+            } else {
+                (void)bk0; (void)avail; (void)in_safe_zone; (void)out_klen; (void)out_dup; (void)out_slot; (void)out_kp;
+                return nullptr;
             }
         }
 
@@ -614,13 +599,38 @@ private:
             core::ReuseVal*& out_slot, const typename MapT::key_type** out_kp) {
             out_slot = nullptr;
             if constexpr (kRefIter) {
-                const uint64_t tag = in_safe_zone ? core::make_short_key_tag_fast(k0, klen) : core::make_short_key_tag(k0, klen);
-                if (tag == 0ULL) return nullptr;
-                auto it = sc->short_map.find(tag);
-                if (it == sc->short_map.end()) return nullptr;
-                out_slot = &it->second;
-                out_dup = (it->second.gen == sc->gen);
-                auto* pair_p = reinterpret_cast<PairPtr>(it->second.pair_ptr);
+                const uint64_t tag = in_safe_zone ? core::make_map_key_tag_fast(k0, klen) : core::make_map_key_tag(k0, klen);
+                if (!sc->recording_wire && sc->wire_cursor < sc->wire_slots.size()) [[likely]] {
+                    const core::OrderedReuseSlot& ws = sc->wire_slots[sc->wire_cursor];
+                    if (ws.tag == tag) [[likely]] {
+                        auto& rv = sc->slots[ws.slot_idx];
+                        auto* pair_p = reinterpret_cast<PairPtr>(rv.pair_ptr);
+                        if (!core::is_hashed_map_key_tag(tag) ||
+                            std::string_view(pair_p->first) == std::string_view(k0, klen)) [[likely]] {
+                            ++sc->wire_cursor;
+                            out_slot = &rv;
+                            out_dup = (rv.gen == sc->gen);
+                            *out_kp = &pair_p->first;
+                            return &pair_p->second;
+                        }
+                    }
+                    sc->wire_cursor = UINT32_MAX;
+                    sc->wire_slots.clear();
+                }
+                auto it = sc->key_to_slot.find(tag);
+                if (it == sc->key_to_slot.end()) return nullptr;
+                auto& rv = sc->slots[it->second];
+                auto* pair_p = reinterpret_cast<PairPtr>(rv.pair_ptr);
+                if (core::is_hashed_map_key_tag(tag) &&
+                    std::string_view(pair_p->first) != std::string_view(k0, klen)) [[unlikely]] {
+                    return nullptr;
+                }
+                if (sc->recording_wire && rv.gen != sc->gen) {
+                    const uint64_t rw0 = flexser::detail::pack_first8(k0, klen < 8u ? klen : 8u);
+                    sc->wire_slots.push_back(core::OrderedReuseSlot{tag, rw0, static_cast<uint32_t>(klen), it->second});
+                }
+                out_slot = &rv;
+                out_dup = (rv.gen == sc->gen);
                 *out_kp = &pair_p->first;
                 return &pair_p->second;
             } else {
@@ -636,14 +646,25 @@ private:
         FLEXSER_NOINLINE_COLD void flush_unvisited() {
             if (!reuse_active) return;
             sc->cached_map = nullptr;
+            sc->wire_slots.clear();
+            sc->recording_wire = false;
             reuse_active = false;
             if (visited_unique == 0u) { map.clear(); return; }
             if (visited_unique >= map.size()) return;
             if constexpr (kRefIter && requires { map.erase(map.begin()); }) {
+                size_t idx = 0u;
                 for (auto it = map.begin(); it != map.end();) {
-                    const std::string_view ksv(it->first);
-                    auto f = sc->short_map.find(core::make_short_key_tag(ksv.data(), ksv.size()));
-                    if (f == sc->short_map.end() || f->second.gen != sc->gen) {
+                    bool visited = false;
+                    if (idx < sc->slots.size() &&
+                        reinterpret_cast<PairPtr>(sc->slots[idx].pair_ptr) == &*it) [[likely]] {
+                        visited = (sc->slots[idx].gen == sc->gen);
+                        ++idx;
+                    } else {
+                        const std::string_view ksv(it->first);
+                        auto f = sc->key_to_slot.find(core::make_map_key_tag(ksv.data(), ksv.size()));
+                        visited = (f != sc->key_to_slot.end() && sc->slots[f->second].gen == sc->gen);
+                    }
+                    if (!visited) {
                         if constexpr (std::is_void_v<decltype(map.erase(it))>) map.erase(it++);
                         else it = map.erase(it);
                     } else ++it;
@@ -651,10 +672,6 @@ private:
             }
         }
 
-        template <typename ValueFn>
-        [[nodiscard]] FLEXSER_AINLINE bool field(const StringToken& key, ValueFn&& fn, Error& err) {
-            return on_key(key, fn, nullptr, err);
-        }
 
         template <typename ValueFn, typename SkipFn>
         [[nodiscard]] FLEXSER_AINLINE bool on_key(const StringToken& key, ValueFn&& parse_val, SkipFn&&, Error& e) {
@@ -703,6 +720,7 @@ private:
     struct StructScope {
         using struct_type = AggT;
         static constexpr bool kIsStructScope = true;
+        static constexpr bool kIsMergeScope = Merge;
         static constexpr size_t N = reflect::field_count_v<AggT>;
         static constexpr uint64_t kAllMask = (N == 0u) ? 0ULL : ((N >= 64u) ? ~uint64_t{0} : ((uint64_t{1} << N) - 1ULL));
         using KeyMap = reflect::CompileTimeKeyMap<AggT>;
@@ -712,46 +730,6 @@ private:
         uint64_t seen_mask = 0;
         size_t expected_idx = 0;
         bool ordered = true;
-
-        template <core::KeyFrameSpec FirstSpec, core::KeyFrameSpec NextSpec = FirstSpec,
-                  bool SortedOrder = false, typename MatchKeyFn, typename ParseValFn>
-        [[nodiscard]] FLEXSER_AINLINE OrderedFieldStep try_parse_ordered_fields(
-            MatchKeyFn&& match_key, ParseValFn&& parse_val, Error& e) {
-            if constexpr (N == 0u || Merge) {
-                return OrderedFieldStep::FallbackMidPair;
-            } else {
-                using FirstKeys = core::PreFormattedKeys<AggT, FirstSpec>;
-                using NextKeys  = core::PreFormattedKeys<AggT, NextSpec>;
-                constexpr auto kPerm = sorted_field_perm<AggT, SortedOrder>();
-                auto refs = reflect::detail::tie_fields<N>(obj);
-                OrderedFieldStep status = OrderedFieldStep::Matched;
-                [&]<size_t... Ks>(std::index_sequence<Ks...>) __attribute__((always_inline)) {
-                    auto step_k = [&]<size_t K>() __attribute__((always_inline)) -> bool {
-                        constexpr size_t I = kPerm[K];
-                        constexpr auto& ent = (K == 0u) ? FirstKeys::kEntries[I] : NextKeys::kEntries[I];
-                        constexpr auto& plain_ent = FirstKeys::kEntries[I];
-                        status = match_key.template operator()<K, I, ent, plain_ent>(e);
-                        if (status != OrderedFieldStep::Matched) [[unlikely]] {
-                            for (size_t prev = 0; prev < K; ++prev)
-                                if (kPerm[prev] < 64u) seen_mask |= (uint64_t{1} << kPerm[prev]);
-                            expected_idx = K;
-                            ordered = false;
-                            return false;
-                        }
-                        DirectSink<std::remove_reference_t<decltype(std::get<I>(refs))>> fsink(std::get<I>(refs), forbid_views);
-                        if (!parse_val(fsink, e)) [[unlikely]] { status = OrderedFieldStep::Error; return false; }
-                        return true;
-                    };
-                    if ((step_k.template operator()<Ks>() && ...)) [[likely]] seen_mask = kAllMask;
-                }(std::make_index_sequence<N>{});
-                return status;
-            }
-        }
-
-        template <typename ValueFn>
-        [[nodiscard]] FLEXSER_AINLINE bool field(const StringToken& key, ValueFn&& fn, Error& err) {
-            return on_key(key, fn, [&](Error& se) { ValidateSink vs{}; return fn(vs, se); }, err);
-        }
 
         template <typename ValueFn, typename SkipFn>
         [[nodiscard]] FLEXSER_AINLINE bool on_key(
@@ -853,6 +831,11 @@ consteval bool can_decode_struct() noexcept {
 template <typename Codec, typename PtrT, typename AggT>
 [[nodiscard]] FLEXSER_AINLINE bool try_decode_struct_reg(
     PtrT& __restrict q, const PtrT safe_end, const PtrT end,
+    bool chk_u8, bool forbid_views, AggT& obj);
+
+template <typename Codec, typename PtrT, typename AggT>
+[[nodiscard]] FLEXSER_AINLINE bool try_decode_struct_fields_reg(
+    PtrT& __restrict q, const PtrT safe_end, const PtrT end,
     bool chk_u8, bool forbid_views, AggT& obj) {
     constexpr size_t N = reflect::field_count_v<AggT>;
     constexpr bool kSorted = []() consteval {
@@ -864,9 +847,8 @@ template <typename Codec, typename PtrT, typename AggT>
     if constexpr (!FirstKeys::kAllBounded || !NextKeys::kAllBounded) return false;
     else {
         constexpr auto kPerm = sorted_field_perm<AggT, kSorted>();
-        if (!Codec::template try_open_struct_reg<N>(q, safe_end, end)) [[unlikely]] return false;
         auto refs = reflect::detail::tie_fields<N>(obj);
-        const bool ok = [&]<size_t... Ks>(std::index_sequence<Ks...>) __attribute__((always_inline)) -> bool {
+        return [&]<size_t... Ks>(std::index_sequence<Ks...>) __attribute__((always_inline)) -> bool {
             auto step_k = [&]<size_t K>() __attribute__((always_inline)) -> bool {
                 constexpr size_t I = kPerm[K];
                 constexpr auto& ent = (K == 0u) ? FirstKeys::kEntries[I] : NextKeys::kEntries[I];
@@ -885,8 +867,24 @@ template <typename Codec, typename PtrT, typename AggT>
             };
             return (step_k.template operator()<Ks>() && ...);
         }(std::make_index_sequence<N>{});
-        return ok && Codec::template try_close_struct_reg<N>(q, end);
     }
+}
+
+template <typename Codec, typename PtrT, typename AggT>
+[[nodiscard]] FLEXSER_AINLINE bool try_decode_struct_reg(
+    PtrT& __restrict q, const PtrT safe_end, const PtrT end,
+    bool chk_u8, bool forbid_views, AggT& obj) {
+    constexpr size_t N = reflect::field_count_v<AggT>;
+    return Codec::template try_open_struct_reg<N>(q, safe_end, end) &&
+           try_decode_struct_fields_reg<Codec>(q, safe_end, end, chk_u8, forbid_views, obj) &&
+           Codec::template try_close_struct_reg<N>(q, end);
+}
+
+template <typename ObjScopeT>
+consteval bool can_decode_struct_scope() noexcept {
+    if constexpr (!ObjScopeT::kIsStructScope) return false;
+    else if constexpr (ObjScopeT::kIsMergeScope) return false;
+    else return can_decode_struct<typename ObjScopeT::struct_type>();
 }
 
 template <typename ArrScopeT>
@@ -1358,12 +1356,12 @@ template <typename DialectT, typename... Opts>
     }
     const size_t init_nodes = (input.size() / 8u) + 32u;
     TapeBuilder tb(doc, DialectT::kFormat, input.data(), input.size(), init_nodes);
-    TapeBatchState batch(tb, input.data(), input.size(), init_nodes);
+    TapeSinkState batch(tb, input.data(), input.size(), init_nodes);
     TapeValueSink sink(batch, 0u);
     if constexpr (requires { DialectT::parse_root_no_bom(input, bom, sink, err, std::forward<Opts>(opts)...); }) {
         if (!DialectT::parse_root_no_bom(input, bom, sink, err, std::forward<Opts>(opts)...)) return err;
     } else if (!DialectT::parse_root(input, sink, err, std::forward<Opts>(opts)...)) return err;
-    batch.finish();
+    batch.emit.finish();
     return {};
 }
 

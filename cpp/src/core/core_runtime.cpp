@@ -329,23 +329,6 @@ bool unescape_backslash_from(
 }
 
 } // namespace detail
-
-bool validate_backslash_escapes(const char* src, size_t len) noexcept {
-    size_t i = 0;
-    while (i < len) {
-        const auto* bs = static_cast<const char*>(std::memchr(src + i, '\\', len - i));
-        if (!bs) return true;
-        i = static_cast<size_t>(bs - src) + 1u;
-        if (i == len) return false;
-        const auto code = static_cast<uint8_t>(src[i++]);
-        if (detail::kStandardBackslashLut[code] != 0) continue;
-        char bytes[4];
-        char* out = bytes;
-        if (code != 'u' || !detail::decode_u16_escape(src, len, i, out)) return false;
-    }
-    return true;
-}
-
 } // namespace flexser::escape
 
 namespace flexser::num {
@@ -628,23 +611,6 @@ bool FastKeyDedupTable::insert_long_cold(
     }
 }
 
-bool FastKeyDedupTable::contains_long_cold(
-    uint32_t scope_id, uint32_t koff, uint32_t klen, bool karena,
-    const char* src_base, const StringArena& arena) const noexcept {
-    if (long_map_.empty()) return false;
-    const std::string_view sv((karena ? arena.base() : src_base) + koff, klen);
-    const uint64_t h = GenerationKeyTable::hash_key(scope_id, sv);
-    for (uint64_t q = h;; ++q) {
-        auto it = long_map_.find(q);
-        if (it == long_map_.end()) return false;
-        const LongSpan& e = it->second;
-        if (e.scope_id == scope_id && e.len == klen &&
-            flexser::detail::fast_eq(std::string_view((e.in_arena ? arena.base() : src_base) + e.off, e.len), sv)) {
-            return true;
-        }
-    }
-}
-
 MapReuseScratch& MapReuseScratch::tls() noexcept {
     thread_local MapReuseScratch sc;
     return sc;
@@ -682,54 +648,33 @@ void CoreStagingTree::register_indexed_child(
 }
 
 void CoreStagingTree::emit_tape(TapeBuilder& tape, uint32_t root_id) const {
-    TapeNode* out = tape.reserve_raw_batch(nodes_.size() + 2u);
-    emit_node_raw(tape, tape.nodes().data(), out, root_id, 0u);
-    tape.commit_raw_batch(out);
-    tape.finish();
+    RawTapeEmitter emit(tape, nodes_.size() + 2u);
+    emit_node_raw(emit, root_id, 0u);
+    emit.finish();
 }
 
 void CoreStagingTree::emit_node_raw(
-    TapeBuilder& tape, TapeNode* __restrict tape_base,
-    TapeNode*& __restrict out, uint32_t id, uint32_t parent_tape_idx) const {
+    RawTapeEmitter& emit, uint32_t id, uint32_t parent_tape_idx) const {
     const StagingNode* const sbase = nodes_.data();
     const StagingNode& n = sbase[id];
-    const auto cur_idx = static_cast<uint32_t>(out - tape_base);
-    uint32_t k_pack = n.key_size;
-    if (k_pack > TapeNode::kMaxFastKey) [[unlikely]] {
-        k_pack = TapeNode::kKeySentinel;
-        tape.overflows().push_back(OverflowSpan{cur_idx, n.key_size, n.value_size});
-    }
     if (n.kind == NodeKind::Object || n.kind == NodeKind::Array) {
-        *out++ = TapeNode::make_container(n.kind, parent_tape_idx, n.key, k_pack, cur_idx + 1u, n.key_in_arena());
+        const uint32_t cur_idx = emit.emit_container(n.kind, parent_tape_idx, n.key, n.key_size, n.key_in_arena());
         for (uint32_t c = n.first; c != 0u; c = sbase[c].next) {
             const StagingNode& cn = sbase[c];
             if (cn.kind == NodeKind::Object || cn.kind == NodeKind::Array) {
-                emit_node_raw(tape, tape_base, out, c, cur_idx);
+                emit_node_raw(emit, c, cur_idx);
             } else {
-                const auto leaf_idx = static_cast<uint32_t>(out - tape_base);
-                uint32_t ck = cn.key_size, cv = cn.value_size;
-                if (ck > TapeNode::kMaxFastKey || cv > TapeNode::kMaxFastVal) [[unlikely]] {
-                    if (ck > TapeNode::kMaxFastKey) ck = TapeNode::kKeySentinel;
-                    if (cv > TapeNode::kMaxFastVal) cv = TapeNode::kValSentinel;
-                    tape.overflows().push_back(OverflowSpan{leaf_idx, cn.key_size, cn.value_size});
-                }
                 const char b0 = (cn.kind == NodeKind::Bool && cn.value_size > 0u) ? val_at(c)[0] : '\0';
                 const bool bval = (b0 == 't' || b0 == 'T' || b0 == '1' || b0 == 'y' || b0 == 'o');
-                *out++ = TapeNode::make_fast_leaf(
-                    cn.kind, cur_idx, cn.key, ck, cn.value, cv, bval, cn.key_in_arena(), cn.value_in_arena());
+                (void)emit.emit_leaf(cn.kind, cur_idx, cn.key, cn.key_size, cn.key_in_arena(),
+                                     cn.value, cn.value_size, cn.value_in_arena(), bval);
             }
         }
-        tape_base[cur_idx].val_or_end = static_cast<uint32_t>(out - tape_base);
+        emit.close_container(cur_idx);
     } else {
-        uint32_t v_pack = n.value_size;
-        if (v_pack > TapeNode::kMaxFastVal) [[unlikely]] {
-            if (k_pack != TapeNode::kKeySentinel) tape.overflows().push_back(OverflowSpan{cur_idx, n.key_size, n.value_size});
-            v_pack = TapeNode::kValSentinel;
-        }
         const char b0 = (n.kind == NodeKind::Bool && n.value_size > 0u) ? val_at(id)[0] : '\0';
-        *out++ = TapeNode::make_fast_leaf(
-            n.kind, parent_tape_idx, n.key, k_pack, n.value, v_pack, (b0 == 't' || b0 == 'T'),
-            n.key_in_arena(), n.value_in_arena());
+        (void)emit.emit_leaf(n.kind, parent_tape_idx, n.key, n.key_size, n.key_in_arena(),
+                             n.value, n.value_size, n.value_in_arena(), (b0 == 't' || b0 == 'T'));
     }
 }
 

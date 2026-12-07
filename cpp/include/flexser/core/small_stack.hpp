@@ -41,14 +41,7 @@ public:
         new (ptr_ + size_++) T(item);
     }
 
-    [[nodiscard]] FLEXSER_AINLINE T* push_uninit_checked(size_t max_depth) {
-        if (size_ >= max_depth) [[unlikely]] return nullptr;
-        if (size_ == cap_) [[unlikely]] grow();
-        return new (ptr_ + size_++) T;
-    }
-
     FLEXSER_AINLINE T pop() noexcept { return ptr_[--size_]; }
-    FLEXSER_AINLINE void pop_n(size_t n) noexcept { size_ -= n; }
     FLEXSER_AINLINE void clear() noexcept { size_ = 0; }
 
     [[nodiscard]] FLEXSER_AINLINE T& back() noexcept { return ptr_[size_ - 1]; }

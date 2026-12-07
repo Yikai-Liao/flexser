@@ -26,6 +26,12 @@
 #pragma clang diagnostic pop
 #endif
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#elif defined(__PCLMUL__) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#endif
+
 namespace flexser::simd {
 namespace hwy_detail {
 
@@ -58,6 +64,19 @@ template <class D, class M>
     D d, M m0, M m1, M m2, M m3) noexcept {
     namespace hn = hwy::HWY_NAMESPACE;
 #if HWY_TARGET != HWY_SCALAR
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if constexpr (!HWY_HAVE_SCALABLE && hn::MaxLanes(d) == 16 &&
+                  requires { hn::VecFromMask(d, m0).raw; }) {
+        const uint8x16_t w = hn::Dup128VecFromValues(
+            d, 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128).raw;
+        const uint8x16_t b0 = vandq_u8(hn::VecFromMask(d, m0).raw, w);
+        const uint8x16_t b1 = vandq_u8(hn::VecFromMask(d, m1).raw, w);
+        const uint8x16_t b2 = vandq_u8(hn::VecFromMask(d, m2).raw, w);
+        const uint8x16_t b3 = vandq_u8(hn::VecFromMask(d, m3).raw, w);
+        const uint8x16_t q = vpaddq_u8(vpaddq_u8(b0, b1), vpaddq_u8(b2, b3));
+        return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(q, q)), 0);
+    }
+#endif
     if constexpr (!HWY_HAVE_SCALABLE && hn::MaxLanes(d) == 16 && !HWY_ARCH_X86) {
         const auto w = hn::Dup128VecFromValues(
             d, 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128);
@@ -82,14 +101,21 @@ template <class D, class M>
 }
 
 [[nodiscard]] HWY_ATTR FLEXSER_AINLINE uint64_t prefix_xor64(uint64_t bitmask) noexcept {
-#if defined(HWY_NATIVE_AES) && HWY_TARGET != HWY_SCALAR
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+    return static_cast<uint64_t>(vmull_p64(static_cast<poly64_t>(bitmask), ~static_cast<poly64_t>(0)));
+#elif defined(__PCLMUL__) && (defined(__x86_64__) || defined(_M_X64))
+    return static_cast<uint64_t>(_mm_cvtsi128_si64(
+        _mm_clmulepi64_si128(_mm_cvtsi64_si128(static_cast<int64_t>(bitmask)), _mm_set1_epi64x(-1), 0)));
+#elif defined(HWY_NATIVE_AES) && HWY_TARGET != HWY_SCALAR
     namespace hn = hwy::HWY_NAMESPACE;
-    if constexpr (!HWY_HAVE_SCALABLE && hn::MaxLanes(hn::CappedTag<uint8_t, 64>()) >= 32) {
+    if constexpr (!HWY_HAVE_SCALABLE && hn::MaxLanes(hn::CappedTag<uint8_t, 16>()) >= 16) {
         const hn::FixedTag<uint64_t, 2> d64;
         return hn::GetLane(hn::CLMulLower(hn::Set(d64, bitmask), hn::Set(d64, ~uint64_t{0})));
     }
-#endif
     return prefix_xor64_swar(bitmask);
+#else
+    return prefix_xor64_swar(bitmask);
+#endif
 }
 
 [[nodiscard]] HWY_ATTR FLEXSER_AINLINE uint64_t prefix_xor_64(

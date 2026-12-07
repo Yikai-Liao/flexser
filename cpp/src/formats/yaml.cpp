@@ -981,11 +981,14 @@ private:
                 } else {
                     uint32_t mk_off = 0, mk_len = 0; bool mk_arena = false;
                     resolve_tok_span(ktok, mk_off, mk_len, mk_arena);
-                    if (is_merge_replay && guard.contains(mk_off, mk_len, mk_arena, src_.data(),
-                                                          src_.data() + src_.size(), tb_.arena(), dedup_)) {
+                    if (!guard.insert_unique(mk_off, mk_len, mk_arena, src_.data(), src_.data() + src_.size(),
+                                             tb_.arena(), dedup_, dedup_init_, src_.size())) {
+                        if (!is_merge_replay) {
+                            err = Error{ErrorCode::InvalidSyntax, ktok.src_off, "duplicate YAML mapping key"};
+                            return false;
+                        }
                         if (has_colon && peek() != ',' && peek() != '}' && !skip_one_flow_val(err)) return false;
                     } else {
-                        if (!check_and_insert_map_key(map_idx, guard, mk_off, mk_len, mk_arena, ktok.src_off, err)) return false;
                         if (!has_colon || peek() == ',' || peek() == '}')
                             emit_null(map_idx, mk_off, mk_len, mk_arena, pos_);
                         else if (!parse_flow_node(map_idx, mk_off, mk_len, mk_arena, depth + 1u, false, err)) return false;

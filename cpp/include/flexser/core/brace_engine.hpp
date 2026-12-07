@@ -64,16 +64,7 @@ inline constexpr size_t BRACE_UNESCAPE_FAST_W1_LIMIT = 2040u;
 }
 
 [[nodiscard]] inline bool is_unicode_ws_at(const dsl::TextCursor& cur) noexcept {
-    const uint8_t b = static_cast<uint8_t>(cur.peek_unchecked());
-    if (b == 0xC2u) return cur.remaining() >= 2u && static_cast<uint8_t>(cur.ptr()[1]) == 0xA0u;
-    if (cur.remaining() < 3u) return false;
-    const uint8_t b1 = static_cast<uint8_t>(cur.ptr()[1]);
-    const uint8_t b2 = static_cast<uint8_t>(cur.ptr()[2]);
-    if (b == 0xE2u) {
-        return (b1 == 0x80u && ((b2 >= 0x80u && b2 <= 0x8Au) || b2 == 0xA8u || b2 == 0xA9u || b2 == 0xAFu)) ||
-               (b1 == 0x81u && b2 == 0x9Fu);
-    }
-    return (b == 0xE3u && b1 == 0x80u && b2 == 0x80u) || (b == 0xEFu && b1 == 0xBBu && b2 == 0xBFu);
+    return dsl::detail::unicode_ws_len(cur.ptr(), cur.remaining()) != 0u;
 }
 
 [[nodiscard]] inline bool scan_ecma_ident_key(
@@ -325,11 +316,6 @@ struct BraceDialect {
         }
     }
 
-    [[nodiscard]] static FLEXSER_AINLINE bool is_num_stop(char c) noexcept {
-        if constexpr (kIsStrictJson) return dsl::kDefaultStopLut[static_cast<uint8_t>(c)];
-        else return Spec::kNum.stop_lut[static_cast<uint8_t>(c)];
-    }
-
     template <typename ArithT>
     [[nodiscard]] static FLEXSER_AINLINE bool try_read_arith_no_ws(
         const char*& __restrict q, ArithT& out) noexcept {
@@ -363,17 +349,9 @@ struct BraceDialect {
         bool chk_u8, bool forbid_views, F& fref) {
         q += (*q == ' ');
         if constexpr (std::same_as<F, bool>) {
-            const char c = *q;
-            if (c != 't' && c != 'f') [[unlikely]] return false;
-            const bool is_t = (c == 't');
-            const uint64_t w = flexser::detail::load_u64_le(q);
-            const uint64_t exp_w = is_t ? 0x0000000065757274ULL : 0x00000065736C6166ULL;
-            const uint64_t msk_w = is_t ? 0x00000000FFFFFFFFULL : 0x000000FFFFFFFFFFULL;
-            const size_t adv = is_t ? 4u : 5u;
-            if (((w ^ exp_w) & msk_w) != 0ULL || !is_num_stop(q[adv])) [[unlikely]] return false;
-            fref = is_t;
-            q += adv;
-            return true;
+            return kIsStrictJson
+                ? dsl::scan_safe_bool<dsl::kDefaultStopLut>(q, fref)
+                : dsl::scan_safe_bool<Spec::kNum.stop_lut>(q, fref);
         } else if constexpr (std::is_arithmetic_v<F>) {
             return try_read_arith_no_ws(q, fref);
         } else if constexpr (std::same_as<F, std::string_view>) {
@@ -440,16 +418,14 @@ struct BraceDialect {
         } else {
             if (c == 't' || c == 'f') {
                 const size_t off = cur.offset();
-                const bool is_t = (c == 't');
-                const size_t adv = is_t ? 4u : 5u;
+                bool is_t = (c == 't');
+                const char* q = cur.ptr();
                 const bool ok = cur.in_safe_zone()
-                    ? (((flexser::detail::load_u64_le(cur.ptr()) ^ (is_t ? 0x65757274ULL : 0x65736C6166ULL)) &
-                        (is_t ? 0xFFFFFFFFULL : 0xFFFFFFFFFFULL)) == 0ULL &&
-                       Spec::kNum.stop_lut[static_cast<uint8_t>(cur.ptr()[adv])])
+                    ? dsl::scan_safe_bool<Spec::kNum.stop_lut>(q, is_t)
                     : ((is_t ? cur.match_advance<4u>("true") : cur.match_advance<5u>("false")) &&
                        (cur.eof() || Spec::kNum.stop_lut[static_cast<uint8_t>(cur.peek_unchecked())]));
                 if (!ok) [[unlikely]] { err = Error{ErrorCode::InvalidSyntax, off, "invalid boolean literal"}; return false; }
-                if (cur.offset() == off) cur.advance(adv);
+                if (cur.in_safe_zone() && cur.offset() == off) cur.set_ptr(q);
                 return sink.on_bool(is_t, off, err);
             }
             if (c == 'n') {
@@ -760,95 +736,31 @@ private:
 
         const bool ok = sink.enter_object(0u, obj_off, [&](auto& obj, Error& oe) -> bool {
             using ScopeT = std::remove_cvref_t<decltype(obj)>;
-            if constexpr (ScopeT::kIsStructScope && !Spec::kAllowNewlineSep && !Spec::kAllowQuotelessStrings) {
-                auto match_key = [&]<size_t I, auto plain_ent>() __attribute__((always_inline)) -> bool {
-                    if constexpr (plain_ent.len > 0u) {
-                        if (cur.match_advance<plain_ent.len>(plain_ent.bytes.data())) [[likely]] {
-                            if (!cur.eof() && cur.peek_unchecked() == ' ') cur.advance(1u);
-                            return true;
-                        }
-                    }
-                    if constexpr (Spec::kKeyMode != BraceKeyMode::DoubleQuotedOnly) {
-                        constexpr auto& bare = PreFormattedKeys<typename ScopeT::struct_type, kBareFirstKeySpec>::kEntries[I];
-                        if constexpr (bare.len > 0u) {
-                            if (cur.match_advance<bare.len>(bare.bytes.data())) {
-                                if (!cur.eof() && cur.peek_unchecked() == ' ') cur.advance(1u);
-                                return true;
-                            }
-                        }
-                    }
-                    return false;
-                };
-                const auto st = obj.template try_parse_ordered_fields<kFirstKeySpec, kNextKeySpec>(
-                    [&]<size_t K, size_t I, auto ent, auto plain_ent>(Error& ke) __attribute__((always_inline))
-                        -> dialect::OrderedFieldStep {
-                        if constexpr (K == 0u) {
-                            if (!cur.eof() && cur.peek_unchecked() == '"') [[likely]] {
-                                return match_key.template operator()<I, plain_ent>()
-                                    ? dialect::OrderedFieldStep::Matched
-                                    : dialect::OrderedFieldStep::FallbackMidPair;
-                            }
-                            if (!dsl::skip_trivia<Spec::kTrivia>(cur, ke)) return dialect::OrderedFieldStep::Error;
-                            if (cur.consume_if('}')) return dialect::OrderedFieldStep::EarlyEnd;
-                            if (cur.eof()) {
-                                ke = Error{ErrorCode::UnexpectedEof, cur.offset(), "unclosed object"};
-                                return dialect::OrderedFieldStep::Error;
-                            }
-                        } else {
-                            if constexpr (ent.len > 0u) {
-                                if (cur.match_advance<ent.len>(ent.bytes.data())) [[likely]] {
-                                    if (!cur.eof() && cur.peek_unchecked() == ' ') cur.advance(1u);
-                                    return dialect::OrderedFieldStep::Matched;
-                                }
-                            }
-                            if (!dsl::skip_trivia<Spec::kTrivia>(cur, ke)) return dialect::OrderedFieldStep::Error;
-                            if (cur.consume_if('}')) return dialect::OrderedFieldStep::EarlyEnd;
-                            if (!cur.consume_if(',')) {
-                                ke = Error{cur.eof() ? ErrorCode::UnexpectedEof : ErrorCode::InvalidSyntax,
-                                           cur.offset(), "expected ',' or '}' in object"};
-                                return dialect::OrderedFieldStep::Error;
-                            }
-                            if (!dsl::skip_trivia<Spec::kTrivia>(cur, ke)) return dialect::OrderedFieldStep::Error;
-                            if constexpr (Spec::kAllowTrailingComma) {
-                                if (cur.consume_if('}')) return dialect::OrderedFieldStep::EarlyEnd;
-                            }
-                        }
-                        return match_key.template operator()<I, plain_ent>()
-                            ? dialect::OrderedFieldStep::Matched
-                            : dialect::OrderedFieldStep::FallbackMidPair;
-                    },
-                    [&](auto& fsink, Error& fe) __attribute__((always_inline)) { return parse_value(cur, fsink, fe); },
-                    oe);
-
-                if (st == dialect::OrderedFieldStep::EarlyEnd) return true;
-                if (st == dialect::OrderedFieldStep::Error) return false;
-                if (st == dialect::OrderedFieldStep::Matched) [[likely]] {
-                    if (!cur.eof() && cur.peek_unchecked() == '}') [[likely]] { cur.advance(1u); return true; }
-                    if (!dsl::skip_trivia<Spec::kTrivia>(cur, oe)) return false;
-                    if (cur.consume_if('}')) return true;
-                    if (!cur.consume_if(',') || !dsl::skip_trivia<Spec::kTrivia>(cur, oe)) {
-                        if (oe.code == ErrorCode::Ok) {
-                            oe = Error{cur.eof() ? ErrorCode::UnexpectedEof : ErrorCode::InvalidSyntax,
-                                       cur.offset(), "expected ',' or '}' after object fields"};
-                        }
-                        return false;
-                    }
-                    if constexpr (Spec::kAllowTrailingComma) {
-                        if (cur.consume_if('}')) return true;
-                    }
+            if constexpr (dialect::fast::can_decode_struct_scope<ScopeT>() &&
+                          !Spec::kAllowNewlineSep && !Spec::kAllowQuotelessStrings) {
+                const char* q = cur.ptr();
+                const char* const safe_end = cur.safe_end_ptr();
+                const char* const f_safe = (q < safe_end && static_cast<size_t>(safe_end - q) >= kSafeFieldMargin)
+                    ? (safe_end - kSafeFieldMargin)
+                    : q;
+                if (q < f_safe && cur.remaining_depth() >= 2u &&
+                    dialect::fast::try_decode_struct_fields_reg<BraceDialect<Spec>>(
+                        q, f_safe, cur.end_ptr(), cur.validate_utf8(), obj.forbid_views, obj.obj) &&
+                    try_close_struct_reg<ScopeT::N>(q, cur.end_ptr())) [[likely]] {
+                    obj.seen_mask = ScopeT::kAllMask;
+                    cur.set_ptr(q);
+                    return true;
                 }
-                return parse_general_members(cur, obj, false, obj_off, oe);
-            } else {
-                if constexpr (Spec::kTrivia.is_pure_ws4()) {
-                    if (!cur.eof() && cur.peek_unchecked() == '}') { cur.advance(1u); return true; }
-                    cur.skip_ws();
-                    if (cur.consume_if('}')) return true;
-                } else {
-                    if (!dsl::skip_trivia<Spec::kTrivia>(cur, oe)) return false;
-                    if (cur.consume_if('}')) return true;
-                }
-                return parse_general_members(cur, obj, false, obj_off, oe);
             }
+            if constexpr (Spec::kTrivia.is_pure_ws4()) {
+                if (!cur.eof() && cur.peek_unchecked() == '}') { cur.advance(1u); return true; }
+                cur.skip_ws();
+                if (cur.consume_if('}')) return true;
+            } else {
+                if (!dsl::skip_trivia<Spec::kTrivia>(cur, oe)) return false;
+                if (cur.consume_if('}')) return true;
+            }
+            return parse_general_members(cur, obj, false, obj_off, oe);
         }, err);
 
         cur.leave_depth();

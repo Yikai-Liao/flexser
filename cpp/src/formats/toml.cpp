@@ -512,7 +512,7 @@ void write_toml_dom_value(flexser::detail::ByteSink& sink, Node node) {
     if (!node.is_container()) {
         if (!node || node.is_null()) return;
         if (node.kind() == NodeKind::Bool) sink.put_bool(node.as<bool>());
-        else if (node.kind() == NodeKind::String) put_toml_quoted(sink, node.text());
+        else if (node.kind() == NodeKind::String) flexser::detail::cfg::put_toml_quoted(sink, node.text());
         else sink.put_sv(node.text());
         return;
     }
@@ -524,12 +524,28 @@ void write_toml_dom_value(flexser::detail::ByteSink& sink, Node node) {
         if (!first) sink.put_2chars(',', ' ');
         first = false;
         if (table) {
-            sink.put_sv(toml_key(child.name()));
+            flexser::detail::cfg::put_toml_key(sink, child.name());
             sink.put_sv(" = ");
         }
         write_toml_dom_value(sink, child);
     }
     sink.put_char(table ? '}' : ']');
+}
+
+void write_dom_toml_impl(flexser::detail::ByteSink& sink, Node obj, const flexser::detail::cfg::SectionPath& path) {
+    for (Node c = obj.first_child(); c; c = c.next_sibling()) {
+        if (c.is_object() || c.is_null()) continue;
+        flexser::detail::cfg::put_toml_key(sink, c.name());
+        sink.put_sv(" = ");
+        write_toml_dom_value(sink, c);
+        sink.put_char('\n');
+    }
+    for (Node c = obj.first_child(); c; c = c.next_sibling()) {
+        if (!c.is_object()) continue;
+        const auto sub = path.child(c.name());
+        sub.put_header<flexser::detail::cfg::put_toml_key>(sink);
+        write_dom_toml_impl(sink, c, sub);
+    }
 }
 
 } // namespace
@@ -581,20 +597,8 @@ Result<void> parse_into_scratch(
     return res;
 }
 
-void write_dom_toml(flexser::detail::ByteSink& sink, Node obj, std::string prefix) {
-    for (Node c = obj.first_child(); c; c = c.next_sibling()) {
-        if (c.is_object() || c.is_null()) continue;
-        sink.put_sv(toml_key(c.name()));
-        sink.put_sv(" = ");
-        write_toml_dom_value(sink, c);
-        sink.put_char('\n');
-    }
-    for (Node c = obj.first_child(); c; c = c.next_sibling()) {
-        if (!c.is_object()) continue;
-        const std::string sub = prefix.empty() ? toml_key(c.name()) : (prefix + "." + toml_key(c.name()));
-        flexser::detail::cfg::put_section_line(sink, sub);
-        write_dom_toml(sink, c, sub);
-    }
+void write_dom_toml_doc(flexser::detail::ByteSink& sink, const Document& doc) {
+    write_dom_toml_impl(sink, doc.root(), {});
 }
 
 } // namespace flexser::toml::detail

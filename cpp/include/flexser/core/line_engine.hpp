@@ -70,6 +70,19 @@ inline void put_escaped_with_7f(ByteSink& sink, std::string_view text, std::stri
     sink.put_char('"');
 }
 
+inline void put_toml_quoted(ByteSink& sink, std::string_view text) {
+    put_escaped_with_7f(sink, text, "\\u007f");
+}
+
+inline void put_toml_key(ByteSink& sink, std::string_view text) {
+    if (!text.empty() && std::all_of(text.begin(), text.end(), simd::is_ident_char)) sink.put_sv(text);
+    else put_toml_quoted(sink, text);
+}
+
+inline void put_raw_seg(ByteSink& sink, std::string_view text) {
+    sink.put_sv(text);
+}
+
 inline void put_ini_key(ByteSink& sink, std::string_view key) {
     if (needs_ini_quotes(key) || key.find_first_of(":[]") != std::string_view::npos)
         sink.put_double_quoted(key);
@@ -110,6 +123,14 @@ constexpr bool is_table_like() noexcept {
 }
 
 template <typename T>
+constexpr bool is_array_of_tables() noexcept {
+    using Clean = std::remove_cvref_t<T>;
+    if constexpr (reflect::is_rename_v<Clean>) return is_array_of_tables<typename Clean::value_type>();
+    else if constexpr (reflect::is_vector_v<Clean>) return reflect::ReflectableAggregate<typename Clean::value_type>;
+    else return false;
+}
+
+template <typename T>
 void encode_ini_scalar(ByteSink& sink, const T& raw_v, bool is_env = false) {
     sink.put_scalar_or_str<num::FloatStyle::ForceDecimal>(serde::detail::unwrap_all(raw_v), [&](std::string_view sv) {
         if (is_env) put_env_string(sink, sv);
@@ -118,33 +139,78 @@ void encode_ini_scalar(ByteSink& sink, const T& raw_v, bool is_env = false) {
     });
 }
 
-inline void put_section_line(ByteSink& sink, std::string_view sec) {
-    if (sink.size() > 0u) sink.put_char('\n');
-    sink.put_char('[');
-    sink.put_sv(sec);
-    sink.put_2chars(']', '\n');
+template <typename T>
+void encode_toml_val(ByteSink& sink, const T& raw_v) {
+    const auto& v = serde::detail::unwrap_all(raw_v);
+    using Clean = std::remove_cvref_t<decltype(v)>;
+    if constexpr (std::is_floating_point_v<Clean>) {
+        sink.put_f64<num::FloatStyle::ForceDecimal, num::NonFiniteStyle::LowerInfNan>(v);
+    } else if constexpr (reflect::is_vector_v<Clean>) {
+        sink.put_char('[');
+        bool first = true;
+        for (const auto& item : v) {
+            if (!first) sink.put_2chars(',', ' ');
+            first = false;
+            encode_toml_val(sink, item);
+        }
+        sink.put_char(']');
+    } else {
+        sink.put_scalar_or_str(v, [&](std::string_view sv) { put_toml_quoted(sink, sv); });
+    }
 }
 
-template <typename T>
-void encode_ini_obj(ByteSink& sink, const T& raw_obj, std::string_view section) {
+struct SectionPath {
+    std::array<std::string_view, 32> segs{};
+    size_t depth = 0;
+
+    [[nodiscard]] SectionPath child(std::string_view k) const noexcept {
+        SectionPath next = *this;
+        if (next.depth < next.segs.size()) next.segs[next.depth++] = k;
+        return next;
+    }
+
+    template <auto PutSegFn>
+    void put_header(ByteSink& sink, std::string_view open = "[", std::string_view close = "]\n") const {
+        if (sink.size() > 0u) sink.put_char('\n');
+        sink.put_sv(open);
+        for (size_t i = 0; i < depth; ++i) {
+            if (i > 0u) sink.put_char('.');
+            PutSegFn(sink, segs[i]);
+        }
+        sink.put_sv(close);
+    }
+};
+
+template <bool IsToml, typename T>
+void encode_hierarchical_table(ByteSink& sink, const T& raw_obj, const SectionPath& path = {}) {
+    constexpr auto kPutHdrSeg = IsToml ? &put_toml_key : &put_raw_seg;
     const auto& obj = serde::detail::unwrap_rename(raw_obj);
     using Clean = std::remove_cvref_t<decltype(obj)>;
-    if (!section.empty() && (reflect::is_string_map_v<Clean> || reflect::ReflectableAggregate<Clean>))
-        put_section_line(sink, section);
-    auto emit_kv = [&](std::string_view k, const auto& v) {
-        put_ini_key(sink, k);
+    auto emit_kv = [&](std::string_view k, const auto& val) {
+        if constexpr (IsToml) put_toml_key(sink, k);
+        else put_ini_key(sink, k);
         sink.put_raw(" = ", 3);
-        encode_ini_scalar(sink, v);
+        if constexpr (IsToml) encode_toml_val(sink, val);
+        else encode_ini_scalar(sink, val);
         sink.put_char('\n');
     };
     if constexpr (reflect::is_string_map_v<Clean>) {
         for (const auto& [k, v] : obj)
-            if constexpr (!is_table_like<decltype(v)>()) emit_kv(k, v);
+            if constexpr (!is_table_like<decltype(v)>() && (!IsToml || !is_array_of_tables<decltype(v)>())) emit_kv(k, v);
+        if constexpr (IsToml) {
+            for (const auto& [k, v] : obj) {
+                if constexpr (is_table_like<decltype(v)>()) {
+                    const SectionPath sub = path.child(k);
+                    sub.put_header<kPutHdrSeg>(sink);
+                    encode_hierarchical_table<true>(sink, v, sub);
+                }
+            }
+        }
     } else if constexpr (reflect::ReflectableAggregate<Clean>) {
         reflect::for_each_field(obj, [&](std::string_view fn, const auto& raw_f, auto) {
             const auto& f = serde::detail::unwrap_all(raw_f);
             using FC = std::remove_cvref_t<decltype(f)>;
-            if constexpr (!is_table_like<FC>() && !reflect::is_vector_v<FC>) {
+            if constexpr (!is_table_like<FC>() && (IsToml ? !is_array_of_tables<FC>() : !reflect::is_vector_v<FC>)) {
                 if constexpr (reflect::is_optional_v<FC>) {
                     if (f.has_value()) emit_kv(fn, *f);
                 } else {
@@ -156,11 +222,21 @@ void encode_ini_obj(ByteSink& sink, const T& raw_obj, std::string_view section) 
             const auto& f = serde::detail::unwrap_rename(raw_f);
             using FC = std::remove_cvref_t<decltype(f)>;
             if constexpr (is_table_like<FC>()) {
-                const std::string sub = section.empty() ? std::string(fn) : (std::string(section) + "." + std::string(fn));
+                const SectionPath sub = path.child(fn);
+                auto emit_sub = [&](const auto& target) {
+                    sub.put_header<kPutHdrSeg>(sink);
+                    encode_hierarchical_table<IsToml>(sink, target, sub);
+                };
                 if constexpr (reflect::is_optional_v<FC>) {
-                    if (f.has_value()) encode_ini_obj(sink, *f, sub);
+                    if (f.has_value()) emit_sub(*f);
                 } else {
-                    encode_ini_obj(sink, f, sub);
+                    emit_sub(f);
+                }
+            } else if constexpr (IsToml && is_array_of_tables<FC>()) {
+                const SectionPath sub = path.child(fn);
+                for (const auto& item : f) {
+                    sub.put_header<put_toml_key>(sink, "[[", "]]\n");
+                    encode_hierarchical_table<true>(sink, item, sub);
                 }
             }
         });
@@ -199,8 +275,8 @@ inline void write_dom_scalar_cfg(ByteSink& sink, Node n) {
     else sink.put_sv(n.text());
 }
 
-inline void write_dom_ini(ByteSink& sink, Node obj, std::string prefix) {
-    if (!prefix.empty()) put_section_line(sink, prefix);
+inline void write_dom_ini(ByteSink& sink, Node obj, const SectionPath& path = {}) {
+    if (path.depth > 0u) path.put_header<put_raw_seg>(sink);
     for (Node c = obj.first_child(); c; c = c.next_sibling()) {
         if (c.is_container() || c.is_null()) continue;
         put_ini_key(sink, c.name());
@@ -209,20 +285,17 @@ inline void write_dom_ini(ByteSink& sink, Node obj, std::string prefix) {
         sink.put_char('\n');
     }
     for (Node c = obj.first_child(); c; c = c.next_sibling()) {
-        if (c.is_object()) {
-            const std::string sub = prefix.empty() ? std::string(c.name()) : (prefix + "." + std::string(c.name()));
-            write_dom_ini(sink, c, sub);
-        }
+        if (c.is_object()) write_dom_ini(sink, c, path.child(c.name()));
     }
 }
 
 inline void write_dom_ini_doc(ByteSink& sink, const Document& doc) {
-    write_dom_ini(sink, doc.root(), "");
+    write_dom_ini(sink, doc.root());
 }
 
 template <typename T>
 void encode_ini_doc(ByteSink& sink, const T& val) {
-    encode_ini_obj(sink, val, "");
+    encode_hierarchical_table<false>(sink, val);
 }
 
 inline void write_dom_env_doc(ByteSink& sink, const Document& doc) {

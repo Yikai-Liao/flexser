@@ -141,8 +141,7 @@ bool RawTapeEmitter::merge_object_children(
         const uint32_t klen = resolve_key_len(cur);
         const bool karena = cn.has_key_in_arena();
         const uint32_t koff = cn.key_or_len;
-        if (!dst_guard.contains(koff, klen, karena, input_base, input_end, tb.arena(), dedup)) {
-            (void)dst_guard.insert_unique(koff, klen, karena, input_base, input_end, tb.arena(), dedup, dedup_init, hint_bytes);
+        if (dst_guard.insert_unique(koff, klen, karena, input_base, input_end, tb.arena(), dedup, dedup_init, hint_bytes)) {
             if (!clone_subtree(cur, open_dst_obj_idx, koff, klen, karena, byte_budget)) return false;
         }
         cur = next_cur;

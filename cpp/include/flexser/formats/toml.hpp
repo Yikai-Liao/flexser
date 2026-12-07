@@ -7,7 +7,6 @@
 #include <flexser/core/shape_cache.hpp>
 #include <flexser/core/staging.hpp>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -25,124 +24,15 @@ namespace detail {
 [[nodiscard]] Result<void> parse_into_scratch(
     Document& doc, std::string_view raw_input, bool validate_utf8, core::CoreStagingTree::Scratch& scratch);
 [[nodiscard]] bool check_toml_utf8(std::string_view sv, size_t bom, Error& err) noexcept;
-void write_dom_toml(flexser::detail::ByteSink& sink, Node obj, std::string prefix);
-
-inline void write_dom_toml_doc(flexser::detail::ByteSink& sink, const Document& doc) {
-    write_dom_toml(sink, doc.root(), "");
-}
-
-inline void put_toml_quoted(flexser::detail::ByteSink& sink, std::string_view text) {
-    flexser::detail::cfg::put_escaped_with_7f(sink, text, "\\u007f");
-}
-
-[[nodiscard]] inline std::string toml_key(std::string_view text) {
-    if (!text.empty() && std::all_of(text.begin(), text.end(), simd::is_ident_char))
-        return std::string(text);
-    flexser::detail::ByteSink sink(128u);
-    put_toml_quoted(sink, text);
-    return sink.to_string();
-}
-
-template <typename T>
-constexpr bool is_array_of_tables() noexcept {
-    using Clean = std::remove_cvref_t<T>;
-    if constexpr (reflect::is_rename_v<Clean>) return is_array_of_tables<typename Clean::value_type>();
-    else if constexpr (reflect::is_vector_v<Clean>) return reflect::ReflectableAggregate<typename Clean::value_type>;
-    else return false;
-}
-
-template <typename T>
-void encode_toml_val(flexser::detail::ByteSink& sink, const T& raw_v) {
-    const auto& v = serde::detail::unwrap_all(raw_v);
-    using Clean = std::remove_cvref_t<decltype(v)>;
-    if constexpr (std::is_floating_point_v<Clean>) {
-        sink.put_f64<num::FloatStyle::ForceDecimal, num::NonFiniteStyle::LowerInfNan>(v);
-    } else if constexpr (reflect::is_vector_v<Clean>) {
-        sink.put_char('[');
-        bool first = true;
-        for (const auto& item : v) {
-            if (!first) sink.put_2chars(',', ' ');
-            first = false;
-            encode_toml_val(sink, item);
-        }
-        sink.put_char(']');
-    } else {
-        sink.put_scalar_or_str(v, [&](std::string_view sv) { put_toml_quoted(sink, sv); });
-    }
-}
-
-template <typename T>
-void encode_toml_table(flexser::detail::ByteSink& sink, const T& raw_obj, std::string_view prefix) {
-    using flexser::detail::cfg::is_table_like;
-    const auto& obj = serde::detail::unwrap_rename(raw_obj);
-    using Clean = std::remove_cvref_t<decltype(obj)>;
-    auto emit_kv = [&](std::string_view k, const auto& val) {
-        sink.put_sv(toml_key(k));
-        sink.put_raw(" = ", 3);
-        encode_toml_val(sink, val);
-        sink.put_char('\n');
-    };
-    auto sub_path = [&](std::string_view k) {
-        const std::string tk = toml_key(k);
-        return prefix.empty() ? tk : (std::string(prefix) + "." + tk);
-    };
-    if constexpr (reflect::is_string_map_v<Clean>) {
-        for (const auto& [k, v] : obj)
-            if constexpr (!is_table_like<decltype(v)>() && !is_array_of_tables<decltype(v)>()) emit_kv(k, v);
-        for (const auto& [k, v] : obj) {
-            if constexpr (is_table_like<decltype(v)>()) {
-                const std::string sub = sub_path(k);
-                flexser::detail::cfg::put_section_line(sink, sub);
-                encode_toml_table(sink, v, sub);
-            }
-        }
-    } else if constexpr (reflect::ReflectableAggregate<Clean>) {
-        reflect::for_each_field(obj, [&](std::string_view fn, const auto& raw_f, auto) {
-            const auto& f = serde::detail::unwrap_all(raw_f);
-            using FC = std::remove_cvref_t<decltype(f)>;
-            if constexpr (!is_table_like<FC>() && !is_array_of_tables<FC>()) {
-                if constexpr (reflect::is_optional_v<FC>) {
-                    if (f.has_value()) emit_kv(fn, *f);
-                } else {
-                    emit_kv(fn, f);
-                }
-            }
-        });
-        reflect::for_each_field(obj, [&](std::string_view fn, const auto& raw_f, auto) {
-            const auto& f = serde::detail::unwrap_rename(raw_f);
-            using FC = std::remove_cvref_t<decltype(f)>;
-            if constexpr (is_table_like<FC>()) {
-                const std::string sub = sub_path(fn);
-                auto emit_sub = [&](const auto& target) {
-                    flexser::detail::cfg::put_section_line(sink, sub);
-                    encode_toml_table(sink, target, sub);
-                };
-                if constexpr (reflect::is_optional_v<FC>) {
-                    if (f.has_value()) emit_sub(*f);
-                } else {
-                    emit_sub(f);
-                }
-            } else if constexpr (is_array_of_tables<FC>()) {
-                const std::string sub = sub_path(fn);
-                for (const auto& item : f) {
-                    if (sink.size() > 0u) sink.put_char('\n');
-                    sink.put_raw("[[", 2);
-                    sink.put_sv(sub);
-                    sink.put_raw("]]\n", 3);
-                    encode_toml_table(sink, item, sub);
-                }
-            }
-        });
-    }
-}
+void write_dom_toml_doc(flexser::detail::ByteSink& sink, const Document& doc);
 
 template <typename T>
 void encode_toml_doc(flexser::detail::ByteSink& sink, const T& val) {
-    encode_toml_table(sink, val, "");
+    flexser::detail::cfg::encode_hierarchical_table<true>(sink, val);
 }
 
 template <typename T>
-[[nodiscard]] bool try_drain_root_table_map(
+[[nodiscard]] bool try_drain_toml_direct(
     std::string_view sv, size_t bom, bool forbid_views, bool validate_utf8,
     T& out, bool& hard_err, Error& err) {
     hard_err = false;
@@ -154,52 +44,136 @@ template <typename T>
         const char* const safe_end = win.safe_end;
         const char* p = base;
         while (p < end && *p == '\n') ++p;
-        if (p + 5 >= end || p[0] != '[' || p[1] == '[') return false;
-        const char* const s0_start = p + 1u;
-        const char* q = s0_start;
-        while (q < end && core::kIdentByteLut[static_cast<uint8_t>(*q)]) ++q;
-        if (q == s0_start || *q != '.' || static_cast<size_t>(q - s0_start) > 24u) return false;
-        const std::string_view s0(s0_start, static_cast<size_t>(q - s0_start));
-        const char* const s1_start = ++q;
-        while (q < end && core::kIdentByteLut[static_cast<uint8_t>(*q)]) ++q;
-        if (q == s1_start || q + 1 >= end || q[0] != ']' || q[1] != '\n') return false;
+        if (p >= end) return false;
 
         bool saw_non_ascii = false;
-        bool matched_map = false;
+        bool deopt = false;
         dialect::DirectSink<T> sink(out, forbid_views);
-        const size_t hdr_off = bom + static_cast<size_t>(p - base);
-        const dialect::StringToken ktok{s0, dialect::StringOrigin::InputBorrowed, hdr_off + 1u};
-        const bool ok = sink.template enter_object<false>(0u, hdr_off, [&](auto& root_obj, Error& re) {
-            return root_obj.on_key(
-                ktok,
-                [&](auto& sub_sink, Error& se) -> bool {
-                    using SubTarget = std::remove_cvref_t<typename std::remove_cvref_t<decltype(sub_sink)>::target_type>;
-                    if constexpr (!std::is_void_v<SubTarget> && reflect::StringMapLike<SubTarget>) {
-                        matched_map = true;
-                        char prefix_buf[32];
-                        prefix_buf[0] = '[';
-                        std::memcpy(prefix_buf + 1u, s0.data(), s0.size());
-                        prefix_buf[1u + s0.size()] = '.';
-                        const std::string_view hprefix(prefix_buf, s0.size() + 2u);
-                        return sub_sink.template enter_object<false>(0u, hdr_off, [&](auto& map_scope, Error& me) {
-                            return core::try_drain_keyed_struct_map(
-                                p, safe_end, end, saw_non_ascii, hprefix, " = ", bom, base, map_scope, me);
-                        }, se);
+
+        if (*p != '[') {
+            bool matched = false;
+            const bool ok = sink.template enter_object<false>(0u, bom, [&](auto& root_obj, Error&) {
+                matched = core::try_decode_flat_struct_scope(
+                    p, safe_end, saw_non_ascii, "", " = ", "\n", root_obj,
+                    [&](const char*& q, const char* lim) noexcept {
+                        while (q < lim && *q == '\n') ++q;
+                        return q == lim;
+                    }, end);
+                return matched;
+            }, err);
+            if (!ok || !matched || p != end) return false;
+            if (validate_utf8 && saw_non_ascii && !check_toml_utf8(sv, bom, err)) { hard_err = true; return false; }
+            return true;
+        }
+
+        const bool ok = sink.template enter_object<false>(0u, bom + static_cast<size_t>(p - base), [&](auto& root_obj, Error& re) -> bool {
+            while (p < end) {
+                while (p < end && *p == '\n') ++p;
+                if (p >= end) break;
+                if (p + 3 >= end || *p != '[') { deopt = true; return false; }
+                const size_t hdr_off = bom + static_cast<size_t>(p - base);
+
+                if (p[1] == '[') {
+                    const char* const s0 = p + 2u;
+                    const char* q = s0;
+                    while (q < end && core::kIdentByteLut[static_cast<uint8_t>(*q)]) ++q;
+                    const auto slen = static_cast<size_t>(q - s0);
+                    if (slen == 0u || slen > 22u || q + 2 >= end || q[0] != ']' || q[1] != ']' || q[2] != '\n') {
+                        deopt = true; return false;
                     }
-                    return true;
-                },
-                [](Error&) noexcept { return true; },
-                re);
+                    const std::string_view name(s0, slen);
+                    p = q + 3u;
+                    char aot_hdr[32];
+                    aot_hdr[0] = '['; aot_hdr[1] = '[';
+                    std::memcpy(aot_hdr + 2u, s0, slen);
+                    aot_hdr[2u + slen] = ']'; aot_hdr[3u + slen] = ']'; aot_hdr[4u + slen] = '\n';
+                    const size_t aot_hlen = slen + 5u;
+
+                    bool sec_done = false;
+                    const dialect::StringToken ktok{name, dialect::StringOrigin::InputBorrowed, hdr_off + 2u};
+                    const bool k_ok = root_obj.on_key(ktok, [&](auto& sub_sink, Error& se) {
+                        return sub_sink.template enter_array<false>(0u, hdr_off, [&](auto& arr, Error&) {
+                            sec_done = core::try_drain_shaped_struct_seq(
+                                p, safe_end, saw_non_ascii, "", " = ", "\n", arr,
+                                [&](const char*& rq, const char* lim) noexcept -> core::ShapedSeqStep {
+                                    if (rq < lim && *rq != '\n') return core::ShapedSeqStep::Stop;
+                                    while (rq < lim && *rq == '\n') ++rq;
+                                    if (rq == lim) return core::ShapedSeqStep::FinishedContainer;
+                                    if (static_cast<size_t>(lim - rq) >= aot_hlen &&
+                                        std::memcmp(rq, aot_hdr, aot_hlen) == 0) [[likely]] {
+                                        rq += aot_hlen;
+                                        return core::ShapedSeqStep::Continue;
+                                    }
+                                    return (*rq == '[') ? core::ShapedSeqStep::FinishedContainer : core::ShapedSeqStep::Stop;
+                                }, end);
+                            return sec_done;
+                        }, se);
+                    }, [&](Error&) noexcept { deopt = true; return false; }, re);
+                    if (!k_ok || !sec_done) { if (re.code == ErrorCode::Ok) deopt = true; return false; }
+                    continue;
+                }
+
+                const char* const s0_start = p + 1u;
+                const char* q = s0_start;
+                while (q < end && core::kIdentByteLut[static_cast<uint8_t>(*q)]) ++q;
+                const auto s0_len = static_cast<size_t>(q - s0_start);
+                if (s0_len == 0u || s0_len > 24u || q >= end) { deopt = true; return false; }
+                const std::string_view s0(s0_start, s0_len);
+                const dialect::StringToken ktok{s0, dialect::StringOrigin::InputBorrowed, hdr_off + 1u};
+
+                if (*q == '.') {
+                    const char* const s1 = ++q;
+                    while (q < end && core::kIdentByteLut[static_cast<uint8_t>(*q)]) ++q;
+                    if (q == s1 || q + 1 >= end || q[0] != ']' || q[1] != '\n') { deopt = true; return false; }
+                    bool map_ok = false;
+                    const bool k_ok = root_obj.on_key(ktok, [&](auto& sub_sink, Error& se) -> bool {
+                        using SubTarget = std::remove_cvref_t<typename std::remove_cvref_t<decltype(sub_sink)>::target_type>;
+                        if constexpr (!std::is_void_v<SubTarget> && reflect::StringMapLike<SubTarget>) {
+                            char pbuf[32];
+                            pbuf[0] = '[';
+                            std::memcpy(pbuf + 1u, s0.data(), s0_len);
+                            pbuf[1u + s0_len] = '.';
+                            const char* const before_map = p;
+                            const bool r = sub_sink.template enter_object<false>(0u, hdr_off, [&](auto& map_scope, Error& me) {
+                                return core::try_drain_keyed_struct_map(
+                                    p, safe_end, end, saw_non_ascii, std::string_view(pbuf, s0_len + 2u), " = ", bom, base, map_scope, me);
+                            }, se);
+                            map_ok = r && (p > before_map);
+                            return r;
+                        }
+                        deopt = true;
+                        return false;
+                    }, [&](Error&) noexcept { deopt = true; return false; }, re);
+                    if (!k_ok || !map_ok) { if (re.code == ErrorCode::Ok) deopt = true; return false; }
+                } else if (q + 1 < end && q[0] == ']' && q[1] == '\n') {
+                    p = q + 2u;
+                    bool sec_ok = false;
+                    const bool k_ok = root_obj.on_key(ktok, [&](auto& sub_sink, Error& se) {
+                        return sub_sink.template enter_object<false>(0u, hdr_off, [&](auto& sub_obj, Error&) {
+                            sec_ok = core::try_decode_flat_struct_scope(
+                                p, safe_end, saw_non_ascii, "", " = ", "\n", sub_obj,
+                                [&](const char*& rq, const char* lim) noexcept {
+                                    if (rq < lim && *rq != '\n') return false;
+                                    while (rq < lim && *rq == '\n') ++rq;
+                                    return rq == lim || *rq == '[';
+                                }, end);
+                            return sec_ok;
+                        }, se);
+                    }, [&](Error&) noexcept { deopt = true; return false; }, re);
+                    if (!k_ok || !sec_ok) { if (re.code == ErrorCode::Ok) deopt = true; return false; }
+                } else {
+                    deopt = true;
+                    return false;
+                }
+            }
+            return p == end;
         }, err);
+
         if (!ok) {
-            hard_err = true;
+            if (!deopt && err.code != ErrorCode::Ok) hard_err = true;
             return false;
         }
-        if (!matched_map || p != end) return false;
-        if (validate_utf8 && saw_non_ascii && !check_toml_utf8(sv, bom, err)) {
-            hard_err = true;
-            return false;
-        }
+        if (validate_utf8 && saw_non_ascii && !check_toml_utf8(sv, bom, err)) { hard_err = true; return false; }
         return true;
     }
     return false;
@@ -228,7 +202,7 @@ struct TomlDialect {
         std::string_view sv = raw_input;
         const size_t bom = flexser::detail::strip_utf8_bom(sv);
         bool hard_err = false;
-        if (detail::try_drain_root_table_map(sv, bom, forbid_views, validate_utf8, out, hard_err, err)) return {};
+        if (detail::try_drain_toml_direct(sv, bom, forbid_views, validate_utf8, out, hard_err, err)) return {};
         if (hard_err) return err;
         StringArena arena{};
         auto& scratch = core::CoreStagingTree::tls_scratch();

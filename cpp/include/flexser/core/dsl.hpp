@@ -108,6 +108,29 @@ namespace detail {
     return c == ' ' || c == '\n' || c == '\r' || c == '\t';
 }
 
+[[nodiscard]] constexpr size_t unicode_ws_len(
+    const char* p, size_t rem, bool* out_saw_nl = nullptr) noexcept {
+    if (rem < 2u) return 0u;
+    const uint8_t b = static_cast<uint8_t>(p[0]);
+    if (b == 0xC2u && static_cast<uint8_t>(p[1]) == 0xA0u) return 2u;
+    if (rem < 3u) return 0u;
+    const uint8_t b1 = static_cast<uint8_t>(p[1]);
+    const uint8_t b2 = static_cast<uint8_t>(p[2]);
+    if (b == 0xE2u) {
+        if ((b1 == 0x80u && ((b2 >= 0x80u && b2 <= 0x8Au) || b2 == 0xA8u || b2 == 0xA9u || b2 == 0xAFu)) ||
+            (b1 == 0x81u && b2 == 0x9Fu)) {
+            if (out_saw_nl && b1 == 0x80u && (b2 == 0xA8u || b2 == 0xA9u)) *out_saw_nl = true;
+            return 3u;
+        }
+        return 0u;
+    }
+    if ((b == 0xE3u && b1 == 0x80u && b2 == 0x80u) ||
+        (b == 0xEFu && b1 == 0xBBu && b2 == 0xBFu)) {
+        return 3u;
+    }
+    return 0u;
+}
+
 template <size_t Len>
 [[nodiscard]] FLEXSER_AINLINE bool match_bytes_unchecked(const char* p, const char* pat) noexcept {
     if constexpr (Len == 0) return true;
@@ -202,9 +225,6 @@ public:
     [[nodiscard]] FLEXSER_AINLINE const char* end_ptr() const noexcept { return end_; }
     [[nodiscard]] FLEXSER_AINLINE bool validate_utf8() const noexcept { return validate_utf8_; }
     [[nodiscard]] FLEXSER_AINLINE size_t bom_offset() const noexcept { return bom_; }
-    [[nodiscard]] FLEXSER_AINLINE std::string_view full_view() const noexcept {
-        return std::string_view(base_, static_cast<size_t>(end_ - base_));
-    }
 
     FLEXSER_AINLINE void advance(size_t n = 1u) noexcept { cur_ += n; }
     FLEXSER_AINLINE void set_ptr(const char* p) noexcept { cur_ = p; }
@@ -262,10 +282,6 @@ public:
             return;
         }
         while (cur_ < end_ && detail::is_ws4(*cur_)) ++cur_;
-    }
-
-    [[nodiscard]] FLEXSER_AINLINE size_t find_delim(char target) const noexcept {
-        return simd::find_byte_fast(cur_, remaining(), target);
     }
 
     template <char EndChar>
@@ -382,18 +398,6 @@ public:
     FLEXSER_AINLINE void set_raw_ptr(const uint8_t* p) noexcept { cur_ = p; }
     [[nodiscard]] FLEXSER_AINLINE uint32_t remaining_depth() const noexcept { return depth_rem_; }
 
-    template <size_t Len>
-    [[nodiscard]] FLEXSER_AINLINE bool match_advance(const char* pat) noexcept {
-        if (in_safe_zone()) [[likely]] {
-            if (!detail::match_bytes_unchecked<Len>(reinterpret_cast<const char*>(cur_), pat)) return false;
-            cur_ += Len;
-            return true;
-        }
-        if (remaining() < Len || std::memcmp(cur_, pat, Len) != 0) return false;
-        cur_ += Len;
-        return true;
-    }
-
     [[nodiscard]] FLEXSER_AINLINE bool enter_depth(Error& err) noexcept {
         if (depth_rem_ == 0u) [[unlikely]] {
             err = Error{ErrorCode::DepthLimitExceeded, offset(), "binary nesting exceeds max_depth"};
@@ -415,45 +419,28 @@ public:
         return true;
     }
 
-    [[nodiscard]] FLEXSER_AINLINE bool read_be16(uint16_t& out, Error& err) noexcept {
-        if (remaining() < 2u) [[unlikely]] return fail(err, ErrorCode::UnexpectedEof, "unexpected EOF reading be16");
-        uint16_t raw = 0;
-        std::memcpy(&raw, cur_, 2u);
-        cur_ += 2;
-        out = (std::endian::native == std::endian::little) ? flexser::detail::bswap16(raw) : raw;
+    template <typename UIntT>
+    [[nodiscard]] FLEXSER_AINLINE bool read_be(UIntT& out, Error& err) noexcept {
+        if (remaining() < sizeof(UIntT)) [[unlikely]] return fail(err, ErrorCode::UnexpectedEof, "unexpected EOF reading big-endian scalar");
+        UIntT raw = 0;
+        std::memcpy(&raw, cur_, sizeof(UIntT));
+        cur_ += sizeof(UIntT);
+        if constexpr (std::endian::native == std::endian::little) {
+            if constexpr (sizeof(UIntT) == 2u) raw = flexser::detail::bswap16(raw);
+            else if constexpr (sizeof(UIntT) == 4u) raw = flexser::detail::bswap32(raw);
+            else if constexpr (sizeof(UIntT) == 8u) raw = flexser::detail::bswap64(raw);
+        }
+        out = raw;
         return true;
     }
 
-    [[nodiscard]] FLEXSER_AINLINE bool read_be32(uint32_t& out, Error& err) noexcept {
-        if (remaining() < 4u) [[unlikely]] return fail(err, ErrorCode::UnexpectedEof, "unexpected EOF reading be32");
-        uint32_t raw = 0;
-        std::memcpy(&raw, cur_, 4u);
-        cur_ += 4;
-        out = (std::endian::native == std::endian::little) ? flexser::detail::bswap32(raw) : raw;
-        return true;
-    }
-
-    [[nodiscard]] FLEXSER_AINLINE bool read_be64(uint64_t& out, Error& err) noexcept {
-        if (remaining() < 8u) [[unlikely]] return fail(err, ErrorCode::UnexpectedEof, "unexpected EOF reading be64");
-        uint64_t raw = 0;
-        std::memcpy(&raw, cur_, 8u);
-        cur_ += 8;
-        out = (std::endian::native == std::endian::little) ? flexser::detail::bswap64(raw) : raw;
-        return true;
-    }
-
+    [[nodiscard]] FLEXSER_AINLINE bool read_be16(uint16_t& out, Error& err) noexcept { return read_be(out, err); }
+    [[nodiscard]] FLEXSER_AINLINE bool read_be32(uint32_t& out, Error& err) noexcept { return read_be(out, err); }
     [[nodiscard]] FLEXSER_AINLINE bool read_f32_be(float& out, Error& err) noexcept {
-        uint32_t u = 0;
-        if (!read_be32(u, err)) return false;
-        out = std::bit_cast<float>(u);
-        return true;
+        uint32_t u = 0; return read_be(u, err) && ((out = std::bit_cast<float>(u)), true);
     }
-
     [[nodiscard]] FLEXSER_AINLINE bool read_f64_be(double& out, Error& err) noexcept {
-        uint64_t u = 0;
-        if (!read_be64(u, err)) return false;
-        out = std::bit_cast<double>(u);
-        return true;
+        uint64_t u = 0; return read_be(u, err) && ((out = std::bit_cast<double>(u)), true);
     }
 
     [[nodiscard]] FLEXSER_AINLINE bool slice_str(size_t n, StringToken& out, Error& err) noexcept {
@@ -494,7 +481,7 @@ template <TriviaSpec Spec = kStrictWsTrivia>
                 if (b == '\v' || b == '\f') { cur.advance(); continue; }
             }
             if constexpr (Spec.hash_comment) {
-                if (b == '#') { cur.advance(); cur.advance(cur.find_delim('\n')); continue; }
+                if (b == '#') { cur.advance(1u + simd::find_byte_fast(cur.ptr() + 1u, cur.remaining() - 1u, '\n')); continue; }
             }
             if constexpr (Spec.slash_line_comment || Spec.slash_block_comment) {
                 if (b == '/' && cur.remaining() >= 2u) {
@@ -537,25 +524,8 @@ template <TriviaSpec Spec = kStrictWsTrivia>
                 }
             }
             if constexpr (Spec.unicode_ws) {
-                if (b == 0xC2u && cur.remaining() >= 2u && static_cast<uint8_t>(cur.ptr()[1]) == 0xA0u) {
-                    cur.advance(2u);
-                    continue;
-                }
-                if (b == 0xE2u && cur.remaining() >= 3u) {
-                    const uint8_t b1 = static_cast<uint8_t>(cur.ptr()[1]);
-                    const uint8_t b2 = static_cast<uint8_t>(cur.ptr()[2]);
-                    if ((b1 == 0x80u && ((b2 >= 0x80u && b2 <= 0x8Au) || b2 == 0xA8u || b2 == 0xA9u || b2 == 0xAFu)) ||
-                        (b1 == 0x81u && b2 == 0x9Fu)) {
-                        if (out_saw_nl && b1 == 0x80u && (b2 == 0xA8u || b2 == 0xA9u)) *out_saw_nl = true;
-                        cur.advance(3u);
-                        continue;
-                    }
-                }
-                if ((b == 0xE3u && cur.remaining() >= 3u &&
-                     static_cast<uint8_t>(cur.ptr()[1]) == 0x80u && static_cast<uint8_t>(cur.ptr()[2]) == 0x80u) ||
-                    (b == 0xEFu && cur.remaining() >= 3u &&
-                     static_cast<uint8_t>(cur.ptr()[1]) == 0xBBu && static_cast<uint8_t>(cur.ptr()[2]) == 0xBFu)) {
-                    cur.advance(3u);
+                if (const size_t ulen = detail::unicode_ws_len(cur.ptr(), cur.remaining(), out_saw_nl); ulen != 0u) {
+                    cur.advance(ulen);
                     continue;
                 }
             }
@@ -655,6 +625,20 @@ template <QuoteSpec Spec, typename Sink>
 [[nodiscard]] FLEXSER_AINLINE bool scan_quoted_with(TextCursor& cur, char quote, Sink& sink, Error& err) {
     if constexpr (!Spec.allow_single_quote) return scan_quoted<Spec, '"'>(cur, sink, err);
     else return (quote == '"') ? scan_quoted<Spec, '"'>(cur, sink, err) : scan_quoted<Spec, '\''>(cur, sink, err);
+}
+
+template <const auto& StopLut = kDefaultStopLut>
+[[nodiscard]] FLEXSER_AINLINE bool scan_safe_bool(const char*& __restrict q, bool& out_val) noexcept {
+    const char c = *q;
+    if (c != 't' && c != 'f') [[unlikely]] return false;
+    const bool is_t = (c == 't');
+    const size_t adv = is_t ? 4u : 5u;
+    if (((flexser::detail::load_u64_le(q) ^ (is_t ? 0x65757274ULL : 0x65736C6166ULL)) &
+         (is_t ? 0xFFFFFFFFULL : 0xFFFFFFFFFFULL)) != 0ULL ||
+        !StopLut[static_cast<uint8_t>(q[adv])]) [[unlikely]] return false;
+    out_val = is_t;
+    q += adv;
+    return true;
 }
 
 template <const auto& StopLut = kDefaultStopLut>
@@ -768,11 +752,7 @@ template <NumSpec Spec, typename Sink>
         }
     }
 
-    uint64_t mant = 0;
-    int sig_digits = 0;
-    int32_t exp10 = 0;
-    bool truncated = false, has_int_digits = false;
-
+    bool has_int_digits = false;
     if (p < end && *p == '0') {
         has_int_digits = true;
         if (++p < end && static_cast<uint8_t>(*p - '0') <= 9u) [[unlikely]] {
@@ -781,38 +761,20 @@ template <NumSpec Spec, typename Sink>
         }
     } else if (p < end && static_cast<uint8_t>(*p - '1') < 9u) {
         has_int_digits = true;
-        do {
-            const uint8_t d = static_cast<uint8_t>(*p++ - '0');
-            if (sig_digits < 19) { mant = mant * 10ULL + d; ++sig_digits; }
-            else { ++exp10; if (d != 0u) truncated = true; }
-        } while (p < end && static_cast<uint8_t>(*p - '0') <= 9u);
-    } else if constexpr (!Spec.allow_leading_dot) {
+        do { ++p; } while (p < end && static_cast<uint8_t>(*p - '0') <= 9u);
+    } else if (!Spec.allow_leading_dot || p >= end || *p != '.') [[unlikely]] {
         err = Error{ErrorCode::InvalidNumber, start_off, "expected digit in number"};
         return false;
     } else {
-        if (p >= end || *p != '.') [[unlikely]] {
-            err = Error{ErrorCode::InvalidNumber, start_off, "expected digit in number"};
-            return false;
-        }
         non_canonical = true;
     }
 
     bool is_float = false;
     if (p < end && *p == '.') {
         is_float = true;
-        ++p;
-        size_t frac_cnt = 0;
-        while (p < end && static_cast<uint8_t>(*p - '0') <= 9u) {
-            const uint8_t d = static_cast<uint8_t>(*p++ - '0');
-            if (mant != 0ULL || d != 0u) {
-                if (sig_digits < 19) { mant = mant * 10ULL + d; ++sig_digits; --exp10; }
-                else if (d != 0u) truncated = true;
-            } else {
-                --exp10;
-            }
-            ++frac_cnt;
-        }
-        if (frac_cnt == 0u) {
+        const char* const f0 = ++p;
+        while (p < end && static_cast<uint8_t>(*p - '0') <= 9u) ++p;
+        if (p == f0) {
             if (!Spec.allow_trailing_dot || !has_int_digits) [[unlikely]] {
                 err = Error{ErrorCode::InvalidNumber, start_off, "missing digit after decimal point"};
                 return false;
@@ -824,18 +786,12 @@ template <NumSpec Spec, typename Sink>
     if (p < end && (*p == 'e' || *p == 'E')) {
         is_float = true;
         ++p;
-        const bool eneg = (p < end && *p == '-');
         if (p < end && (*p == '+' || *p == '-')) ++p;
         if (p >= end || static_cast<uint8_t>(*p - '0') > 9u) [[unlikely]] {
             err = Error{ErrorCode::InvalidNumber, start_off, "missing exponent digits"};
             return false;
         }
-        int32_t eacc = 0;
-        do {
-            if (eacc < 100000) eacc = eacc * 10 + (*p - '0');
-            ++p;
-        } while (p < end && static_cast<uint8_t>(*p - '0') <= 9u);
-        exp10 += eneg ? -eacc : eacc;
+        do { ++p; } while (p < end && static_cast<uint8_t>(*p - '0') <= 9u);
     }
 
     if (p < end && !Spec.stop_lut[static_cast<uint8_t>(*p)]) [[unlikely]] {
@@ -844,97 +800,55 @@ template <NumSpec Spec, typename Sink>
     }
 
     const size_t tok_len = static_cast<size_t>(p - start);
-    const char* const num_p = (*start == '+') ? (start + 1u) : start;
-    const size_t num_n = (*start == '+') ? (tok_len - 1u) : tok_len;
+    char norm_buf[128];
+    std::string norm_heap;
+    std::string_view num_sv(start, tok_len);
+    if (non_canonical) {
+        char* dst = norm_buf;
+        if (tok_len + 4u > sizeof(norm_buf)) { norm_heap.resize(tok_len + 4u); dst = norm_heap.data(); }
+        size_t w = 0, r = (*start == '+') ? 1u : 0u;
+        if (r < tok_len && start[r] == '-') dst[w++] = start[r++];
+        if (r < tok_len && start[r] == '.') dst[w++] = '0';
+        for (; r < tok_len; ++r) {
+            dst[w++] = start[r];
+            if (start[r] == '.' && (r + 1u == tok_len || (start[r + 1u] | 0x20) == 'e')) dst[w++] = '0';
+        }
+        num_sv = std::string_view(dst, w);
+    }
 
     if constexpr (std::is_integral_v<Target> && !std::same_as<Target, bool> && !std::is_void_v<Target>) {
-        if (is_float) [[unlikely]] {
-            err = Error{ErrorCode::TypeMismatch, start_off, "expected integer, got float"};
-            return false;
-        }
         Target parsed{};
-        if (!num::detail::read_strict_number<Target>(std::string_view(num_p, num_n), parsed)) [[unlikely]] {
-            err = Error{ErrorCode::TypeMismatch, start_off, "integer out of range"};
+        if (is_float || !num::detail::read_strict_number<Target>(num_sv, parsed)) [[unlikely]] {
+            err = Error{ErrorCode::TypeMismatch, start_off, "integer type mismatch or out of range"};
             return false;
         }
         cur.set_ptr(p);
         if constexpr (std::is_unsigned_v<Target>) return sink.on_u64(static_cast<uint64_t>(parsed), start_off, err);
         else return sink.on_i64(static_cast<int64_t>(parsed), start_off, err);
     } else if constexpr (std::is_floating_point_v<Target>) {
-        double dval = 0.0;
-        if (mant == 0ULL) {
-            dval = neg ? -0.0 : 0.0;
-        } else if (!num::detail::eisel_lemire_convert(mant, sig_digits, exp10, neg, dval, truncated)) [[unlikely]] {
-            std::string norm;
-            const char* fp = num_p;
-            size_t fn = num_n;
-            if (non_canonical) {
-                norm.assign(fp, fn);
-                if (!norm.empty() && norm.front() == '.') norm.insert(norm.begin(), '0');
-                if (!norm.empty() && norm.back() == '.') norm.push_back('0');
-                fp = norm.data();
-                fn = norm.size();
-            }
-            if constexpr (std::same_as<Target, float>) {
-                float fv = 0.0f;
-                if (!num::detail::fallback_parse_f32(fp, fn, fv)) {
-                    err = Error{ErrorCode::TypeMismatch, start_off, "float overflow"};
-                    return false;
-                }
-                cur.set_ptr(p);
-                return sink.on_f64(static_cast<double>(fv), start_off, err);
-            } else if (!num::detail::fallback_parse_f64(fp, fn, dval)) {
-                err = Error{ErrorCode::TypeMismatch, start_off, "floating-point overflow"};
-                return false;
-            }
-        }
-        if constexpr (std::same_as<Target, float>) {
-            const uint64_t dbits = std::bit_cast<uint64_t>(dval);
-            const int32_t dexp = static_cast<int32_t>((dbits >> 52) & 0x7FFu) - 1023;
-            const uint64_t rem29 = dbits & 0x1FFFFFFFULL;
-            if (dexp < -125 || dexp > 127 ||
-                (!truncated ? (rem29 == 0x10000000ULL) : (rem29 >= 0x0FFFFFFEULL && rem29 <= 0x10000002ULL))) [[unlikely]] {
-                float fv = 0.0f;
-                if (!non_canonical && num::detail::fallback_parse_f32(num_p, num_n, fv)) {
-                    cur.set_ptr(p);
-                    return sink.on_f64(static_cast<double>(fv), start_off, err);
-                }
-                if (!std::isfinite(static_cast<float>(dval))) {
-                    err = Error{ErrorCode::TypeMismatch, start_off, "float overflow"};
-                    return false;
-                }
-            }
+        Target fval{};
+        if (!num::detail::read_strict_number<Target>(num_sv, fval)) [[unlikely]] {
+            err = Error{ErrorCode::TypeMismatch, start_off, "floating-point overflow"};
+            return false;
         }
         cur.set_ptr(p);
-        return sink.on_f64(dval, start_off, err);
+        return sink.on_f64(static_cast<double>(fval), start_off, err);
     } else {
         cur.set_ptr(p);
         if (!non_canonical) [[likely]] {
             return sink.on_number(
                 NumberToken{std::string_view(start, tok_len), start_off, is_float ? NodeKind::Float : NodeKind::Int}, err);
         }
-        if (!is_float && exp10 == 0) {
-            constexpr uint64_t kMaxPos = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-            constexpr uint64_t kMaxNeg = kMaxPos + 1ULL;
-            if (neg && mant <= kMaxNeg) {
-                return sink.on_i64((mant == kMaxNeg) ? std::numeric_limits<int64_t>::min() : -static_cast<int64_t>(mant), start_off, err);
-            }
-            if (!neg) {
-                return mant <= kMaxPos ? sink.on_i64(static_cast<int64_t>(mant), start_off, err)
-                                       : sink.on_u64(mant, start_off, err);
-            }
+        if (!is_float) {
+            int64_t iv = 0;
+            if (num::detail::read_strict_number<int64_t>(num_sv, iv)) return sink.on_i64(iv, start_off, err);
+            uint64_t uv = 0;
+            if (num::detail::read_strict_number<uint64_t>(num_sv, uv)) return sink.on_u64(uv, start_off, err);
         }
         double dval = 0.0;
-        if (mant == 0ULL) {
-            dval = neg ? -0.0 : 0.0;
-        } else if (!num::detail::eisel_lemire_convert(mant, sig_digits, exp10, neg, dval, truncated)) {
-            std::string norm(num_p, num_n);
-            if (!norm.empty() && norm.front() == '.') norm.insert(norm.begin(), '0');
-            if (!norm.empty() && norm.back() == '.') norm.push_back('0');
-            if (!num::detail::fallback_parse_f64(norm.data(), norm.size(), dval)) {
-                err = Error{ErrorCode::InvalidNumber, start_off, "floating-point overflow"};
-                return false;
-            }
+        if (!num::parse_f64_raw(num_sv.data(), num_sv.size(), dval)) {
+            err = Error{ErrorCode::InvalidNumber, start_off, "floating-point overflow"};
+            return false;
         }
         return sink.on_f64(dval, start_off, err);
     }

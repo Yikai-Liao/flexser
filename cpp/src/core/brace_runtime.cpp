@@ -1,4 +1,6 @@
 // Copyright (c) 2026 Flexser Contributors. SPDX-License-Identifier: MIT
+#include "simd_hwy_internal.hpp"
+
 #include <flexser/core/brace_engine.hpp>
 #include <flexser/core/escape.hpp>
 #include <flexser/core/shape_cache.hpp>
@@ -156,6 +158,26 @@ template <bool BuildTape>
 }
 
 template <bool BuildTape>
+[[nodiscard]] FLEXSER_NOINLINE_COLD bool unescape_quoted_to_arena_slow(
+    const char* s_start, const char* first_bs, const char* end_in, const char* base_in,
+    size_t bom, bool validate_utf8, bool prefix_non_ascii, StringArena* __restrict arena,
+    RawSpan& span, const char*& out_after_q, Error& err) {
+    uint32_t aoff = 0u;
+    const char* out_data = nullptr;
+    size_t out_len = 0, eoff = 0;
+    bool escaped = false;
+    const ErrorCode ec = dsl::detail::scan_or_unescape_quoted_wide(
+        s_start, first_bs, end_in, '"', escape::kEscapeStrict,
+        validate_utf8, prefix_non_ascii, BuildTape, arena, nullptr, aoff, out_data, out_len, escaped, out_after_q, eoff, base_in);
+    if (ec != ErrorCode::Ok) [[unlikely]] {
+        err = Error{ec, bom + eoff, "invalid string"};
+        return false;
+    }
+    if constexpr (BuildTape) span = RawSpan{aoff, static_cast<uint32_t>(out_len), true};
+    return true;
+}
+
+template <bool BuildTape>
 [[nodiscard]] __attribute__((noinline)) bool unescape_quoted_to_arena_fast(
     const char* s_start, const char* first_bs, const char* end_in, const char* base_in,
     size_t bom, bool validate_utf8, StringArena* __restrict arena,
@@ -250,20 +272,148 @@ template <bool BuildTape>
             arena->commit_used(aoff, 0u);
         }
     }
-    uint32_t aoff = 0u;
-    const char* out_data = nullptr;
-    size_t out_len = 0, eoff = 0;
-    bool escaped = false;
-    const ErrorCode ec = dsl::detail::scan_or_unescape_quoted_wide(
-        s_start, first_bs, end_in, '"', escape::kEscapeStrict,
-        validate_utf8, false, BuildTape, arena, nullptr, aoff, out_data, out_len, escaped, out_after_q, eoff, base_in);
-    if (ec != ErrorCode::Ok) [[unlikely]] {
-        err = Error{ec, bom + eoff, "invalid string"};
-        return false;
-    }
-    if constexpr (BuildTape) span = RawSpan{aoff, static_cast<uint32_t>(out_len), true};
-    return true;
+    return unescape_quoted_to_arena_slow<BuildTape>(
+        s_start, first_bs, end_in, base_in, bom, validate_utf8,
+        false, arena, span, out_after_q, err);
 }
+
+HWY_BEFORE_NAMESPACE();
+
+// Algebraic 64-byte SIMD numeric-tuple batch scanner for `[[x0,y0],[x1,y1],...]`.
+// Out-of-line so `run_brace_dom` keeps a pure GPR register frame on non-geometry JSON.
+template <bool BuildTape>
+[[nodiscard]] HWY_ATTR __attribute__((noinline)) bool try_drain_simd_num_tuples(
+    const char*& __restrict p, const char* const base_in, const char* const safe_end,
+    uint32_t parent_idx, TapeNode*& __restrict out, TapeNode* const tape_base,
+    uint32_t& io_pred_cnt) noexcept {
+#if HWY_TARGET == HWY_SCALAR
+    (void)p; (void)base_in; (void)safe_end; (void)parent_idx; (void)out; (void)tape_base; (void)io_pred_cnt;
+    return false;
+#else
+    if (p >= safe_end || *p != '[') return false;
+    namespace hn = hwy::HWY_NAMESPACE;
+    const hn::FixedTag<uint8_t, 16> d16;
+    const auto v_lb = hn::Set(d16, uint8_t('['));
+    const auto v_rb = hn::Set(d16, uint8_t(']'));
+    const auto v_cm = hn::Set(d16, uint8_t(','));
+    const auto v_mn = hn::Set(d16, uint8_t('-'));
+    const auto v_dt = hn::Set(d16, uint8_t('.'));
+    const auto v_z0 = hn::Set(d16, uint8_t('0'));
+    const auto v_10 = hn::Set(d16, uint8_t(10));
+
+    bool drained_any = false;
+    while (p < safe_end && *p == '[') {
+        const auto* const ptr = reinterpret_cast<const uint8_t*>(p);
+        const auto v0 = hn::LoadU(d16, ptr + 0);
+        const auto v1 = hn::LoadU(d16, ptr + 16);
+        const auto v2 = hn::LoadU(d16, ptr + 32);
+        const auto v3 = hn::LoadU(d16, ptr + 48);
+
+        uint64_t lb = simd::mask_bits_4x16(d16, hn::Eq(v0, v_lb), hn::Eq(v1, v_lb), hn::Eq(v2, v_lb), hn::Eq(v3, v_lb));
+        uint64_t rb = simd::mask_bits_4x16(d16, hn::Eq(v0, v_rb), hn::Eq(v1, v_rb), hn::Eq(v2, v_rb), hn::Eq(v3, v_rb));
+        uint64_t cm = simd::mask_bits_4x16(d16, hn::Eq(v0, v_cm), hn::Eq(v1, v_cm), hn::Eq(v2, v_cm), hn::Eq(v3, v_cm));
+        const uint64_t end_comma = cm & (rb << 1);
+        const uint64_t next_lb = (lb >> 1) | (static_cast<uint64_t>(p[64] == '[') << 63);
+        const uint64_t tuple_link = end_comma & next_lb;
+        if (tuple_link == 0ULL) break;
+
+        uint64_t mn = simd::mask_bits_4x16(d16, hn::Eq(v0, v_mn), hn::Eq(v1, v_mn), hn::Eq(v2, v_mn), hn::Eq(v3, v_mn));
+        uint64_t dt = simd::mask_bits_4x16(d16, hn::Eq(v0, v_dt), hn::Eq(v1, v_dt), hn::Eq(v2, v_dt), hn::Eq(v3, v_dt));
+        uint64_t dg = simd::mask_bits_4x16(
+            d16,
+            hn::Lt(hn::Sub(v0, v_z0), v_10), hn::Lt(hn::Sub(v1, v_z0), v_10),
+            hn::Lt(hn::Sub(v2, v_z0), v_10), hn::Lt(hn::Sub(v3, v_z0), v_10));
+        uint64_t z0 = simd::mask_bits_4x16(d16, hn::Eq(v0, v_z0), hn::Eq(v1, v_z0), hn::Eq(v2, v_z0), hn::Eq(v3, v_z0));
+
+        const uint64_t other = ~(lb | rb | cm | mn | dt | dg);
+        const uint64_t bad_rb = rb & ~(tuple_link >> 1);
+        const uint64_t stop_mask = other | bad_rb;
+        uint64_t valid_links = tuple_link;
+        if (stop_mask != 0ULL) {
+            const auto first_stop = static_cast<uint32_t>(std::countr_zero(stop_mask));
+            valid_links &= (first_stop == 0u) ? 0ULL : ((uint64_t{1} << first_stop) - 1ULL);
+            if (valid_links == 0ULL) break;
+        }
+
+        const uint32_t last_e = 63u - static_cast<uint32_t>(std::countl_zero(valid_links));
+        const uint64_t vmask = (last_e == 63u) ? ~uint64_t{0} : ((uint64_t{2} << last_e) - 1ULL);
+        lb &= vmask; rb &= vmask; cm &= vmask; mn &= vmask; dt &= vmask; dg &= vmask; z0 &= vmask;
+
+        auto shl1 = [vmask](uint64_t x) noexcept -> uint64_t { return (x << 1) & vmask; };
+        const uint64_t ecm = cm & shl1(rb);
+        const uint64_t icm = cm ^ ecm;
+        const uint64_t sep = lb | cm | rb;
+
+        const uint64_t bad_lb = lb ^ (1ULL | shl1(ecm));
+        const uint64_t bad_rb_prev = rb & ~shl1(dg);
+        const uint64_t bad_icm = (icm & ~shl1(dg)) | (shl1(icm) & ~(mn | dg));
+        const uint64_t bad_mn = (mn & ~shl1(lb | icm)) | (shl1(mn) & ~dg);
+        const uint64_t bad_dt = (dt & ~shl1(dg)) | (shl1(dt) & ~dg) | (((~sep) + dt) & dt);
+        const uint64_t bad_z0 = shl1(shl1(lb | icm | mn) & z0) & dg;
+        if ((bad_lb | bad_rb_prev | bad_icm | bad_mn | bad_dt | bad_z0) != 0ULL) [[unlikely]] break;
+
+        const uint32_t n_tuples = static_cast<uint32_t>(std::popcount(lb));
+        const uint32_t n_icm = static_cast<uint32_t>(std::popcount(icm));
+        const bool uniform_pairs = (n_icm == n_tuples) && ((((~(lb | rb)) + icm) & icm) == 0ULL);
+
+        if constexpr (BuildTape) {
+            const auto base_off = static_cast<uint32_t>(p - base_in);
+            TapeNode* dst = out;
+            if (uniform_pairs) [[likely]] {
+                uint64_t lbs = lb, icms = icm, rbs = rb;
+                while (lbs != 0ULL) {
+                    const auto lb_bit = static_cast<uint32_t>(std::countr_zero(lbs));
+                    lbs &= lbs - 1ULL;
+                    const auto cm_bit = static_cast<uint32_t>(std::countr_zero(icms));
+                    icms &= icms - 1ULL;
+                    const auto rb_bit = static_cast<uint32_t>(std::countr_zero(rbs));
+                    rbs &= rbs - 1ULL;
+                    const uint64_t m0 = (uint64_t{1} << cm_bit) - (uint64_t{2} << lb_bit);
+                    const uint64_t m1 = (uint64_t{1} << rb_bit) - (uint64_t{2} << cm_bit);
+                    const auto arr_idx = static_cast<uint32_t>(dst - tape_base);
+                    *dst++ = TapeNode::make_container(NodeKind::Array, parent_idx, 0u, 0u, arr_idx + 3u, false);
+                    *dst++ = TapeNode::make_fast_leaf(
+                        (dt & m0) != 0ULL ? NodeKind::Float : NodeKind::Int,
+                        arr_idx, 0u, 0u, base_off + lb_bit + 1u, cm_bit - lb_bit - 1u, false, false, false);
+                    *dst++ = TapeNode::make_fast_leaf(
+                        (dt & m1) != 0ULL ? NodeKind::Float : NodeKind::Int,
+                        arr_idx, 0u, 0u, base_off + cm_bit + 1u, rb_bit - cm_bit - 1u, false, false, false);
+                }
+            } else {
+                uint64_t lbs = lb, rbs = rb, ends = icm | rb;
+                while (lbs != 0ULL) {
+                    const auto lb_bit = static_cast<uint32_t>(std::countr_zero(lbs));
+                    lbs &= lbs - 1ULL;
+                    const auto rb_bit = static_cast<uint32_t>(std::countr_zero(rbs));
+                    rbs &= rbs - 1ULL;
+                    const auto arr_idx = static_cast<uint32_t>(dst - tape_base);
+                    *dst++ = TapeNode::make_container(NodeKind::Array, parent_idx, 0u, 0u, 0u, false);
+                    uint32_t cur_start = lb_bit + 1u;
+                    for (;;) {
+                        const auto e_bit = static_cast<uint32_t>(std::countr_zero(ends));
+                        ends &= ends - 1ULL;
+                        const uint64_t nmask = (uint64_t{1} << e_bit) - (uint64_t{1} << cur_start);
+                        *dst++ = TapeNode::make_fast_leaf(
+                            (dt & nmask) != 0ULL ? NodeKind::Float : NodeKind::Int,
+                            arr_idx, 0u, 0u, base_off + cur_start, e_bit - cur_start, false, false, false);
+                        if (e_bit == rb_bit) break;
+                        cur_start = e_bit + 1u;
+                    }
+                    tape_base[arr_idx].val_or_end = static_cast<uint32_t>(dst - tape_base);
+                }
+            }
+            out = dst;
+        }
+
+        if (uniform_pairs) io_pred_cnt = 2u;
+        p += static_cast<size_t>(last_e) + 1u;
+        drained_any = true;
+    }
+    return drained_any;
+#endif
+}
+
+HWY_AFTER_NAMESPACE();
 
 template <bool BuildTape, bool AllowEmpty>
 [[nodiscard]] FLEXSER_AINLINE bool try_scan_num_array(
@@ -419,15 +569,8 @@ template <bool BuildTape, bool AllowNested>
                     q, base_in, safe_end, obj_idx, RawSpan{koff, fp.key_len, false}, out, tape_base);
             }
         }
-        if (vc != 't' && vc != 'f') [[unlikely]] return false;
-        const bool is_t = (vc == 't');
-        const uint64_t w = flexser::detail::load_u64_le(q);
-        const uint64_t exp_w = is_t ? 0x0000000065757274ULL : 0x00000065736C6166ULL;
-        const uint64_t msk_w = is_t ? 0x00000000FFFFFFFFULL : 0x000000FFFFFFFFFFULL;
-        const size_t adv = is_t ? 4u : 5u;
-        if (((w ^ exp_w) & msk_w) != 0ULL || !dsl::kDefaultStopLut[static_cast<uint8_t>(q[adv])]) [[unlikely]]
-            return false;
-        q += adv;
+        bool is_t = false;
+        if (!dsl::scan_safe_bool<dsl::kDefaultStopLut>(q, is_t)) [[unlikely]] return false;
         if constexpr (BuildTape) {
             *out++ = TapeNode::make_fast_leaf(NodeKind::Bool, obj_idx, koff, fp.key_len, 0u, 0u, is_t, false, false);
         }
@@ -696,6 +839,10 @@ template <bool BuildTape>
             }
             if (depth_rem > 0u) [[likely]] {
                 uint32_t pred_cnt = frame.field_idx;
+                if (p < safe_end && *p == '[' && (p[1] == '-' || static_cast<uint8_t>(p[1] - '0') <= 9u)) {
+                    (void)try_drain_simd_num_tuples<BuildTape>(
+                        p, base_in, safe_end, frame.container_idx, out, tape_base, pred_cnt);
+                }
                 uint32_t cur_idx = BuildTape ? static_cast<uint32_t>(out - tape_base) : 0u;
                 while (p < safe_end && *p == '[') {
                     if (pred_cnt > 0u) [[likely]] {

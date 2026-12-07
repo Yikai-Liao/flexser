@@ -6,7 +6,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <span>
 #include <string>
 #include <string_view>
@@ -26,7 +25,7 @@ struct TabularDialect {
     static constexpr Format kFormat = Spec::kFormat;
     static constexpr bool kStripUtf8Bom = true;
 
-    [[nodiscard]] static bool finish_cell_tail(
+    [[nodiscard]] static FLEXSER_AINLINE bool finish_cell_tail(
         const char*& p, const char* end, const char* base, size_t bom, char delim, bool& row_ended, Error& err) noexcept {
         if (p >= end) { row_ended = true; return true; }
         if (*p == delim) { ++p; row_ended = false; return true; }
@@ -36,7 +35,7 @@ struct TabularDialect {
         return false;
     }
 
-    [[nodiscard]] static bool scan_cell(
+    [[nodiscard]] static FLEXSER_AINLINE bool scan_cell(
         const char*& p, const char* end, const char* base, size_t bom,
         char delim, std::string& scratch, dsl::StringToken& out_tok, bool& row_ended, Error& err) {
         constexpr char Q = Spec::kQuoteChar;
@@ -46,7 +45,7 @@ struct TabularDialect {
             const size_t qhit = simd::find_byte_fast(p, static_cast<size_t>(end - p), Q);
             if (p + qhit >= end) { err = Error{ErrorCode::UnclosedQuote, cell_off, "unclosed quoted cell"}; return false; }
             p += qhit;
-            if (p + 1 >= end || p[1] != Q) {
+            if (p + 1 >= end || p[1] != Q) [[likely]] {
                 const size_t clen = static_cast<size_t>(p++ - s0);
                 out_tok = {std::string_view(s0, clen), dsl::StringOrigin::InputBorrowed, cell_off + 1u};
                 return finish_cell_tail(p, end, base, bom, delim, row_ended, err);
@@ -65,12 +64,30 @@ struct TabularDialect {
         }
         const char* const s0 = p;
         p += simd::find_byte4(p, static_cast<size_t>(end - p), delim, '\n', '\r', Q);
-        if (p < end && *p == Q) {
+        if (p < end && *p == Q) [[unlikely]] {
             err = Error{ErrorCode::InvalidSyntax, bom + static_cast<size_t>(p - base), "unescaped quote inside bare cell"};
             return false;
         }
         out_tok = {std::string_view(s0, static_cast<size_t>(p - s0)), dsl::StringOrigin::InputBorrowed, cell_off};
         return finish_cell_tail(p, end, base, bom, delim, row_ended, err);
+    }
+
+    template <typename CellFn>
+    [[nodiscard]] static FLEXSER_AINLINE bool scan_row_cells(
+        const char*& p, const char* end, const char* base, size_t bom,
+        char delim, std::string& scratch, CellFn&& on_cell, Error& err) {
+        bool row_done = false;
+        size_t col = 0;
+        while (!row_done) {
+            dsl::StringToken ctok;
+            if (!scan_cell(p, end, base, bom, delim, scratch, ctok, row_done, err) ||
+                !on_cell(col++, ctok, err)) return false;
+            if (!row_done && p == end) {
+                const dsl::StringToken emp{"", dsl::StringOrigin::InputBorrowed, bom + static_cast<size_t>(end - base)};
+                return on_cell(col, emp, err);
+            }
+        }
+        return true;
     }
 
     template <typename Sink>
@@ -100,70 +117,102 @@ struct TabularDialect {
         const char* const end = p + input.size();
         std::string scratch;
 
-        if (!opts.has_header) {
-            return sink.enter_array(0u, bom, [&](auto& arr, Error& ae) -> bool {
+        return sink.enter_array(0u, bom, [&](auto& arr, Error& ae) -> bool {
+            if (!opts.has_header) {
                 while (p < end) {
                     const size_t row_off = bom + static_cast<size_t>(p - base);
                     if (!arr.next_element([&](auto& esink, Error& ee) {
                         return esink.enter_array(0u, row_off, [&](auto& rarr, Error& re) {
-                            bool row_done = false;
-                            while (!row_done) {
-                                dsl::StringToken ctok;
-                                if (!scan_cell(p, end, base, bom, opts.delimiter, scratch, ctok, row_done, re) ||
-                                    !rarr.next_element([&](auto& cs, Error& ce) { return dispatch_cell(cs, ctok, ce); }, re)) return false;
-                                if (!row_done && p == end) {
-                                    const dsl::StringToken emp{"", dsl::StringOrigin::InputBorrowed, bom + input.size()};
-                                    return rarr.next_element([&](auto& cs, Error& ce) { return dispatch_cell(cs, emp, ce); }, re);
-                                }
-                            }
-                            return true;
+                            return scan_row_cells(p, end, base, bom, opts.delimiter, scratch,
+                                [&](size_t, const dsl::StringToken& ctok, Error& ce) {
+                                    return rarr.next_element([&](auto& cs, Error& e2) { return dispatch_cell(cs, ctok, e2); }, ce);
+                                }, re);
                         }, ee);
                     }, ae)) return false;
                 }
                 return true;
-            }, err);
-        }
+            }
 
-        std::deque<std::string> owned_headers;
-        std::vector<dsl::StringToken> headers;
-        if (p < end) {
-            bool row_done = false;
-            while (!row_done) {
-                dsl::StringToken htok;
-                if (!scan_cell(p, end, base, bom, opts.delimiter, scratch, htok, row_done, err)) return false;
-                if (htok.origin == dsl::StringOrigin::ScratchUnescaped) {
-                    owned_headers.emplace_back(htok.bytes);
-                    headers.push_back({owned_headers.back(), dsl::StringOrigin::ScratchUnescaped, htok.offset});
-                } else headers.push_back(htok);
-                if (!row_done && p == end) {
-                    headers.push_back({"", dsl::StringOrigin::InputBorrowed, bom + input.size()});
-                    break;
+            using ArrScopeT = std::remove_cvref_t<decltype(arr)>;
+            if constexpr (requires { typename ArrScopeT::elem_type; arr.seq; } &&
+                          ArrScopeT::kIsReflectableStructSeqScope) {
+                using RowT = typename ArrScopeT::elem_type;
+                using KeyMap = reflect::CompileTimeKeyMap<RowT>;
+                constexpr size_t kN = reflect::field_count_v<RowT>;
+                if constexpr (kN <= 64u) {
+                    int16_t col_map[128]{};
+                    size_t mapped_cols = 0;
+                    uint64_t hdr_mask = 0ULL;
+                    bool overflow_cols = false;
+                    const char* const hdr_start = p;
+                    if (p < end && !scan_row_cells(p, end, base, bom, opts.delimiter, scratch,
+                            [&](size_t col, const dsl::StringToken& htok, Error&) {
+                                const int fidx = KeyMap::lookup(htok.bytes, false);
+                                if (col < 128u) { col_map[col] = static_cast<int16_t>(fidx); mapped_cols = col + 1u; }
+                                else if (fidx >= 0) overflow_cols = true;
+                                if (fidx >= 0) hdr_mask |= (1ULL << fidx);
+                                return true;
+                            }, ae)) return false;
+                    if (!overflow_cols) [[likely]] {
+                        constexpr uint64_t kFullMask = kN == 64u ? ~0ULL : ((1ULL << kN) - 1ULL);
+                        while (p < end) {
+                            const bool reusing = (arr.idx < arr.seq.size());
+                            RowT& row_obj = reusing ? arr.seq[arr.idx] : arr.seq.emplace_back();
+                            if (reusing && hdr_mask != kFullMask) row_obj = RowT{};
+                            uint64_t row_seen = 0ULL;
+                            if (!scan_row_cells(p, end, base, bom, opts.delimiter, scratch,
+                                    [&](size_t col, const dsl::StringToken& ctok, Error& ce) {
+                                        if (col >= mapped_cols || col_map[col] < 0) return true;
+                                        const int fidx = col_map[col];
+                                        row_seen |= (1ULL << fidx);
+                                        return reflect::dispatch_field(row_obj, fidx, [&](auto& fref, auto) {
+                                            dialect::DirectSink fs(fref, arr.forbid_views);
+                                            return dispatch_cell(fs, ctok, ce);
+                                        });
+                                    }, ae)) return false;
+                            if (reusing && row_seen != hdr_mask) [[unlikely]] {
+                                reflect::for_each_field(row_obj, [&](std::string_view, auto& f, auto ic) {
+                                    if ((row_seen & (1ULL << ic.value)) == 0ULL) serde::detail::unwrap_all(f) = {};
+                                });
+                            }
+                            ++arr.idx;
+                        }
+                        return true;
+                    }
+                    p = hdr_start;
                 }
             }
-        }
-        return sink.enter_array(0u, bom, [&](auto& arr, Error& ae) -> bool {
+
+            struct HdrSpan { uint32_t off; uint32_t len; size_t src_off; bool arena; };
+            StringArena hdr_arena;
+            std::vector<HdrSpan> hspans;
+            if (p < end && !scan_row_cells(p, end, base, bom, opts.delimiter, scratch,
+                    [&](size_t, const dsl::StringToken& htok, Error&) {
+                        if (htok.origin == dsl::StringOrigin::ScratchUnescaped) {
+                            hspans.push_back({hdr_arena.append(htok.bytes), static_cast<uint32_t>(htok.bytes.size()), htok.offset, true});
+                        } else {
+                            hspans.push_back({htok.bytes.empty() ? 0u : static_cast<uint32_t>(htok.bytes.data() - base),
+                                              static_cast<uint32_t>(htok.bytes.size()), htok.offset, false});
+                        }
+                        return true;
+                    }, ae)) return false;
+            std::vector<dsl::StringToken> headers;
+            headers.reserve(hspans.size());
+            for (const auto& hs : hspans) {
+                headers.push_back({hs.arena ? hdr_arena.view(hs.off, hs.len) : std::string_view(base + hs.off, hs.len),
+                                   hs.arena ? dsl::StringOrigin::ScratchUnescaped : dsl::StringOrigin::InputBorrowed, hs.src_off});
+            }
             while (p < end) {
                 const size_t row_off = bom + static_cast<size_t>(p - base);
                 if (!arr.next_element([&](auto& esink, Error& ee) {
                     return esink.enter_object(headers.size(), row_off, [&](auto& obj, Error& oe) {
-                        size_t col = 0; bool row_done = false;
-                        while (!row_done) {
-                            dsl::StringToken ctok;
-                            if (!scan_cell(p, end, base, bom, opts.delimiter, scratch, ctok, row_done, oe)) return false;
-                            if (col < headers.size() && !obj.on_key(headers[col],
+                        return scan_row_cells(p, end, base, bom, opts.delimiter, scratch,
+                            [&](size_t col, const dsl::StringToken& ctok, Error& ce) {
+                                if (col >= headers.size()) return true;
+                                return obj.on_key(headers[col],
                                     [&](auto& vs, Error& ve) { return dispatch_cell(vs, ctok, ve); },
-                                    [](Error&) noexcept { return true; }, oe)) return false;
-                            ++col;
-                            if (!row_done && p == end) {
-                                if (col < headers.size()) {
-                                    const dsl::StringToken emp{"", dsl::StringOrigin::InputBorrowed, bom + input.size()};
-                                    if (!obj.on_key(headers[col], [&](auto& vs, Error& ve) { return dispatch_cell(vs, emp, ve); },
-                                                    [](Error&) noexcept { return true; }, oe)) return false;
-                                }
-                                break;
-                            }
-                        }
-                        return true;
+                                    [](Error&) noexcept { return true; }, ce);
+                            }, oe);
                     }, ee);
                 }, ae)) return false;
             }
@@ -177,12 +226,17 @@ struct TabularEmitter {
     static constexpr char Q = Spec::kQuoteChar;
 
     static void put_cell(flexser::detail::ByteSink& s, std::string_view sv, char delim = Spec::kDefaultDelim) {
-        const char sep4[4] = {delim, Q, '\n', '\r'};
-        if (sv.find_first_of(std::string_view(sep4, 4u)) == std::string_view::npos) {
-            s.put_sv(sv); return;
+        if (simd::find_byte4(sv.data(), sv.size(), delim, Q, '\n', '\r') == sv.size()) [[likely]] {
+            s.put_sv(sv);
+            return;
         }
         s.put_char(Q);
-        for (char c : sv) { if (c == Q) s.put_2chars(Q, Q); else s.put_char(c); }
+        for (size_t i = 0; i < sv.size();) {
+            const size_t q = simd::find_byte_fast(sv.data() + i, sv.size() - i, Q);
+            if (q > 0u) s.put_raw(sv.data() + i, q);
+            i += q;
+            if (i < sv.size()) { s.put_2chars(Q, Q); ++i; }
+        }
         s.put_char(Q);
     }
 

@@ -529,6 +529,28 @@ def run_all_proofs(contract: dict) -> list[tuple[str, float]]:
 
     results.append(("T13_swar_parse_digits_0_to_8_exact_decimal", prove_swar_parse_digits()))
 
+    # 14. 64B SIMD numeric-tuple carry-addition dot uniqueness firewall:
+    #     For disjoint separator mask `sep` (bit 0 == 1 at '[') and dot mask `dt`,
+    #     `(((~sep) + dt) & dt) == 0` holds iff every separator-bounded run has <= 1 dot.
+    def p_tuple_dot_firewall(s: Solver) -> None:
+        W = 16
+        sep = BitVec("sep", W)
+        dt = BitVec("dt", W)
+        s.add((sep & dt) == BitVecVal(0, W))
+        s.add(Extract(0, 0, sep) == BitVecVal(1, 1))
+        carry_ok = (((~sep) + dt) & dt) == BitVecVal(0, W)
+        dup_pairs = []
+        for i in range(1, W):
+            for j in range(i + 1, W):
+                between_clear = BoolVal(True) if j == i + 1 else (Extract(j - 1, i + 1, sep) == BitVecVal(0, j - i - 1))
+                dup_pairs.append(And(Extract(i, i, dt) == BitVecVal(1, 1),
+                                     Extract(j, j, dt) == BitVecVal(1, 1),
+                                     between_clear))
+        has_two_dots = Or(*dup_pairs)
+        s.add(carry_ok == has_two_dots)
+
+    add_proof("T14_simd_numeric_tuple_carry_firewall", p_tuple_dot_firewall)
+
     return results
 
 

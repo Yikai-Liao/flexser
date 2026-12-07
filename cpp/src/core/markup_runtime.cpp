@@ -309,9 +309,8 @@ HWY_BEFORE_NAMESPACE();
     if (*ne != ' ') return false;
 
     namespace hn = hwy::HWY_NAMESPACE;
-    const hn::CappedTag<uint8_t, 64> d;
-    const hn::RebindToSigned<decltype(d)> di8;
-    const size_t N = hn::Lanes(d);
+    const hn::FixedTag<uint8_t, 16> d16;
+    const hn::RebindToSigned<decltype(d16)> di8;
 
     alignas(16) static constexpr auto kNameLowBits = []() consteval {
         std::array<uint8_t, 16> tab{};
@@ -323,21 +322,22 @@ HWY_BEFORE_NAMESPACE();
         return tab;
     }();
 
-    const auto nm_lo    = hn::LoadDup128(d, kNameLowBits.data());
-    const auto nm_hi    = hn::Dup128VecFromValues(d, 1,2,4,8,16,32,64,128, 0,0,0,0,0,0,0,0);
-    const auto v_0f     = hn::Set(d, 0x0Fu);
-    const auto v_zero   = hn::Zero(d);
-    const auto v_dq     = hn::Set(d, uint8_t('"'));
-    const auto v_gt     = hn::Set(d, uint8_t('>'));
-    const auto v_eq     = hn::Set(d, uint8_t('='));
-    const auto v_sp     = hn::Set(d, uint8_t(' '));
-    const auto v_amp    = hn::Set(d, uint8_t('&'));
-    const auto v_lt     = hn::Set(d, uint8_t('<'));
-    const auto v_58     = hn::Set(d, uint8_t(58));
+    const auto nm_lo    = hn::LoadDup128(d16, kNameLowBits.data());
+    const auto nm_hi    = hn::Dup128VecFromValues(d16, 1,2,4,8,16,32,64,128, 0,0,0,0,0,0,0,0);
+    const auto v_0f     = hn::Set(d16, 0x0Fu);
+    const auto v_zero   = hn::Zero(d16);
+    const auto v_dq     = hn::Set(d16, uint8_t('"'));
+    const auto v_gt     = hn::Set(d16, uint8_t('>'));
+    const auto v_eq     = hn::Set(d16, uint8_t('='));
+    const auto v_sp     = hn::Set(d16, uint8_t(' '));
+    const auto v_amp    = hn::Set(d16, uint8_t('&'));
+    const auto v_lt     = hn::Set(d16, uint8_t('<'));
+    const auto v_58     = hn::Set(d16, uint8_t(58));
     const auto v_i8_32  = hn::Set(di8, int8_t{32});
 
     const char* const attr_base = ne;
     const size_t avail = static_cast<size_t>(end - attr_base);
+    const size_t attr_off = static_cast<size_t>(attr_base - buf);
 
     uint64_t q_carry = 0;
     uint64_t prev_nm = 0, prev_eq = 0, prev_close_q = 0;
@@ -367,28 +367,9 @@ HWY_BEFORE_NAMESPACE();
         return true;
     };
 
+    alignas(64) uint8_t tail_buf[64];
     for (size_t chunk_off = 0; chunk_off < avail;) {
         const size_t rem = avail - chunk_off;
-
-        // Quoted-Interior Fast Skip (0 mask extractions across 64B inside SVG `d="M 10 20 ..."`)
-        if (q_carry != 0 && rem >= 64u) {
-            const auto* qptr = reinterpret_cast<const uint8_t*>(attr_base + chunk_off);
-            auto q_dq  = hn::MaskFalse(d);
-            auto q_haz = hn::MaskFalse(d);
-            for (size_t off = 0; off < 64u; off += N) {
-                const auto v = hn::LoadU(d, qptr + off);
-                q_dq = hn::Or(q_dq, hn::Eq(v, v_dq));
-                const auto lt32_hi = hn::RebindMask(d, hn::Lt(hn::BitCast(di8, v), v_i8_32));
-                q_haz = hn::Or(q_haz, hn::Or(lt32_hi, hn::Or(hn::Eq(v, v_amp), hn::Eq(v, v_lt))));
-            }
-            if (hn::AllFalse(d, q_dq)) {
-                if (!hn::AllFalse(d, q_haz)) return false;
-                chunk_off += 64u;
-                continue;
-            }
-        }
-
-        alignas(64) uint8_t tail_buf[64];
         const uint8_t* ptr = reinterpret_cast<const uint8_t*>(attr_base + chunk_off);
         if (rem < 64u) {
             std::memset(tail_buf, ' ', 64u);
@@ -396,107 +377,89 @@ HWY_BEFORE_NAMESPACE();
             ptr = tail_buf;
         }
 
-        uint64_t dq = 0, gt = 0, eq = 0, sp = 0, nm = 0, nm_nonstart = 0, haz = 0;
-        auto any_haz = hn::MaskFalse(d);
-        if constexpr (!HWY_HAVE_SCALABLE && hn::MaxLanes(d) == 16) {
-            const auto v0 = hn::LoadU(d, ptr + 0);
-            const auto v1 = hn::LoadU(d, ptr + 16);
-            const auto v2 = hn::LoadU(d, ptr + 32);
-            const auto v3 = hn::LoadU(d, ptr + 48);
-            auto hmask = [&](auto v) __attribute__((always_inline)) {
-                const auto lt32_hi = hn::RebindMask(d, hn::Lt(hn::BitCast(di8, v), v_i8_32));
-                return hn::Or(lt32_hi, hn::Or(hn::Eq(v, v_amp), hn::Eq(v, v_lt)));
-            };
-            any_haz = hn::Or(hn::Or(hmask(v0), hmask(v1)), hn::Or(hmask(v2), hmask(v3)));
-            dq = simd::mask_bits_4x16(d, hn::Eq(v0, v_dq), hn::Eq(v1, v_dq), hn::Eq(v2, v_dq), hn::Eq(v3, v_dq));
-            gt = simd::mask_bits_4x16(d, hn::Eq(v0, v_gt), hn::Eq(v1, v_gt), hn::Eq(v2, v_gt), hn::Eq(v3, v_gt));
-            eq = simd::mask_bits_4x16(d, hn::Eq(v0, v_eq), hn::Eq(v1, v_eq), hn::Eq(v2, v_eq), hn::Eq(v3, v_eq));
-            sp = simd::mask_bits_4x16(d, hn::Eq(v0, v_sp), hn::Eq(v1, v_sp), hn::Eq(v2, v_sp), hn::Eq(v3, v_sp));
-            auto nm_m = [&](auto v) __attribute__((always_inline)) {
-                const auto nv = hn::And(hn::TableLookupBytes(nm_lo, hn::And(v, v_0f)),
-                                        hn::TableLookupBytes(nm_hi, hn::ShiftRight<4>(v)));
-                return hn::Ne(nv, v_zero);
-            };
-            nm = simd::mask_bits_4x16(d, nm_m(v0), nm_m(v1), nm_m(v2), nm_m(v3));
-            nm_nonstart = simd::mask_bits_4x16(d, hn::Lt(v0, v_58), hn::Lt(v1, v_58), hn::Lt(v2, v_58), hn::Lt(v3, v_58));
+        const auto v0 = hn::LoadU(d16, ptr + 0);
+        const auto v1 = hn::LoadU(d16, ptr + 16);
+        const auto v2 = hn::LoadU(d16, ptr + 32);
+        const auto v3 = hn::LoadU(d16, ptr + 48);
+        auto hmask = [&](auto v) __attribute__((always_inline)) {
+            const auto lt32_hi = hn::RebindMask(d16, hn::Lt(hn::BitCast(di8, v), v_i8_32));
+            return hn::Or(lt32_hi, hn::Or(hn::Eq(v, v_amp), hn::Eq(v, v_lt)));
+        };
+        const auto h0 = hmask(v0), h1 = hmask(v1), h2 = hmask(v2), h3 = hmask(v3);
+        const auto any_haz = hn::Or(hn::Or(h0, h1), hn::Or(h2, h3));
+        const auto dq0 = hn::Eq(v0, v_dq), dq1 = hn::Eq(v1, v_dq);
+        const auto dq2 = hn::Eq(v2, v_dq), dq3 = hn::Eq(v3, v_dq);
+
+        uint64_t dq = 0;
+        if (q_carry != 0) {
+            if (rem >= 64u && hn::AllFalse(d16, hn::Or(hn::Or(dq0, dq1), hn::Or(dq2, dq3)))) {
+                if (!hn::AllFalse(d16, any_haz)) return false;
+                chunk_off += 64u;
+                continue;
+            }
+            dq = simd::mask_bits_4x16(d16, dq0, dq1, dq2, dq3);
+            if (dq != 0ULL) [[likely]] {
+                const auto cq = static_cast<size_t>(std::countr_zero(dq));
+                const size_t after_q = chunk_off + cq + 1u;
+                if (after_q < avail) [[likely]] {
+                    const char c_next = attr_base[after_q];
+                    const bool imm_gt = (c_next == '>');
+                    const bool imm_self = (!imm_gt && c_next == '/' && after_q + 1u < avail && attr_base[after_q + 1u] == '>');
+                    if ((imm_gt || imm_self) && total_nm_starts == total_eqs) [[likely]] {
+                        if (cq > 0u && !hn::AllFalse(d16, any_haz)) {
+                            const uint64_t haz = simd::mask_bits_4x16(d16, h0, h1, h2, h3);
+                            if ((haz & ((uint64_t{1} << cq) - 1ULL)) != 0ULL) return false;
+                        }
+                        tok = LexedMarkup{
+                            imm_self ? EventKind::EmptyElement : EventKind::StartElement,
+                            lt + 1u, static_cast<size_t>(ne - s),
+                            attr_off, after_q, attr_off + after_q + 1u + static_cast<size_t>(imm_self),
+                            true, false, false, false};
+                        return true;
+                    }
+                }
+            }
         } else {
-            for (size_t off = 0; off < 64u; off += N) {
-                const auto v = hn::LoadU(d, ptr + off);
-                const auto lt32_hi = hn::RebindMask(d, hn::Lt(hn::BitCast(di8, v), v_i8_32));
-                any_haz = hn::Or(any_haz, hn::Or(lt32_hi, hn::Or(hn::Eq(v, v_amp), hn::Eq(v, v_lt))));
-                dq |= simd::mask_bits_u64(d, hn::Eq(v, v_dq)) << off;
-                gt |= simd::mask_bits_u64(d, hn::Eq(v, v_gt)) << off;
-                eq |= simd::mask_bits_u64(d, hn::Eq(v, v_eq)) << off;
-                sp |= simd::mask_bits_u64(d, hn::Eq(v, v_sp)) << off;
-                const auto nm_vec = hn::And(hn::TableLookupBytes(nm_lo, hn::And(v, v_0f)),
-                                            hn::TableLookupBytes(nm_hi, hn::ShiftRight<4>(v)));
-                nm |= simd::mask_bits_u64(d, hn::Not(hn::Eq(nm_vec, v_zero))) << off;
-                nm_nonstart |= simd::mask_bits_u64(d, hn::Lt(v, v_58)) << off;
-            }
-        }
-        if (!hn::AllFalse(d, any_haz)) {
-            for (size_t off = 0; off < 64u; off += N) {
-                const auto v = hn::LoadU(d, ptr + off);
-                const auto lt32_hi = hn::RebindMask(d, hn::Lt(hn::BitCast(di8, v), v_i8_32));
-                haz |= simd::mask_bits_u64(d, hn::Or(lt32_hi, hn::Or(hn::Eq(v, v_amp), hn::Eq(v, v_lt)))) << off;
-            }
+            dq = simd::mask_bits_4x16(d16, dq0, dq1, dq2, dq3);
         }
 
+        const uint64_t gt = simd::mask_bits_4x16(d16, hn::Eq(v0, v_gt), hn::Eq(v1, v_gt), hn::Eq(v2, v_gt), hn::Eq(v3, v_gt));
         uint64_t qc_probe = q_carry;
-        const uint64_t in_dq_probe = simd::prefix_xor_64_swar(dq, qc_probe);
-        const uint64_t unq_probe = ~(in_dq_probe | (dq & ~in_dq_probe));
+        const uint64_t in_dq_probe = simd::prefix_xor_64(dq, qc_probe);
+        const uint64_t unq_probe = ~(in_dq_probe | dq);
         const uint64_t rem_mask = (rem >= 64u) ? ~uint64_t{0} : ((uint64_t{1} << rem) - 1ULL);
         const uint64_t unq_gt = gt & unq_probe & rem_mask;
-
-        if (unq_gt == 0) {
-            if (rem < 64u || haz != 0) return false;
-            q_carry = qc_probe;
-            const uint64_t open_q = dq & in_dq_probe;
-            const uint64_t close_q = dq & ~in_dq_probe;
-            const uint64_t unq_nm = nm & unq_probe;
-            const uint64_t unq_eq = eq & unq_probe;
-            const uint64_t unq_sp = sp & unq_probe;
-
-            const uint64_t nm_sh = (unq_nm << 1) | prev_nm;
-            const uint64_t eq_sh = (unq_eq << 1) | prev_eq;
-            const uint64_t cq_sh = (close_q << 1) | prev_close_q;
-            const uint64_t nm_starts = unq_nm & ~nm_sh;
-
-            if (((unq_probe & ~(unq_nm | unq_sp | unq_eq)) |
-                 (open_q ^ eq_sh) | (unq_eq & ~nm_sh) |
-                 (nm_starts & nm_nonstart) | (cq_sh & ~unq_sp)) != 0) {
-                return false;
-            }
-
-            uint64_t starts = nm_starts, eqs = unq_eq;
-            total_nm_starts += static_cast<size_t>(std::popcount(starts));
-            total_eqs += static_cast<size_t>(std::popcount(eqs));
-            if (!check_bloom_pairs(chunk_off, starts, eqs)) return false;
-            if (starts != 0) pending_attr_start = chunk_off + static_cast<size_t>(std::countr_zero(starts));
-
-            prev_nm = unq_nm >> 63;
-            prev_eq = unq_eq >> 63;
-            prev_close_q = close_q >> 63;
-            chunk_off += 64u;
-            continue;
+        const bool has_gt = (unq_gt != 0ULL);
+        size_t gt_rel = 0, body_hit = 64u;
+        bool self_close = false;
+        if (!has_gt) {
+            if (rem < 64u || !hn::AllFalse(d16, any_haz)) return false;
+        } else {
+            const auto hit = static_cast<size_t>(std::countr_zero(unq_gt));
+            if (hit > 0u && !hn::AllFalse(d16, any_haz) &&
+                (simd::mask_bits_4x16(d16, h0, h1, h2, h3) & ((uint64_t{1} << hit) - 1ULL)) != 0ULL) return false;
+            gt_rel = chunk_off + hit;
+            self_close = (gt_rel > 0u && attr_base[gt_rel - 1u] == '/');
+            if (self_close && hit == 0u) return false;
+            body_hit = self_close ? (hit - 1u) : hit;
+            if (((body_hit == 0u) ? (q_carry & 1ULL) : ((in_dq_probe >> (body_hit - 1u)) & 1ULL)) != 0ULL) return false;
         }
+        const uint64_t vmask = (body_hit == 64u) ? ~uint64_t{0} : ((body_hit == 0u) ? 0ULL : ((uint64_t{1} << body_hit) - 1ULL));
 
-        const auto hit = static_cast<size_t>(std::countr_zero(unq_gt));
-        const uint64_t before_gt = (hit == 0u) ? 0ULL : ((uint64_t{1} << hit) - 1ULL);
-        if ((haz & before_gt) != 0) return false;
+        const uint64_t eq = simd::mask_bits_4x16(d16, hn::Eq(v0, v_eq), hn::Eq(v1, v_eq), hn::Eq(v2, v_eq), hn::Eq(v3, v_eq));
+        const uint64_t sp = simd::mask_bits_4x16(d16, hn::Eq(v0, v_sp), hn::Eq(v1, v_sp), hn::Eq(v2, v_sp), hn::Eq(v3, v_sp));
+        auto nm_m = [&](auto v) __attribute__((always_inline)) {
+            const auto nv = hn::And(hn::TableLookupBytes(nm_lo, hn::And(v, v_0f)),
+                                    hn::TableLookupBytes(nm_hi, hn::ShiftRight<4>(v)));
+            return hn::Ne(nv, v_zero);
+        };
+        const uint64_t nm = simd::mask_bits_4x16(d16, nm_m(v0), nm_m(v1), nm_m(v2), nm_m(v3));
+        const uint64_t nm_nonstart = simd::mask_bits_4x16(d16, hn::Lt(v0, v_58), hn::Lt(v1, v_58), hn::Lt(v2, v_58), hn::Lt(v3, v_58));
 
-        const size_t gt_rel = chunk_off + hit;
-        const bool self_close = (gt_rel > 0u && attr_base[gt_rel - 1u] == '/');
-        if (self_close && hit == 0u) return false;
-        const size_t body_hit = self_close ? (hit - 1u) : hit;
-        const uint64_t vmask = (body_hit == 0u) ? 0ULL : ((uint64_t{1} << body_hit) - 1ULL);
-
-        uint64_t qc_end = q_carry;
-        const uint64_t in_dq = simd::prefix_xor_64_swar(dq & vmask, qc_end) & vmask;
-        if (qc_end != 0) return false;
+        const uint64_t in_dq = in_dq_probe & vmask;
         const uint64_t open_q = dq & in_dq;
         const uint64_t close_q = (dq & ~in_dq) & vmask;
-        const uint64_t unq = ~(in_dq | close_q) & vmask;
+        const uint64_t unq = unq_probe & vmask;
         const uint64_t unq_nm = nm & unq;
         const uint64_t unq_eq = eq & unq;
         const uint64_t unq_sp = sp & unq;
@@ -505,7 +468,7 @@ HWY_BEFORE_NAMESPACE();
         const uint64_t eq_sh = ((unq_eq << 1) | prev_eq) & vmask;
         const uint64_t cq_sh = ((close_q << 1) | prev_close_q) & vmask;
         const uint64_t nm_starts = unq_nm & ~nm_sh;
-        const uint64_t dangling_eq = (body_hit == 0u) ? prev_eq : ((unq_eq >> (body_hit - 1u)) & 1ULL);
+        const uint64_t dangling_eq = !has_gt ? 0ULL : ((body_hit == 0u) ? prev_eq : ((unq_eq >> (body_hit - 1u)) & 1ULL));
 
         if (((unq & ~(unq_nm | unq_sp | unq_eq)) |
              (open_q ^ eq_sh) | (unq_eq & ~nm_sh) |
@@ -516,13 +479,20 @@ HWY_BEFORE_NAMESPACE();
         uint64_t starts = nm_starts, eqs = unq_eq;
         total_nm_starts += static_cast<size_t>(std::popcount(starts));
         total_eqs += static_cast<size_t>(std::popcount(eqs));
-        if (total_nm_starts != total_eqs) return false;
 
-        if (total_eqs >= 2u) {
+        if (!has_gt) {
+            q_carry = qc_probe;
             if (!check_bloom_pairs(chunk_off, starts, eqs)) return false;
+            if (starts != 0) pending_attr_start = chunk_off + static_cast<size_t>(std::countr_zero(starts));
+            prev_nm = unq_nm >> 63;
+            prev_eq = unq_eq >> 63;
+            prev_close_q = close_q >> 63;
+            chunk_off += 64u;
+            continue;
         }
 
-        const size_t attr_off = static_cast<size_t>(attr_base - buf);
+        if (total_nm_starts != total_eqs || (total_eqs >= 2u && !check_bloom_pairs(chunk_off, starts, eqs))) return false;
+
         tok = LexedMarkup{
             self_close ? EventKind::EmptyElement : EventKind::StartElement,
             lt + 1u, static_cast<size_t>(ne - s),
@@ -1030,9 +1000,19 @@ struct OpenElemFrame {
     while (pos < len) {
         size_t lt = pos;
         if (buf[lt] != '<') {
-            if (!opts.preserve_whitespace && xml_space(buf[lt]) && lt + 1u < len && buf[lt + 1u] == '<') [[likely]] {
-                ++lt;
-            } else {
+            bool fast_skipped = false;
+            if ((!opts.preserve_whitespace || parent == 0) &&
+                (buf[lt] == ' ' || buf[lt] == '\n' || buf[lt] == '\t')) [[likely]] {
+                size_t p_ws = lt + 1u;
+                while (p_ws + 8u <= len && flexser::detail::load_u64_le(buf + p_ws) == 0x2020202020202020ULL) p_ws += 8u;
+                while (p_ws < len && (buf[p_ws] == ' ' || buf[p_ws] == '\n' || buf[p_ws] == '\t')) ++p_ws;
+                if (p_ws == len) break;
+                if (buf[p_ws] == '<') [[likely]] {
+                    lt = p_ws;
+                    fast_skipped = true;
+                }
+            }
+            if (!fast_skipped) {
                 const TextScanFlags tf = scan_xml_text_fused(buf, pos, len, opts.strict_xml);
                 lt = tf.lt_pos;
                 if (parent != 0) {

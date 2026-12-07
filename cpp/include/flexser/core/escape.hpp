@@ -116,10 +116,6 @@ inline constexpr std::array<char, 256> kStandardBackslashLut = []() consteval {
     return detail::kHexNibbleLut[static_cast<uint8_t>(c)];
 }
 
-[[nodiscard]] FLEXSER_AINLINE bool parse_hex2(const char* p, uint32_t& out) noexcept {
-    return detail::parse_fixed_hex(p, 2u, out);
-}
-
 [[nodiscard]] FLEXSER_AINLINE bool parse_hex4(const char* p, uint32_t& out) noexcept {
     return detail::parse_fixed_hex(p, 4u, out);
 }
@@ -208,8 +204,6 @@ inline constexpr std::array<char, 256> kStandardBackslashLut = []() consteval {
     }
     return EscapeStep::Invalid;
 }
-
-[[nodiscard]] bool validate_backslash_escapes(const char* src, size_t len) noexcept;
 
 [[nodiscard]] inline bool unescape_backslash_into(
     const char* src, size_t len, char* dst, size_t& out_len, bool strict_standard = true) noexcept {

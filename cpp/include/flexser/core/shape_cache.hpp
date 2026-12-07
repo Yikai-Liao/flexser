@@ -341,17 +341,7 @@ struct RuntimeStructShape {
     [[nodiscard]] static FLEXSER_AINLINE bool decode_scalar_field(
         const char*& __restrict q, bool forbid_views, bool& saw_non_ascii, F& fref) {
         if constexpr (std::same_as<F, bool>) {
-            const char c = *q;
-            if (c != 't' && c != 'f') [[unlikely]] return false;
-            const bool is_t = (c == 't');
-            const uint64_t w = flexser::detail::load_u64_le(q);
-            const uint64_t exp_w = is_t ? 0x0000000065757274ULL : 0x00000065736C6166ULL;
-            const uint64_t msk_w = is_t ? 0x00000000FFFFFFFFULL : 0x000000FFFFFFFFFFULL;
-            const size_t adv = is_t ? 4u : 5u;
-            if (((w ^ exp_w) & msk_w) != 0ULL || !StopLut[static_cast<uint8_t>(q[adv])]) [[unlikely]] return false;
-            fref = is_t;
-            q += adv;
-            return true;
+            return dsl::scan_safe_bool<StopLut>(q, fref);
         } else if constexpr (std::is_floating_point_v<F>) {
             double dv = 0.0;
             if (!dsl::scan_safe_f64<StopLut>(q, dv)) [[unlikely]] return false;
@@ -444,29 +434,61 @@ struct LinePrefixCont {
     }
 };
 
+template <typename AggT>
+FLEXSER_AINLINE void rebase_tail_views(AggT& v, const char* tail_buf, size_t tail_cap, const char* real_p) noexcept {
+    reflect::for_each_field(v, [&](std::string_view, auto& f, auto) {
+        if constexpr (std::same_as<std::remove_cvref_t<decltype(f)>, std::string_view>) {
+            if (f.data() >= tail_buf && f.data() <= tail_buf + tail_cap)
+                f = std::string_view(real_p + (f.data() - tail_buf), f.size());
+        }
+    });
+}
+
 template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = kStrictLfStopLut,
           typename ObjScopeT, typename AfterStructFn>
 [[nodiscard]] FLEXSER_AINLINE bool try_decode_flat_struct_scope(
     const char*& p, const char* safe_end, bool& saw_non_ascii,
     std::string_view first_lead, std::string_view kv_sep, std::string_view next_lead,
-    ObjScopeT& obj_scope, AfterStructFn&& after_struct) {
+    ObjScopeT& obj_scope, AfterStructFn&& after_struct, const char* real_end = nullptr) {
     using ScopeClean = std::remove_cvref_t<ObjScopeT>;
     if constexpr (ScopeClean::kIsStructScope) {
         using AggT = typename ScopeClean::struct_type;
         if constexpr (can_stamp_flat_struct<AggT>()) {
-            if (p >= safe_end) return false;
             RuntimeStructShape<AggT, PlainSpec, StopLut> shape{};
             shape.stamp(first_lead, kv_sep, next_lead);
-            if (!shape.valid || !match_wire_prefix(p, shape.fields[0])) return false;
-            const char* q = p;
-            AggT tmp{};
-            if (!shape.try_decode(q, safe_end, obj_scope.forbid_views, saw_non_ascii, tmp) || !after_struct(q)) {
-                return false;
+            if (!shape.valid) return false;
+            auto step_after = [&](const char*& q, const char* lim) noexcept -> bool {
+                if constexpr (std::is_invocable_v<AfterStructFn&, const char*&, const char*>) return after_struct(q, lim);
+                else return after_struct(q);
+            };
+            if (p < safe_end && match_wire_prefix(p, shape.fields[0])) {
+                const char* q = p;
+                AggT tmp{};
+                if (shape.try_decode(q, safe_end, obj_scope.forbid_views, saw_non_ascii, tmp) &&
+                    step_after(q, real_end ? real_end : safe_end)) {
+                    obj_scope.obj = std::move(tmp);
+                    obj_scope.seen_mask = ScopeClean::kAllMask;
+                    p = q;
+                    return true;
+                }
             }
-            obj_scope.obj = std::move(tmp);
-            obj_scope.seen_mask = ScopeClean::kAllMask;
-            p = q;
-            return true;
+            if (real_end && p < real_end && static_cast<size_t>(real_end - p) < 192u) {
+                const size_t rem = static_cast<size_t>(real_end - p);
+                alignas(8) char tail_buf[256]{};
+                std::memcpy(tail_buf, p, rem);
+                const char* q = tail_buf;
+                const char* const tend = tail_buf + rem;
+                AggT tmp{};
+                if (match_wire_prefix(q, shape.fields[0]) &&
+                    shape.try_decode(q, tend + 1u, obj_scope.forbid_views, saw_non_ascii, tmp) &&
+                    step_after(q, tend)) {
+                    rebase_tail_views(tmp, tail_buf, sizeof(tail_buf), p);
+                    obj_scope.obj = std::move(tmp);
+                    obj_scope.seen_mask = ScopeClean::kAllMask;
+                    p += static_cast<size_t>(q - tail_buf);
+                    return true;
+                }
+            }
         }
     }
     return false;
@@ -538,12 +560,7 @@ template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = k
                         if (dst != &tmp) *dst = ElemT{};
                         break;
                     }
-                    reflect::for_each_field(*dst, [&](std::string_view, auto& f, auto) {
-                        if constexpr (std::same_as<std::remove_cvref_t<decltype(f)>, std::string_view>) {
-                            if (f.data() >= tail_buf && f.data() <= tail_buf + sizeof(tail_buf))
-                                f = std::string_view(p + (f.data() - tail_buf), f.size());
-                        }
-                    });
+                    rebase_tail_views(*dst, tail_buf, sizeof(tail_buf), p);
                     if (dst == &tmp) arr.seq.push_back(std::move(tmp));
                     ++idx_local;
                     p += static_cast<size_t>(q - tail_buf);
@@ -606,35 +623,33 @@ template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = k
                     : (std::memcmp(buf_p, header_prefix.data(), hlen) == 0);
                 if (!hdr_ok) break;
                 const char* const bk0 = buf_p + hlen;
-                const char* bkend = bk0;
-                while (bkend < buf_end && kIdentByteLut[static_cast<uint8_t>(*bkend)]) ++bkend;
-                if (bkend == bk0 || bkend + 1 >= buf_end || bkend[0] != ']' || bkend[1] != '\n') break;
                 if constexpr (std::same_as<KeyT, std::string_view>) {
                     if (map_scope.forbid_views) break;
                 }
-                const auto klen = static_cast<size_t>(bkend - bk0);
-                const char* const real_k0 = p + hlen;
-                const std::string_view ksv(real_k0, klen);
-                const char* q = bkend + 2u;
-
                 auto fix_views_if_tail = [&](ValT& v) __attribute__((always_inline)) {
-                    if (!use_tail) [[likely]] return;
-                    reflect::for_each_field(v, [&](std::string_view, auto& f, auto) {
-                        using FC = std::remove_cvref_t<decltype(f)>;
-                        if constexpr (std::same_as<FC, std::string_view>) {
-                            if (f.data() >= tail_buf && f.data() <= tail_buf + sizeof(tail_buf)) {
-                                f = std::string_view(p + (f.data() - tail_buf), f.size());
-                            }
-                        }
-                    });
+                    if (use_tail) [[unlikely]] rebase_tail_views(v, tail_buf, sizeof(tail_buf), p);
                 };
 
+                size_t klen = 0u;
+                const char* q = nullptr;
                 if constexpr (requires { map_scope.reuse_active; }) {
                     if (map_scope.reuse_active) [[likely]] {
                         bool dup = false;
                         ReuseVal* slot_p = nullptr;
                         const KeyT* kp = nullptr;
-                        if (ValT* vp = map_scope.lookup_reused(bk0, klen, true, dup, slot_p, &kp)) [[likely]] {
+                        ValT* vp = map_scope.try_match_wire_bracket_key(
+                            bk0, static_cast<size_t>(buf_end - bk0), !use_tail, klen, dup, slot_p, &kp);
+                        if (vp) [[likely]] {
+                            q = bk0 + klen + 2u;
+                        } else {
+                            const char* bkend = bk0;
+                            while (bkend < buf_end && kIdentByteLut[static_cast<uint8_t>(*bkend)]) ++bkend;
+                            if (bkend == bk0 || bkend + 1 >= buf_end || bkend[0] != ']' || bkend[1] != '\n') break;
+                            klen = static_cast<size_t>(bkend - bk0);
+                            q = bkend + 2u;
+                            vp = map_scope.lookup_reused(bk0, klen, !use_tail, dup, slot_p, &kp);
+                        }
+                        if (vp) [[likely]] {
                             if (dup) [[unlikely]] {
                                 err = Error{ErrorCode::InvalidSyntax, bom_base + static_cast<size_t>(p - src_base), "duplicate TOML table"};
                                 return false;
@@ -652,7 +667,7 @@ template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = k
                             }
                             fix_views_if_tail(*vp);
                             if constexpr (std::same_as<KeyT, std::string_view>) {
-                                *const_cast<KeyT*>(kp) = ksv;
+                                *const_cast<KeyT*>(kp) = std::string_view(p + hlen, klen);
                             }
                             map_scope.mark_reused_visited(slot_p);
                             p += static_cast<size_t>(q_next - buf_p);
@@ -661,6 +676,16 @@ template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = k
                         map_scope.flush_unvisited();
                     }
                 }
+
+                if (!q) {
+                    const char* bkend = bk0;
+                    while (bkend < buf_end && kIdentByteLut[static_cast<uint8_t>(*bkend)]) ++bkend;
+                    if (bkend == bk0 || bkend + 1 >= buf_end || bkend[0] != ']' || bkend[1] != '\n') break;
+                    klen = static_cast<size_t>(bkend - bk0);
+                    q = bkend + 2u;
+                }
+                const char* const real_k0 = p + hlen;
+                const std::string_view ksv(real_k0, klen);
 
                 ValT tmp{};
                 if (!shape.try_decode(q, buf_safe, map_scope.forbid_views, saw_non_ascii, tmp) ||
