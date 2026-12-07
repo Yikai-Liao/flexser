@@ -89,6 +89,18 @@ public:
         return dst;
     }
 
+    // Relocates a live slice at `io_offset` (`used_len` valid bytes) into a fresh
+    // `new_cap`-byte region, copying from the post-realloc base so callers never
+    // dereference a stale pre-realloc `char*`.
+    [[nodiscard]] char* realloc_slice(uint32_t& io_offset, size_t used_len, size_t new_cap) {
+        const uint32_t old_off = io_offset;
+        uint32_t new_off = 0;
+        char* nb = alloc_raw(new_cap, new_off);
+        if (used_len > 0u) std::memcpy(nb, buf_ + old_off, used_len);
+        io_offset = new_off;
+        return nb;
+    }
+
     void commit_used(size_t offset, size_t actual_len) noexcept {
         size_ = offset + actual_len;
     }

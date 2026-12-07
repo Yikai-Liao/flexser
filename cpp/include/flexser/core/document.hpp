@@ -351,6 +351,12 @@ public:
         return s.nodes_.size() * sizeof(TapeNode) + s.arena_.size()
              + s.overflow_.size() * sizeof(OverflowSpan);
     }
+    [[nodiscard]] size_t memory_bytes_reserved() const noexcept {
+        if (!storage_) return 0;
+        const auto& s = *storage_;
+        return s.nodes_.capacity() * sizeof(TapeNode) + s.arena_.capacity()
+             + s.overflow_.capacity() * sizeof(OverflowSpan);
+    }
     [[nodiscard]] std::string_view raw_input() const noexcept {
         return storage_ && storage_->input_ ? std::string_view(storage_->input_, storage_->input_len_)
                                             : std::string_view{};
@@ -410,6 +416,12 @@ private:
     [[nodiscard]] std::string_view leaf_value(uint32_t idx) const noexcept {
         return storage_->leaf_value(idx);
     }
+    [[nodiscard]] FLEXSER_AINLINE uint32_t resolve_key_len(uint32_t idx, const TapeNode& n) const noexcept {
+        return storage_->resolve_key_len(idx, n);
+    }
+    [[nodiscard]] FLEXSER_AINLINE uint32_t resolve_val_len(uint32_t idx, const TapeNode& n) const noexcept {
+        return storage_->resolve_val_len(idx, n);
+    }
     [[nodiscard]] const char* arena_base() const noexcept {
         return storage_ ? storage_->arena_.base() : nullptr;
     }
@@ -435,6 +447,12 @@ struct TapeView {
     [[nodiscard]] FLEXSER_AINLINE const char* arena_base() const noexcept { return doc.arena_base(); }
     [[nodiscard]] FLEXSER_AINLINE std::string_view node_key(uint32_t idx) const noexcept { return doc.node_key(idx); }
     [[nodiscard]] FLEXSER_AINLINE std::string_view leaf_value(uint32_t idx) const noexcept { return doc.leaf_value(idx); }
+    [[nodiscard]] FLEXSER_AINLINE uint32_t key_len(uint32_t idx, const TapeNode& n) const noexcept {
+        return doc.resolve_key_len(idx, n);
+    }
+    [[nodiscard]] FLEXSER_AINLINE uint32_t val_len(uint32_t idx, const TapeNode& n) const noexcept {
+        return doc.resolve_val_len(idx, n);
+    }
 };
 } // namespace core
 
@@ -594,7 +612,7 @@ inline bool Node::val_in_arena() const noexcept {
 inline size_t Node::byte_offset() const noexcept {
     if (!valid()) return 0;
     const TapeNode& n = doc_->nodes_[idx_];
-    if (!n.has_key_in_arena() && n.raw_key_len() > 0) return n.key_or_len;
+    if (!n.has_key_in_arena() && n.has_key()) return n.key_or_len;
     if (!n.is_container() && !n.has_val_in_arena()) return n.val_or_end;
     return n.key_or_len;
 }

@@ -80,7 +80,7 @@ struct PreFormattedKeys {
             size_t pos = 0;
 
             if constexpr (Spec.len_mode == KeyLenMode::FixStrA0) {
-                if (name.size() > 31u || pfx.size() + 1u + name.size() + sfx.size() > 56u) continue;
+                if (name.size() > 31u || pfx.size() + 1u + name.size() + sfx.size() > MAX_FRAMED_KEY_BYTES) continue;
                 for (char c : pfx) e.bytes[pos++] = c;
                 e.bytes[pos++] = static_cast<char>(0xa0u | static_cast<uint8_t>(name.size()));
                 for (char c : name) e.bytes[pos++] = c;
@@ -95,7 +95,7 @@ struct PreFormattedKeys {
                     dec[dlen++] = static_cast<char>('0' + (rem % 10u));
                     rem /= 10u;
                 } while (rem != 0u);
-                if (pfx.size() + dlen + 1u + name.size() + sfx.size() > 56u) continue;
+                if (pfx.size() + dlen + 1u + name.size() + sfx.size() > MAX_FRAMED_KEY_BYTES) continue;
                 for (char c : pfx) e.bytes[pos++] = c;
                 while (dlen > 0u) e.bytes[pos++] = dec[--dlen];
                 e.bytes[pos++] = ':';
@@ -113,7 +113,7 @@ struct PreFormattedKeys {
                 }
                 const size_t q = (Spec.quote != '\0') ? 2u : 0u;
                 const size_t total = pfx.size() + q + name.size() + sfx.size();
-                if (!safe || total > 56u) continue;
+                if (!safe || total > MAX_FRAMED_KEY_BYTES) continue;
 
                 for (char c : pfx) e.bytes[pos++] = c;
                 if (Spec.quote != '\0') e.bytes[pos++] = Spec.quote;

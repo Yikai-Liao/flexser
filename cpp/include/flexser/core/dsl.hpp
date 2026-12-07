@@ -139,13 +139,51 @@ template <size_t Len>
 
 } // namespace detail
 
+// Single authority for UTF-8 BOM stripping and SWAR/SIMD safe read-ahead bounds.
+// Hides: BOM offset calculation, pointer-underflow guard, and `safe_end` clamping.
+// Contract: callers pass the consumer's declared read-ahead margin (e.g. `SAFE_SHAPE_READ_MARGIN`);
+// when `size < margin`, `safe_end == base` (`has_safe_zone() == false`) and never underflows.
+template <size_t Margin>
+struct SafeInputWindow {
+    const char* base = nullptr;
+    const char* end = nullptr;
+    const char* safe_end = nullptr;
+    size_t bom = 0;
+
+    [[nodiscard]] FLEXSER_AINLINE static constexpr SafeInputWindow from_raw(std::string_view sv) noexcept {
+        const size_t bom_off = flexser::detail::strip_utf8_bom(sv);
+        const char* const p = sv.data();
+        const char* const e = p + sv.size();
+        return SafeInputWindow{p, e, (sv.size() >= Margin) ? (e - Margin) : p, bom_off};
+    }
+
+    [[nodiscard]] FLEXSER_AINLINE static constexpr SafeInputWindow from_stripped(
+        std::string_view sv, size_t bom_off) noexcept {
+        const char* const p = sv.data();
+        const char* const e = p + sv.size();
+        return SafeInputWindow{p, e, (sv.size() >= Margin) ? (e - Margin) : p, bom_off};
+    }
+
+    [[nodiscard]] FLEXSER_AINLINE constexpr std::string_view view() const noexcept {
+        return std::string_view(base, static_cast<size_t>(end - base));
+    }
+    [[nodiscard]] FLEXSER_AINLINE constexpr size_t size() const noexcept {
+        return static_cast<size_t>(end - base);
+    }
+    [[nodiscard]] FLEXSER_AINLINE constexpr bool has_safe_zone() const noexcept {
+        return safe_end != base;
+    }
+};
+
 class TextCursor {
 public:
+    static constexpr size_t SAFE_ZONE_MARGIN = 64u;
+
     constexpr explicit TextCursor(
         std::string_view input, uint32_t max_depth = 512, bool validate_utf8 = true, size_t base_bom = 0) noexcept
         : base_(input.data()),
           cur_(input.data()),
-          safe_end_(input.size() >= 64u ? (input.data() + input.size() - 64u) : input.data()),
+          safe_end_(input.size() >= SAFE_ZONE_MARGIN ? (input.data() + input.size() - SAFE_ZONE_MARGIN) : input.data()),
           end_(input.data() + input.size()),
           bom_(base_bom),
           depth_rem_(max_depth),

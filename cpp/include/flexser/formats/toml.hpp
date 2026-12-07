@@ -148,9 +148,10 @@ template <typename T>
     hard_err = false;
     using Clean = std::remove_cvref_t<decltype(serde::detail::unwrap_all(out))>;
     if constexpr (reflect::ReflectableAggregate<Clean>) {
-        const char* const base = sv.data();
-        const char* const end = base + sv.size();
-        const char* const safe_end = (sv.size() >= core::SAFE_SHAPE_READ_MARGIN) ? (end - core::SAFE_SHAPE_READ_MARGIN) : base;
+        const auto win = dsl::SafeInputWindow<core::SAFE_SHAPE_READ_MARGIN>::from_stripped(sv, bom);
+        const char* const base = win.base;
+        const char* const end = win.end;
+        const char* const safe_end = win.safe_end;
         const char* p = base;
         while (p < end && *p == '\n') ++p;
         if (p + 5 >= end || p[0] != '[' || p[1] == '[') return false;

@@ -894,11 +894,7 @@ HWY_ATTR ErrorCode scan_or_unescape_quoted_wide(
     auto grow_buf = [&](size_t extra) {
         const size_t next = std::max<size_t>(pos + extra + 64u, cap * 2u);
         if (using_arena) {
-            uint32_t new_off = 0;
-            char* nb = opt_arena->alloc_raw(next, new_off);
-            if (pos > 0u) std::memcpy(nb, opt_arena->base() + out_arena_off, pos);
-            out_arena_off = new_off;
-            buf = nb;
+            buf = opt_arena->realloc_slice(out_arena_off, pos, next);
             cap = next;
         } else if (using_target_str) {
             opt_target_str->resize(next);

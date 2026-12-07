@@ -1099,12 +1099,7 @@ inline void write_brace_tape_linear(flexser::detail::ByteSink& sink, const Docum
         const TapeNode& n = nodes[idx];
         ensure_room(64u);
         if (!first_in_container && frame.closer != '\0') *p++ = ',';
-        if (frame.closer == '}') {
-            const uint32_t klen = (n.raw_key_len() != TapeNode::kKeySentinel)
-                ? n.raw_key_len()
-                : static_cast<uint32_t>(tv.node_key(idx).size());
-            emit_quoted_span(n.key_or_len, klen, n.has_key_in_arena(), true);
-        }
+        if (frame.closer == '}') emit_quoted_span(n.key_or_len, tv.key_len(idx, n), n.has_key_in_arena(), true);
 
         switch (n.kind()) {
             case NodeKind::Object:
@@ -1115,19 +1110,13 @@ inline void write_brace_tape_linear(flexser::detail::ByteSink& sink, const Docum
                 else { *p++ = opn; stack.push_unchecked_within_cap(frame); frame = {n.val_or_end, cls}; first_in_container = true; }
                 break;
             }
-            case NodeKind::String: {
-                const uint32_t vlen = (n.raw_val_len() != TapeNode::kValSentinel)
-                    ? n.raw_val_len()
-                    : static_cast<uint32_t>(tv.leaf_value(idx).size());
-                emit_quoted_span(n.val_or_end, vlen, n.has_val_in_arena(), false);
+            case NodeKind::String:
+                emit_quoted_span(n.val_or_end, tv.val_len(idx, n), n.has_val_in_arena(), false);
                 first_in_container = false;
                 break;
-            }
             case NodeKind::Int:
             case NodeKind::Float: {
-                const uint32_t vlen = (n.raw_val_len() != TapeNode::kValSentinel)
-                    ? n.raw_val_len()
-                    : static_cast<uint32_t>(tv.leaf_value(idx).size());
+                const uint32_t vlen = tv.val_len(idx, n);
                 ensure_room(vlen + 8u);
                 if (!n.has_val_in_arena()) [[likely]] copy_tape_slice_fast(p, in_base + n.val_or_end, vlen, in_safe_end);
                 else { std::memcpy(p, arena_base + n.val_or_end, vlen); p += vlen; }
