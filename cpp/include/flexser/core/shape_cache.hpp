@@ -246,27 +246,29 @@ inline constexpr std::array<bool, 256> kDisallowedPlainFirstLut = []() consteval
         const uint64_t xc = w ^ kCol, xh = w ^ kHash, xd = w ^ kDel;
         uint64_t m = lt20 | ((xc - kOne) & ~xc & kHi) | ((xh - kOne) & ~xh & kHi) | ((xd - kOne) & ~xd & kHi);
         if (m == 0ULL) [[likely]] { hi_acc |= w; continue; }
-        size_t in_w = static_cast<size_t>(std::countr_zero(m) >> 3);
-        size_t hit = off + in_w;
-        if (s0[hit] == '\n') [[likely]] {
-            if (hit == 0u || s0[hit - 1u] == ' ' || s0[hit - 1u] == '\t') [[unlikely]] return false;
-            if (in_w > 0u) hi_acc |= (w << ((8u - in_w) * 8u));
+        const size_t first_w = static_cast<size_t>(std::countr_zero(m) >> 3);
+        const size_t first_hit = off + first_w;
+        if (s0[first_hit] == '\n') [[likely]] {
+            if (first_hit == 0u || s0[first_hit - 1u] == ' ' || s0[first_hit - 1u] == '\t') [[unlikely]] return false;
+            if (first_w > 0u) hi_acc |= (w << ((8u - first_w) * 8u));
             if ((hi_acc & kHi) != 0ULL) saw_non_ascii = true;
-            out_len = static_cast<uint32_t>(hit);
-            p = s0 + hit;
+            out_len = static_cast<uint32_t>(first_hit);
+            p = s0 + first_hit;
             return true;
         }
-        while (m != 0ULL) {
+        for (;;) {
             const size_t in_w = static_cast<size_t>(std::countr_zero(m) >> 3);
             const size_t hit = off + in_w;
             const char ch = s0[hit];
             if (ch == ':' && s0[hit + 1u] != ' ' && s0[hit + 1u] != '\t' &&
                 s0[hit + 1u] != '\n' && s0[hit + 1u] != '\r') {
                 m &= (m - 1ULL);
+                if (m == 0ULL) break;
                 continue;
             }
             if (ch == '#' && hit > 0u && s0[hit - 1u] != ' ' && s0[hit - 1u] != '\t') {
                 m &= (m - 1ULL);
+                if (m == 0ULL) break;
                 continue;
             }
             if (in_w > 0u) hi_acc |= (w << ((8u - in_w) * 8u));

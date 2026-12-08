@@ -1454,7 +1454,78 @@ template <typename ArrScopeT>
 }
 
 template <typename T>
-[[nodiscard]] bool try_drain_yaml_direct(
+[[nodiscard]] FLEXSER_AINLINE bool try_drain_yaml_root_seq_map(
+    std::string_view raw_input, bool forbid_views, bool validate_utf8, T& out, bool& hard_err, Error& err) {
+    hard_err = false;
+    using Clean = std::remove_cvref_t<decltype(serde::detail::unwrap_all(out))>;
+    if constexpr (reflect::ReflectableAggregate<Clean> &&
+                  reflect::field_count_v<Clean> > 0u && reflect::field_count_v<Clean> <= 64u) {
+        const auto win = dsl::SafeInputWindow<SAFE_SHAPE_READ_MARGIN>::from_raw(raw_input);
+        if (!win.has_safe_zone()) return false;
+        const std::string_view sv = win.view();
+        const size_t bom = win.bom;
+        const char* const base = win.base;
+        const char* const end = win.end;
+        const char* const safe_end = win.safe_end;
+        const char* p = base;
+        if ((static_cast<uint8_t>((*p | 0x20) - 'a') > 25u) && *p != '_') return false;
+        while (p < safe_end && kIdentByteLut[static_cast<uint8_t>(*p)]) ++p;
+        if (static_cast<size_t>(safe_end - p) < 3u || p[0] != ':' || p[1] != '\n') return false;
+        const std::string_view key_sv(base, static_cast<size_t>(p - base));
+        p += 2u;
+        const char* const item_ls = p;
+        while (p < safe_end && *p == ' ') ++p;
+        const int seq_indent = static_cast<int>(p - item_ls);
+        if (seq_indent < 0 || seq_indent > 22 || static_cast<size_t>(safe_end - p) < 3u ||
+            p[0] != '-' || p[1] != ' ') return false;
+
+        bool saw_non_ascii = false, finished = false;
+        dialect::DirectSink<T> sink(out, forbid_views);
+        const dialect::StringToken ktok{key_sv, dialect::StringOrigin::InputBorrowed, bom};
+        const bool ok = sink.template enter_object<false>(0u, bom, [&](auto& root_obj, Error& re) {
+            return root_obj.on_key(ktok, [&](auto& sub_sink, Error& se) {
+                return sub_sink.template enter_array<false>(0u, bom + static_cast<size_t>(p - base), [&](auto& arr, Error&) {
+                    char next_lead[28];
+                    next_lead[0] = '\n';
+                    std::memset(next_lead + 1, ' ', static_cast<size_t>(seq_indent + 2));
+                    char cont_lead[28];
+                    cont_lead[0] = '\n';
+                    std::memset(cont_lead + 1, ' ', static_cast<size_t>(seq_indent));
+                    cont_lead[seq_indent + 1] = '-';
+                    cont_lead[seq_indent + 2] = ' ';
+                    const auto cont_len = static_cast<size_t>(seq_indent + 3);
+                    LinePrefixCont cont{};
+                    cont.init(cont_lead, cont_len, static_cast<size_t>(seq_indent + 1));
+                    finished = try_drain_shaped_struct_seq<YAML_PLAIN_SPEC>(
+                        p, safe_end, saw_non_ascii, "- ", ": ",
+                        std::string_view(next_lead, cont_len), arr,
+                        [&](const char*& q, const char* lim) noexcept -> ShapedSeqStep {
+                            if (cont.try_consume(q, lim)) [[likely]] return ShapedSeqStep::Continue;
+                            if (q >= lim || *q != '\n') return ShapedSeqStep::Stop;
+                            const char* const nl = q + 1u;
+                            if (nl == lim) { q = nl; return ShapedSeqStep::FinishedContainer; }
+                            const char* sp_p = nl;
+                            while (sp_p < lim && *sp_p == ' ') ++sp_p;
+                            if (static_cast<int>(sp_p - nl) == seq_indent &&
+                                static_cast<size_t>(lim - sp_p) >= 2u && sp_p[0] == '-' && sp_p[1] == ' ') {
+                                q = sp_p;
+                                return ShapedSeqStep::Continue;
+                            }
+                            return ShapedSeqStep::Stop;
+                        }, end);
+                    return true;
+                }, se);
+            }, [](Error&) noexcept { return false; }, re);
+        }, err);
+        if (!ok || !finished || p != end) return false;
+        if (validate_utf8 && saw_non_ascii && !check_yaml_utf8(sv, bom, err)) { hard_err = true; return false; }
+        return true;
+    }
+    return false;
+}
+
+template <typename T>
+[[nodiscard]] __attribute__((noinline)) bool try_drain_yaml_direct(
     std::string_view raw_input, bool forbid_views, bool validate_utf8, T& out, bool& hard_err, Error& err) {
     hard_err = false;
     using Clean = std::remove_cvref_t<decltype(serde::detail::unwrap_all(out))>;
@@ -1483,78 +1554,24 @@ template <typename T>
         return true;
     } else if constexpr (reflect::ReflectableAggregate<Clean> &&
                          reflect::field_count_v<Clean> > 0u && reflect::field_count_v<Clean> <= 64u) {
-        const char* p0 = p;
-        while (p0 < safe_end && kIdentByteLut[static_cast<uint8_t>(*p0)]) ++p0;
-        if (p0 == p || static_cast<size_t>(safe_end - p0) < 4u || p0[0] != ':') return false;
-        if (p0[1] == ' ') {
-            bool flat_ok = false;
-            (void)sink.template enter_object<false>(0u, bom, [&](auto& root_obj, Error&) {
-                flat_ok = try_decode_flat_struct_scope<YAML_PLAIN_SPEC>(
-                    p, safe_end, saw_non_ascii, "", ": ", "\n", root_obj,
-                    [&](const char*& q, const char* lim) noexcept {
-                        while (q < lim && *q == '\n') ++q;
-                        return q == lim;
-                    }, end);
-                return flat_ok;
-            }, err);
-            if (flat_ok && p == end) {
-                if (validate_utf8 && saw_non_ascii && !check_yaml_utf8(sv, bom, err)) { hard_err = true; return false; }
-                return true;
-            }
-            p = base;
-            while (p < end && *p == '\n') ++p;
-            saw_non_ascii = false;
-        } else if (p0[1] == '\n') {
-            const std::string_view first_key(p, static_cast<size_t>(p0 - p));
-            const char* ps = p0 + 2u;
-            while (ps < safe_end && *ps == ' ') ++ps;
-            const int seq_indent = static_cast<int>(ps - (p0 + 2u));
-            if (seq_indent >= 0 && seq_indent <= 22 && static_cast<size_t>(safe_end - ps) >= 3u &&
-                ps[0] == '-' && ps[1] == ' ') [[likely]] {
-                const char* p_fast = ps;
-                bool fast_non_ascii = false, fast_done = false;
-                const dialect::StringToken ktok{first_key, dialect::StringOrigin::InputBorrowed, bom + static_cast<size_t>(p - base)};
-                const bool fast_ok = sink.template enter_object<false>(0u, bom, [&](auto& root_obj, Error& re) {
-                    return root_obj.on_key(ktok, [&](auto& sub_sink, Error& se) {
-                        return sub_sink.template enter_array<false>(0u, bom + static_cast<size_t>(p_fast - base), [&](auto& arr, Error&) {
-                            char next_lead[28], cont_lead[28];
-                            next_lead[0] = '\n';
-                            std::memset(next_lead + 1, ' ', static_cast<size_t>(seq_indent + 2));
-                            cont_lead[0] = '\n';
-                            std::memset(cont_lead + 1, ' ', static_cast<size_t>(seq_indent));
-                            cont_lead[seq_indent + 1] = '-';
-                            cont_lead[seq_indent + 2] = ' ';
-                            const auto cont_len = static_cast<size_t>(seq_indent + 3);
-                            LinePrefixCont cont{};
-                            cont.init(cont_lead, cont_len, static_cast<size_t>(seq_indent + 1));
-                            fast_done = try_drain_shaped_struct_seq<YAML_PLAIN_SPEC>(
-                                p_fast, safe_end, fast_non_ascii, "- ", ": ",
-                                std::string_view(next_lead, cont_len), arr,
-                                [&](const char*& q, const char* lim) noexcept -> ShapedSeqStep {
-                                    if (cont.try_consume(q, lim)) [[likely]] return ShapedSeqStep::Continue;
-                                    if (q >= lim || *q != '\n') return ShapedSeqStep::Stop;
-                                    const char* const nl = q + 1u;
-                                    if (nl == lim) { q = nl; return ShapedSeqStep::FinishedContainer; }
-                                    const char* sp_p = nl;
-                                    while (sp_p < lim && *sp_p == ' ') ++sp_p;
-                                    if (static_cast<int>(sp_p - nl) == seq_indent &&
-                                        static_cast<size_t>(lim - sp_p) >= 2u && sp_p[0] == '-' && sp_p[1] == ' ') {
-                                        q = sp_p;
-                                        return ShapedSeqStep::Continue;
-                                    }
-                                    return ShapedSeqStep::Stop;
-                                }, end);
-                            return fast_done && (p_fast == end);
-                        }, se);
-                    }, [](Error&) noexcept { return false; }, re);
-                }, err);
-                if (fast_ok && fast_done && p_fast == end) [[likely]] {
-                    if (validate_utf8 && fast_non_ascii && !check_yaml_utf8(sv, bom, err)) { hard_err = true; return false; }
-                    return true;
-                }
-            }
+        bool flat_ok = false;
+        (void)sink.template enter_object<false>(0u, bom, [&](auto& root_obj, Error&) {
+            flat_ok = try_decode_flat_struct_scope<YAML_PLAIN_SPEC>(
+                p, safe_end, saw_non_ascii, "", ": ", "\n", root_obj,
+                [&](const char*& q, const char* lim) noexcept {
+                    while (q < lim && *q == '\n') ++q;
+                    return q == lim;
+                }, end);
+            return flat_ok;
+        }, err);
+        if (flat_ok && p == end) {
+            if (validate_utf8 && saw_non_ascii && !check_yaml_utf8(sv, bom, err)) { hard_err = true; return false; }
+            return true;
         }
 
+        p = base;
+        while (p < end && *p == '\n') ++p;
+        saw_non_ascii = false;
         bool deopt = false;
         uint64_t seen_root_mask = 0ULL;
         const bool ok = sink.template enter_object<false>(0u, bom, [&](auto& root_obj, Error& re) -> bool {
@@ -1622,10 +1639,8 @@ template <typename T>
 }
 
 template <typename T>
-[[nodiscard]] Result<void> read_yaml_direct(
+[[nodiscard]] __attribute__((noinline)) Result<void> read_yaml_direct_slow(
     std::string_view raw_input, T& out, bool forbid_views, bool validate_utf8) {
-    Error size_err{};
-    if (!TapeBuilder::check_input_size(raw_input.size(), size_err)) return size_err;
     bool hard_err = false;
     Error fast_err{};
     if (try_drain_yaml_direct(raw_input, forbid_views, validate_utf8, out, hard_err, fast_err)) return {};
@@ -1639,6 +1654,18 @@ template <typename T>
     auto res = engine.run();
     scratch.fast_dedup.release_if_huge(262144u);
     return res;
+}
+
+template <typename T>
+[[nodiscard]] Result<void> read_yaml_direct(
+    std::string_view raw_input, T& out, bool forbid_views, bool validate_utf8) {
+    Error size_err{};
+    if (!TapeBuilder::check_input_size(raw_input.size(), size_err)) [[unlikely]] return size_err;
+    bool hard_err = false;
+    Error fast_err{};
+    if (try_drain_yaml_root_seq_map(raw_input, forbid_views, validate_utf8, out, hard_err, fast_err)) [[likely]] return {};
+    if (hard_err) [[unlikely]] return fast_err;
+    return read_yaml_direct_slow(raw_input, out, forbid_views, validate_utf8);
 }
 
 struct YamlCoreDialect {
