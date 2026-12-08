@@ -194,29 +194,46 @@ void emit_formal_contract(std::ostream& os) {
     }
     os << "  ],\n";
 
-    static constexpr uint8_t kBitSample[8] = {0xA5u, 0x3Cu, 0xF0u, 0x0Fu, 0x55u, 0xAAu, 0x12u, 0x34u};
-    static constexpr uint32_t kBitSteps[] = {0u, 1u, 7u, 16u, 31u, 32u};
+    static constexpr uint8_t kBitSamples[3][8] = {
+        {0xA5u, 0x3Cu, 0xF0u, 0x0Fu, 0x55u, 0xAAu, 0x12u, 0x34u},
+        {0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu},
+        {0x01u, 0x02u, 0x04u, 0x08u, 0x10u, 0x20u, 0x40u, 0x80u},
+    };
     os << "  \"bit_reader_probes\": [\n";
-    for (size_t i = 0; i < std::size(kBitSteps); ++i) {
-        const uint32_t n = kBitSteps[i];
-        cb::VirtualChunkBitReader<true> lsb(kBitSample, 8u);
-        cb::VirtualChunkBitReader<false> msb(kBitSample, 8u);
-        lsb.refill();
-        msb.refill();
-        const uint32_t lp0 = lsb.peek_bits(n);
-        lsb.drop_bits(n);
-        const uint32_t lcnt = lsb.bits_available_in_buf();
-        const uint32_t lp1 = lsb.peek_bits(32u);
-        const uint32_t mp0 = msb.peek_bits(n);
-        msb.drop_bits(n);
-        const uint32_t mcnt = msb.bits_available_in_buf();
-        const uint32_t mp1 = msb.peek_bits(32u);
-        os << "    {\"n\": " << n
-           << ", \"lsb_p0\": " << lp0 << ", \"lsb_cnt\": " << lcnt << ", \"lsb_p1\": " << lp1
-           << ", \"msb_p0\": " << mp0 << ", \"msb_cnt\": " << mcnt << ", \"msb_p1\": " << mp1 << "}"
-           << (i + 1u < std::size(kBitSteps) ? "," : "") << "\n";
+    bool first_bp = true;
+    for (size_t s = 0; s < 3u; ++s) {
+        for (uint32_t n1 = 0; n1 <= 32u; ++n1) {
+            const uint32_t n2 = 32u - n1;
+            cb::VirtualChunkBitReader<true> lsb(kBitSamples[s], 8u);
+            cb::VirtualChunkBitReader<false> msb(kBitSamples[s], 8u);
+            lsb.refill();
+            msb.refill();
+            const uint32_t lp0 = lsb.peek_bits(n1);
+            lsb.drop_bits(n1);
+            const uint32_t lcnt1 = lsb.bits_available_in_buf();
+            const uint32_t lp1 = lsb.peek_bits(n2);
+            lsb.drop_bits(n2);
+            const uint32_t lcnt2 = lsb.bits_available_in_buf();
+            const uint32_t lrem = lsb.peek_bits(32u);
+
+            const uint32_t mp0 = msb.peek_bits(n1);
+            msb.drop_bits(n1);
+            const uint32_t mcnt1 = msb.bits_available_in_buf();
+            const uint32_t mp1 = msb.peek_bits(n2);
+            msb.drop_bits(n2);
+            const uint32_t mcnt2 = msb.bits_available_in_buf();
+            const uint32_t mrem = msb.peek_bits(32u);
+
+            if (!first_bp) os << ",\n";
+            first_bp = false;
+            os << "    {\"s\": " << s << ", \"n1\": " << n1 << ", \"n2\": " << n2
+               << ", \"lsb_p0\": " << lp0 << ", \"lsb_cnt1\": " << lcnt1
+               << ", \"lsb_p1\": " << lp1 << ", \"lsb_cnt2\": " << lcnt2 << ", \"lsb_rem\": " << lrem
+               << ", \"msb_p0\": " << mp0 << ", \"msb_cnt1\": " << mcnt1
+               << ", \"msb_p1\": " << mp1 << ", \"msb_cnt2\": " << mcnt2 << ", \"msb_rem\": " << mrem << "}";
+        }
     }
-    os << "  ]\n}\n";
+    os << "\n  ]\n}\n";
 }
 
 void typed_toml(flexser::detail::ByteSink& sink, flexser::Node node) {

@@ -450,7 +450,7 @@ bool zlib_decompress_chunks(
                 return false;
             }
             hlit += 257u; hdist += 1u; hclen += 4u;
-            if (hlit > 286u || hdist > 30u) {
+            if (hlit > 286u || hdist > 32u) {
                 err = Error{ErrorCode::InvalidSyntax, br.total_bytes_consumed(), "invalid Deflate HLIT/HDIST"};
                 return false;
             }

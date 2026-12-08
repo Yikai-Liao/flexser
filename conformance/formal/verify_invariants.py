@@ -170,18 +170,36 @@ def verify_cpp_model_anchor(contract: dict) -> None:
         exp_s = l - r
         assert (mp["m"], mp["s"], mp["rl"], mp["rr"]) == (exp_m, exp_s, l, r), f"mid_side drift on {mp}"
 
-    lsb_w = int.from_bytes(bytes([0xA5, 0x3C, 0xF0, 0x0F, 0x55, 0xAA, 0x12, 0x34]), "little")
-    msb_w = int.from_bytes(bytes([0xA5, 0x3C, 0xF0, 0x0F, 0x55, 0xAA, 0x12, 0x34]), "big")
+    bit_samples = [
+        bytes([0xA5, 0x3C, 0xF0, 0x0F, 0x55, 0xAA, 0x12, 0x34]),
+        bytes([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]),
+        bytes([0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80]),
+    ]
+    seen_pairs = set()
     for bp in contract["bit_reader_probes"]:
-        n = bp["n"]
-        exp_lp0 = 0 if n == 0 else (lsb_w & (0xFFFFFFFF if n == 32 else ((1 << n) - 1)))
-        exp_lbuf = lsb_w if n == 0 else ((lsb_w >> n) & MASK64)
-        exp_lp1 = exp_lbuf & 0xFFFFFFFF
-        exp_mp0 = 0 if n == 0 else ((msb_w >> (64 - n)) & 0xFFFFFFFF)
-        exp_mbuf = msb_w if n == 0 else ((msb_w << n) & MASK64)
-        exp_mp1 = (exp_mbuf >> 32) & 0xFFFFFFFF
-        assert (bp["lsb_p0"], bp["lsb_cnt"], bp["lsb_p1"]) == (exp_lp0, 64 - n, exp_lp1), f"LSB bit_reader drift on {bp}"
-        assert (bp["msb_p0"], bp["msb_cnt"], bp["msb_p1"]) == (exp_mp0, 64 - n, exp_mp1), f"MSB bit_reader drift on {bp}"
+        si, n1, n2 = bp["s"], bp["n1"], bp["n2"]
+        seen_pairs.add((si, n1))
+        lsb_w = int.from_bytes(bit_samples[si], "little")
+        msb_w = int.from_bytes(bit_samples[si], "big")
+        exp_lp0 = 0 if n1 == 0 else (lsb_w & (0xFFFFFFFF if n1 == 32 else ((1 << n1) - 1)))
+        exp_lb1 = lsb_w if n1 == 0 else ((lsb_w >> n1) & MASK64)
+        exp_lp1 = 0 if n2 == 0 else (exp_lb1 & (0xFFFFFFFF if n2 == 32 else ((1 << n2) - 1)))
+        exp_lb2 = exp_lb1 if n2 == 0 else ((exp_lb1 >> n2) & MASK64)
+        exp_lrem = exp_lb2 & 0xFFFFFFFF
+
+        exp_mp0 = 0 if n1 == 0 else ((msb_w >> (64 - n1)) & 0xFFFFFFFF)
+        exp_mb1 = msb_w if n1 == 0 else ((msb_w << n1) & MASK64)
+        exp_mp1 = 0 if n2 == 0 else ((exp_mb1 >> (64 - n2)) & 0xFFFFFFFF)
+        exp_mb2 = exp_mb1 if n2 == 0 else ((exp_mb1 << n2) & MASK64)
+        exp_mrem = (exp_mb2 >> 32) & 0xFFFFFFFF
+
+        assert (bp["lsb_p0"], bp["lsb_cnt1"], bp["lsb_p1"], bp["lsb_cnt2"], bp["lsb_rem"]) == (
+            exp_lp0, 64 - n1, exp_lp1, 64 - n1 - n2, exp_lrem
+        ), f"LSB bit_reader drift on {bp}"
+        assert (bp["msb_p0"], bp["msb_cnt1"], bp["msb_p1"], bp["msb_cnt2"], bp["msb_rem"]) == (
+            exp_mp0, 64 - n1, exp_mp1, 64 - n1 - n2, exp_mrem
+        ), f"MSB bit_reader drift on {bp}"
+    assert len(seen_pairs) == 3 * 33, f"expected all 3x33 (0..32) bit_reader probes, got {len(seen_pairs)}"
 
 
 def prove_unsat(name: str, build_negation: Callable[[Solver], None]) -> float:
