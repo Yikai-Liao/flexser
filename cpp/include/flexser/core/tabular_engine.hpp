@@ -110,6 +110,8 @@ struct TabularDialect {
         } else return fsink.on_string(tok, err);
     }
 
+    struct HdrSpan { uint32_t off; uint32_t len; size_t src_off; bool arena; };
+
     template <typename Sink>
     [[nodiscard]] static bool parse_root(
         std::string_view raw_input, Sink& sink, Error& err, TabularParseOptions opts = {Spec::kDefaultDelim, true, true}) {
@@ -185,7 +187,6 @@ struct TabularDialect {
                 }
             }
 
-            struct HdrSpan { uint32_t off; uint32_t len; size_t src_off; bool arena; };
             StringArena hdr_arena;
             std::vector<HdrSpan> hspans;
             if (p < end && !scan_row_cells(p, end, base, bom, opts.delimiter, scratch,
@@ -200,7 +201,8 @@ struct TabularDialect {
                     }, ae)) return false;
             std::vector<dsl::StringToken> headers;
             headers.reserve(hspans.size());
-            for (const auto& hs : hspans) {
+            for (size_t hi = 0; hi < hspans.size(); ++hi) {
+                const HdrSpan& hs = hspans[hi];
                 headers.push_back({hs.arena ? hdr_arena.view(hs.off, hs.len) : std::string_view(base + hs.off, hs.len),
                                    hs.arena ? dsl::StringOrigin::ScratchUnescaped : dsl::StringOrigin::InputBorrowed, hs.src_off});
             }
