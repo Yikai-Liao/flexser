@@ -246,6 +246,16 @@ inline constexpr std::array<bool, 256> kDisallowedPlainFirstLut = []() consteval
         const uint64_t xc = w ^ kCol, xh = w ^ kHash, xd = w ^ kDel;
         uint64_t m = lt20 | ((xc - kOne) & ~xc & kHi) | ((xh - kOne) & ~xh & kHi) | ((xd - kOne) & ~xd & kHi);
         if (m == 0ULL) [[likely]] { hi_acc |= w; continue; }
+        size_t in_w = static_cast<size_t>(std::countr_zero(m) >> 3);
+        size_t hit = off + in_w;
+        if (s0[hit] == '\n') [[likely]] {
+            if (hit == 0u || s0[hit - 1u] == ' ' || s0[hit - 1u] == '\t') [[unlikely]] return false;
+            if (in_w > 0u) hi_acc |= (w << ((8u - in_w) * 8u));
+            if ((hi_acc & kHi) != 0ULL) saw_non_ascii = true;
+            out_len = static_cast<uint32_t>(hit);
+            p = s0 + hit;
+            return true;
+        }
         while (m != 0ULL) {
             const size_t in_w = static_cast<size_t>(std::countr_zero(m) >> 3);
             const size_t hit = off + in_w;

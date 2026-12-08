@@ -497,6 +497,26 @@ int main() {
         std::string bad_crc = png_wire;
         bad_crc[idat_tag + 5u] ^= 0x01;
         assert(!flexser::png::validate(bad_crc).has_value());
+
+        // Non-consecutive IDAT chunks (interleaved ancillary chunk) must be rejected per PNG spec
+        if (idat_len >= 2u) {
+            flexser::detail::ByteSink ncsink(png_wire.size() + 64u);
+            ncsink.put_sv(png_wire.substr(0, idat_tag - 4u));
+            auto put_chk = [&](const char t4[4], const uint8_t* d, size_t n) {
+                flexser::core::binary::put_be32(ncsink, static_cast<uint32_t>(n));
+                ncsink.put_raw(t4, 4u);
+                if (n > 0u) ncsink.put_raw(reinterpret_cast<const char*>(d), n);
+                uint32_t c = flexser::core::binary::crc32_ieee(reinterpret_cast<const uint8_t*>(t4), 4u, 0u);
+                if (n > 0u) c = flexser::core::binary::crc32_ieee(d, n, c);
+                flexser::core::binary::put_be32(ncsink, c);
+            };
+            put_chk("IDAT", ub + idat_tag + 4u, 1u);
+            const uint8_t txt[] = {'k', 0u, 'v'};
+            put_chk("tEXt", txt, sizeof(txt));
+            put_chk("IDAT", ub + idat_tag + 5u, idat_len - 1u);
+            ncsink.put_sv(png_wire.substr(idat_tag + 4u + idat_len + 4u));
+            assert(!flexser::png::validate(ncsink.to_string()).has_value());
+        }
     }
 
     // 24. FLAC Single-Engine Codec: 16-bit & 32-bit full-scale Mid-Side (T18), VorbisComment, zero-bloat DOM & CRC8/16/MD5 firewall

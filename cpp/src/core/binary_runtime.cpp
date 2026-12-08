@@ -896,6 +896,7 @@ constexpr uint8_t PNG_SIG[8] = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au,
 
     const uint8_t* p = base + 8u;
     bool saw_ihdr = false, saw_plte = false, saw_iend = false;
+    bool in_idat = false, after_idat = false;
     PngImage img{};
     std::vector<ChunkSlice> idats;
 
@@ -905,6 +906,10 @@ constexpr uint8_t PNG_SIG[8] = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au,
             return Error{ErrorCode::UnexpectedEof, static_cast<size_t>(p - base), "truncated PNG chunk header"};
         const uint32_t clen = load_be32(p);
         const uint32_t ctype = load_be32(p + 4u);
+        if (in_idat && ctype != make_fourcc('I', 'D', 'A', 'T')) {
+            in_idat = false;
+            after_idat = true;
+        }
         if (clen > 0x7FFFFFFFu || static_cast<size_t>(end - (p + 8u)) < static_cast<size_t>(clen) + 4u)
             return Error{ErrorCode::UnexpectedEof, static_cast<size_t>(p - base), "truncated PNG chunk payload"};
         const uint8_t* cdata = p + 8u;
@@ -930,11 +935,13 @@ constexpr uint8_t PNG_SIG[8] = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au,
             img.stride = static_cast<uint32_t>((row_bits + 7ULL) >> 3);
             saw_ihdr = true;
         } else if (ctype == make_fourcc('P', 'L', 'T', 'E')) {
-            if (saw_plte || clen == 0u || clen > 768u || (clen % 3u) != 0u)
+            if (saw_plte || !idats.empty() || clen == 0u || clen > 768u || (clen % 3u) != 0u)
                 return Error{ErrorCode::InvalidSyntax, static_cast<size_t>(p - base), "invalid PNG PLTE chunk"};
             saw_plte = true;
             if (out) img.palette.assign(cdata, cdata + clen);
         } else if (ctype == make_fourcc('t', 'R', 'N', 'S')) {
+            if (!idats.empty())
+                return Error{ErrorCode::InvalidSyntax, static_cast<size_t>(p - base), "PNG tRNS chunk after IDAT"};
             if (out) img.trns.assign(cdata, cdata + clen);
         } else if (ctype == make_fourcc('t', 'E', 'X', 't')) {
             if (out) {
@@ -947,6 +954,9 @@ constexpr uint8_t PNG_SIG[8] = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au,
                 }
             }
         } else if (ctype == make_fourcc('I', 'D', 'A', 'T')) {
+            if (after_idat)
+                return Error{ErrorCode::InvalidSyntax, static_cast<size_t>(p - base), "non-consecutive PNG IDAT chunks"};
+            in_idat = true;
             idats.push_back(ChunkSlice{cdata, clen});
         } else if (ctype == make_fourcc('I', 'E', 'N', 'D')) {
             if (clen != 0u) return Error{ErrorCode::InvalidSyntax, static_cast<size_t>(p - base), "non-empty PNG IEND"};
