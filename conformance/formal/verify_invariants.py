@@ -29,6 +29,7 @@ from z3 import (
     LShR,
     Not,
     Or,
+    SignExt,
     Solver,
     UGE,
     UGT,
@@ -156,6 +157,18 @@ def verify_cpp_model_anchor(contract: dict) -> None:
         n = mb["len"]
         expected = (n // 2) + 8
         assert mb["reserved"] == expected, f"max_markup_tape_nodes drift on {n}"
+
+    for zp in contract["rice_zigzag_probes"]:
+        v, u, rt = zp["v"], zp["u"], zp["rt"]
+        uv = v & 0xFFFFFFFF
+        exp_u = ((uv << 1) ^ (0 - (uv >> 31))) & 0xFFFFFFFF
+        assert u == exp_u and rt == v, f"rice_zigzag drift on {zp}"
+
+    for mp in contract["mid_side_probes"]:
+        l, r = mp["l"], mp["r"]
+        exp_m = (l + r) >> 1
+        exp_s = l - r
+        assert (mp["m"], mp["s"], mp["rl"], mp["rr"]) == (exp_m, exp_s, l, r), f"mid_side drift on {mp}"
 
 
 def prove_unsat(name: str, build_negation: Callable[[Solver], None]) -> float:
@@ -550,6 +563,75 @@ def run_all_proofs(contract: dict) -> list[tuple[str, float]]:
         s.add(carry_ok == has_two_dots)
 
     add_proof("T14_simd_numeric_tuple_carry_firewall", p_tuple_dot_firewall)
+
+    def p_bit_reservoir_shift(s: Solver) -> None:
+        cnt, n = Int("cnt"), Int("n")
+        s.add(cnt >= 0, cnt <= 64, n >= 0, n <= 32, n <= cnt)
+        lsb_peek_bad = And(n > 0, n < 32, Or(n < 0, n >= 64))
+        msb_peek_bad = And(n > 0, Or(64 - n < 0, 64 - n >= 64))
+        drop_bad = And(n > 0, n < 64, Or(n < 0, n >= 64))
+        next_cnt = cnt - n
+        s.add(Or(lsb_peek_bad, msb_peek_bad, drop_bad, next_cnt < 0, next_cnt > 64))
+
+    add_proof("T15_bit_reservoir_shift_safety", p_bit_reservoir_shift)
+
+    def p_smf_vlq_firewall(s: Solver) -> None:
+        assert c["MAX_SMF_VLQ_BYTES"] == 4
+        b0, b1, b2, b3 = [BitVec(f"vlq_b{i}", 8) for i in range(4)]
+        s.add((b0 & 0x80) != 0, (b1 & 0x80) != 0, (b2 & 0x80) != 0, (b3 & 0x80) == 0)
+        v64 = ((ZeroExt(56, b0 & 0x7F) << 21) | (ZeroExt(56, b1 & 0x7F) << 14) |
+               (ZeroExt(56, b2 & 0x7F) << 7)  | ZeroExt(56, b3 & 0x7F))
+        v32 = BitVecVal(0, 32)
+        for bx in (b0, b1, b2, b3):
+            v32 = (v32 << 7) | ZeroExt(24, bx & 0x7F)
+        s.add(Or(UGT(v64, BitVecVal(c["MAX_SMF_VLQ_VALUE"], 64)), ZeroExt(32, v32) != v64))
+
+    add_proof("T16_smf_vlq_4byte_overflow_firewall", p_smf_vlq_firewall)
+
+    def p_rice_zigzag_bijection(s: Solver) -> None:
+        v, u = BitVec("zz_v", 32), BitVec("zz_u", 32)
+        enc = lambda x: (x << 1) ^ (BitVecVal(0, 32) - LShR(x, 31))
+        dec = lambda y: LShR(y, 1) ^ (BitVecVal(0, 32) - (y & BitVecVal(1, 32)))
+        s.add(Or(dec(enc(v)) != v, enc(dec(u)) != u))
+
+    add_proof("T17_rice_zigzag_32bit_total_bijection", p_rice_zigzag_bijection)
+
+    def p_mid_side_33bit(s: Solver) -> None:
+        l32, r32 = BitVec("ms_l", 32), BitVec("ms_r", 32)
+        l64, r64 = SignExt(32, l32), SignExt(32, r32)
+        mid = (l64 + r64) >> 1
+        side = l64 - r64
+        m2 = (mid << 1) | (side & BitVecVal(1, 64))
+        rl64, rr64 = (m2 + side) >> 1, (m2 - side) >> 1
+        s.add(Or(rl64 != l64, rr64 != r64, Extract(31, 0, rl64) != l32, Extract(31, 0, rr64) != r32))
+
+    add_proof("T18_flac_mid_side_33bit_exact_bijection", p_mid_side_33bit)
+
+    def p_deflate_huff_bound(s: Solver) -> None:
+        p_bits = c["DEFLATE_PRIMARY_BITS"]
+        m_bits = c["DEFLATE_MAX_BITS"]
+        max_syms = c["DEFLATE_MAX_SYMS"]
+        cap = c["DEFLATE_MAX_HUFF_TABLE"]
+        k = m_bits - p_bits
+        cs = [Int(f"sub_c_{i}") for i in range(1, k + 1)]
+        for ci in cs:
+            s.add(ci >= 0)
+        s.add(sum(cs) <= (1 << p_bits))
+        s.add(sum((idx + 1) * cs[idx - 1] for idx in range(1, k + 1)) <= max_syms)
+        total_tbl = (1 << p_bits) + sum((1 << idx) * cs[idx - 1] for idx in range(1, k + 1))
+        s.add(total_tbl > cap)
+
+    add_proof("T19_deflate_2level_huffman_kraft_bound", p_deflate_huff_bound)
+
+    def p_chunk_bit_reader_firewall(s: Solver) -> None:
+        cur_ptr, cur_end, bit_cnt = Int("cur_ptr"), Int("cur_end"), Int("bit_cnt")
+        next_crc_hdr = cur_end
+        s.add(cur_ptr >= 0, cur_ptr <= cur_end, bit_cnt >= 0, bit_cnt <= 56)
+        fast_overread = And(cur_end - cur_ptr >= 8, bit_cnt == 0, cur_ptr + 8 > next_crc_hdr)
+        slow_overread = And(cur_ptr < cur_end, cur_ptr + 1 > next_crc_hdr)
+        s.add(Or(fast_overread, slow_overread))
+
+    add_proof("T20_virtual_chunk_bit_reader_slice_firewall", p_chunk_bit_reader_firewall)
 
     return results
 

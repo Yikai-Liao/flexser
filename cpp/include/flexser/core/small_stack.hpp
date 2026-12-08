@@ -48,6 +48,8 @@ public:
     [[nodiscard]] FLEXSER_AINLINE const T& back() const noexcept { return ptr_[size_ - 1]; }
     [[nodiscard]] FLEXSER_AINLINE T& operator[](size_t i) noexcept { return ptr_[i]; }
     [[nodiscard]] FLEXSER_AINLINE const T& operator[](size_t i) const noexcept { return ptr_[i]; }
+    [[nodiscard]] FLEXSER_AINLINE T* data() noexcept { return ptr_; }
+    [[nodiscard]] FLEXSER_AINLINE const T* data() const noexcept { return ptr_; }
     [[nodiscard]] FLEXSER_AINLINE size_t size() const noexcept { return size_; }
     [[nodiscard]] FLEXSER_AINLINE bool empty() const noexcept { return size_ == 0; }
 

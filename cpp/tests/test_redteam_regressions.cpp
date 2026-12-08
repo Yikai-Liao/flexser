@@ -15,6 +15,17 @@ struct WideConfig20 {
     bool operator==(const WideConfig20&) const = default;
 };
 
+struct TomlReopenB { int x = 0; };
+struct TomlReopenA { TomlReopenB b{}; int y = 0; };
+struct TomlReopenC { int z = 0; };
+struct TomlReopenRoot { TomlReopenA a{}; TomlReopenC c{}; };
+struct YamlMergeOv { int a = 0; int port = 0; std::string host{}; };
+struct YamlShadowVal { int v = 0; };
+struct YamlShadowDoc { YamlShadowVal first{}; YamlShadowVal second{}; };
+struct MidiSummaryView { uint16_t format = 0; uint16_t division = 0; };
+struct PngDimsView { uint32_t width = 0; uint32_t height = 0; uint8_t channels = 0; };
+struct CsvDefaultRow { int a = 0; int b = 42; };
+
 struct LongKeyRow {
     int id = 0;
     std::string very_long_reflected_field_name_exceeding_32b{};
@@ -353,6 +364,178 @@ int main() {
         assert(!flexser::from_json<SwarInt64Row>(R"({"a":12345678:2,"b":3})" + pad).has_value());
     }
 
-    std::cout << "ALL 20 RED-TEAM REGRESSION SUITES PASSED!\n";
+    // 21. Single-Engine Red-Team Invariants: TOML B1 reopen, YAML B2 merge precedence, B3 epoch shadowing, M2 >16 merges, M3 tabs
+    {
+        auto tr = flexser::from_toml<TomlReopenRoot>("[a.b]\nx = 7\n[c]\nz = 9\n[a]\ny = 11\n").value();
+        assert(tr.a.b.x == 7 && tr.c.z == 9 && tr.a.y == 11);
+        assert(!flexser::from_toml<TomlReopenRoot>("[a]\ny = 1\n[c]\nz = 2\n[a]\ny = 3\n").has_value());
+
+        const std::string y_b2 =
+            "defs: &d\n  a: 99\n  port: \"invalid_placeholder\"\n  host: db.internal\n"
+            "svc:\n  a: 1\n  <<: *d\n  port: 5432\n";
+        struct YamlB2Root { YamlMergeOv svc{}; };
+        auto yb2 = flexser::from_yaml<YamlB2Root>(y_b2).value();
+        assert(yb2.svc.a == 1 && yb2.svc.port == 5432 && yb2.svc.host == "db.internal");
+
+        const std::string y_b3 = "t1: &x\n  v: 10\nfirst: *x\nt2: &x\n  v: 20\nsecond: *x\n";
+        auto yb3 = flexser::from_yaml<YamlShadowDoc>(y_b3).value();
+        assert(yb3.first.v == 10 && yb3.second.v == 20);
+
+        std::string y_m2;
+        for (int i = 0; i < 20; ++i)
+            y_m2 += "m" + std::to_string(i) + ": &m" + std::to_string(i) + " { f" + std::to_string(i) + ": " + std::to_string(100 + i) + " }\n";
+        y_m2 += "merged:\n  <<: [";
+        for (int i = 0; i < 20; ++i) y_m2 += (i ? ", *m" : "*m") + std::to_string(i);
+        y_m2 += "]\n";
+        struct YamlM2Root { WideConfig20 merged{}; };
+        auto ym2 = flexser::from_yaml<YamlM2Root>(y_m2).value();
+        assert(ym2.merged.f0 == 100 && ym2.merged.f15 == 115 && ym2.merged.f19 == 119);
+        assert(!flexser::yaml::validate("a:\n\tb: 1\n").has_value());
+        assert(!flexser::yaml::validate("a:\n \tb: 1\n").has_value());
+        assert(!flexser::from_yaml<YamlShadowVal>("v: 1\nv: 2\n").has_value());
+        assert(!flexser::from_toml<TomlReopenRoot>("[a]\ny = 1\n[a]\ny = 2\n").has_value());
+
+        // >32-deep TOML/INI SectionPath serialization preserves every path segment
+        std::string deep_hdr = "[";
+        for (int i = 0; i < 36; ++i) {
+            if (i > 0) deep_hdr += '.';
+            deep_hdr += 's' + std::to_string(i);
+        }
+        deep_hdr += "]";
+        auto deep_doc = flexser::toml::parse(deep_hdr + "\nk = 7\n").value();
+        const std::string ini_deep = flexser::ini::write_string(deep_doc);
+        assert(ini_deep.find(deep_hdr) != std::string::npos);
+
+        // Short reused CSV row restores declared struct defaults (b = 42) rather than zero
+        std::vector<CsvDefaultRow> csv_rows{{99, 99}};
+        assert(flexser::csv::read_direct_into("a,b\n7\n", csv_rows).has_value());
+        assert(csv_rows.size() == 1u && csv_rows[0].a == 7 && csv_rows[0].b == 42);
+    }
+
+    // 22. SMF MIDI 1.0 Single-Engine Codec: Running-Status compression, Meta/SysEx, DOM & firewall
+    {
+        flexser::midi::MidiFile mf{};
+        mf.format = 1u; mf.num_tracks = 2u; mf.division = 480u;
+        flexser::midi::MidiTrack t0{}, t1{};
+        t0.events.push_back({0u, 0xFFu, 0x51u, 0u, {0x07u, 0xA1u, 0x20u}});
+        t0.events.push_back({0u, 0xF0u, 0u, 0u, {0x7Eu, 0x7Fu, 0x09u, 0x01u, 0xF7u}});
+        t0.events.push_back({0u, 0xFFu, 0x2Fu, 0u, {}});
+        t1.events.push_back({0u, 0xC0u, 40u, 0u, {}});
+        t1.events.push_back({0u, 0x90u, 60u, 100u, {}});
+        t1.events.push_back({120u, 0x90u, 64u, 96u, {}});
+        t1.events.push_back({240u, 0x80u, 60u, 0u, {}});
+        t1.events.push_back({0u, 0x80u, 64u, 0u, {}});
+        t1.events.push_back({0u, 0xFFu, 0x2Fu, 0u, {}});
+        mf.tracks = {t0, t1};
+
+        const std::string wire = flexser::to_midi(mf);
+        assert(flexser::detect_format(wire) == flexser::Format::Midi);
+        assert(flexser::midi::validate(wire).has_value());
+        auto rt = flexser::from_midi<flexser::midi::MidiFile>(wire).value();
+        assert(rt == mf);
+        auto sum = flexser::from_midi<MidiSummaryView>(wire).value();
+        assert(sum.format == 1u && sum.division == 480u);
+        auto mdoc = flexser::parse(wire).value();
+        assert(flexser::midi::write_bytes(mdoc) == wire);
+
+        // Reject data byte without running status & 5-byte VLQ overflow (T16)
+        std::string bad_rs("MThd\x00\x00\x00\x06\x00\x00\x00\x01\x01\xE0MTrk\x00\x00\x00\x04\x00\x3C\x64\x00", 26u);
+        assert(!flexser::midi::validate(bad_rs).has_value());
+        std::string bad_vlq("MThd\x00\x00\x00\x06\x00\x00\x00\x01\x01\xE0MTrk\x00\x00\x00\x06\x81\x81\x81\x81\x01\xFF", 28u);
+        assert(!flexser::midi::validate(bad_vlq).has_value());
+    }
+
+    // 23. PNG Single-Engine Codec: SIMD scanlines, B7 1-byte fragmented IDAT chunks, B8 zero-bloat DOM & CRC/Adler32 firewall
+    {
+        flexser::png::PngImage img{};
+        img.width = 24u; img.height = 16u; img.bit_depth = 8u; img.color_type = 6u;
+        img.interlace = 0u; img.channels = 4u; img.stride = 96u;
+        img.texts.push_back({"Software", "Flexser Universal Engine"});
+        img.pixels.resize(24u * 16u * 4u);
+        for (uint32_t y = 0; y < 16u; ++y) {
+            for (uint32_t x = 0; x < 24u; ++x) {
+                const size_t o = (y * 24u + x) * 4u;
+                img.pixels[o + 0] = static_cast<uint8_t>(x * 10u + y);
+                img.pixels[o + 1] = static_cast<uint8_t>(y * 15u);
+                img.pixels[o + 2] = static_cast<uint8_t>((x ^ y) * 9u);
+                img.pixels[o + 3] = 255u;
+            }
+        }
+        const std::string png_wire = flexser::to_png(img);
+        assert(flexser::detect_format(png_wire) == flexser::Format::Png);
+        assert(flexser::png::validate(png_wire).has_value());
+        auto rt_png = flexser::from_png<flexser::png::PngImage>(png_wire).value();
+        assert(rt_png == img);
+        auto dims = flexser::from_png<PngDimsView>(png_wire).value();
+        assert(dims.width == 24u && dims.height == 16u && dims.channels == 4u);
+        auto pdoc = flexser::parse(png_wire).value();
+        assert(pdoc.root()["pixels"].kind() == flexser::NodeKind::Bytes);
+        assert(pdoc.node_count() < 32u);
+
+        // B7 adversarial test: split IDAT payload into 1-byte IDAT chunks separated by 12B [CRC32|len|4CC] boundaries!
+        const size_t idat_tag = png_wire.find("IDAT");
+        assert(idat_tag != std::string::npos && idat_tag >= 4u);
+        const auto* ub = reinterpret_cast<const uint8_t*>(png_wire.data());
+        const uint32_t idat_len = flexser::core::binary::load_be32(ub + idat_tag - 4u);
+        std::string frag_png(png_wire.substr(0, idat_tag - 4u));
+        flexser::detail::ByteSink fsink(frag_png.size() + idat_len * 13u + 32u);
+        fsink.put_sv(frag_png);
+        for (uint32_t i = 0; i < idat_len; ++i) {
+            flexser::core::binary::put_be32(fsink, 1u);
+            fsink.put_raw("IDAT", 4u);
+            const uint8_t one = ub[idat_tag + 4u + i];
+            fsink.put_char(static_cast<char>(one));
+            uint32_t c = flexser::core::binary::crc32_ieee(reinterpret_cast<const uint8_t*>("IDAT"), 4u, 0u);
+            c = flexser::core::binary::crc32_ieee(&one, 1u, c);
+            flexser::core::binary::put_be32(fsink, c);
+        }
+        fsink.put_sv(png_wire.substr(idat_tag + 4u + idat_len + 4u));
+        const std::string frag_wire = fsink.to_string();
+        auto rt_frag = flexser::from_png<flexser::png::PngImage>(frag_wire).value();
+        assert(rt_frag.pixels == img.pixels);
+
+        std::string bad_crc = png_wire;
+        bad_crc[idat_tag + 5u] ^= 0x01;
+        assert(!flexser::png::validate(bad_crc).has_value());
+    }
+
+    // 24. FLAC Single-Engine Codec: 16-bit & 32-bit full-scale Mid-Side (T18), VorbisComment, zero-bloat DOM & CRC8/16/MD5 firewall
+    {
+        flexser::flac::FlacAudio fa{};
+        fa.min_block_size = 256u; fa.max_block_size = 256u;
+        fa.sample_rate = 48000u; fa.channels = 2u; fa.bits_per_sample = 32u;
+        fa.vendor = "Flexser 1.0";
+        fa.comments = {"TITLE=Universal Engine", "ENCODER=Flexser"};
+        std::vector<int32_t> pcm(512u * 2u);
+        pcm[0] = 2147483646;  pcm[1] = 2147483644;  // T18: L + R > INT32_MAX (requires 33-bit Mid-Side!)
+        pcm[2] = -2147483646; pcm[3] = -2147483640;
+        pcm[4] = 2147483645;  pcm[5] = -2147483645; // T18: L - R > INT32_MAX (33-bit Side subframe!)
+        for (size_t i = 3; i < 512u; ++i) {
+            const int32_t base_v = static_cast<int32_t>((i * 4096u) - 1048576);
+            pcm[i * 2u + 0] = base_v + static_cast<int32_t>(i & 15u);
+            pcm[i * 2u + 1] = base_v - static_cast<int32_t>((i * 3u) & 15u);
+        }
+        fa.set_samples_i32(pcm);
+
+        const std::string flac_wire = flexser::to_flac(fa);
+        assert(flexser::detect_format(flac_wire) == flexser::Format::Flac);
+        assert(flexser::flac::validate(flac_wire).has_value());
+        auto rt_flac = flexser::from_flac<flexser::flac::FlacAudio>(flac_wire).value();
+        assert(rt_flac.sample_rate == 48000u && rt_flac.channels == 2u && rt_flac.bits_per_sample == 32u);
+        assert(rt_flac.vendor == "Flexser 1.0" && rt_flac.comments.size() == 2u);
+        assert(rt_flac.pcm_s32le == fa.pcm_s32le);
+        auto fdoc = flexser::parse(flac_wire).value();
+        assert(fdoc.root()["pcm_s32le"].kind() == flexser::NodeKind::Bytes);
+        assert(fdoc.node_count() < 32u);
+
+        std::string bad_md5 = flac_wire;
+        bad_md5[26] ^= 0xFF;
+        assert(!flexser::flac::validate(bad_md5).has_value());
+        std::string bad_crc16 = flac_wire;
+        bad_crc16.back() ^= 0x01;
+        assert(!flexser::flac::validate(bad_crc16).has_value());
+    }
+
+    std::cout << "ALL 24 RED-TEAM REGRESSION SUITES PASSED!\n";
     return 0;
 }

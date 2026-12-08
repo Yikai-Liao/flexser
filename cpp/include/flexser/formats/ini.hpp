@@ -2,7 +2,7 @@
 #pragma once
 
 #include "../core/facade.hpp"
-#include "../core/line_engine.hpp"
+#include "../core/section_engine.hpp"
 
 namespace flexser::ini {
 

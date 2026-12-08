@@ -463,6 +463,7 @@ private:
         }
     };
 
+public:
     template <typename SeqT, bool Reuse>
     struct SeqScope {
         using elem_type = typename SeqT::value_type;

@@ -36,7 +36,13 @@ void emit_formal_contract(std::ostream& os) {
        << "    \"TAPE_MAX_FAST_KEY\": " << flexser::TapeNode::kMaxFastKey << ",\n"
        << "    \"TAPE_MAX_FAST_VAL\": " << flexser::TapeNode::kMaxFastVal << ",\n"
        << "    \"TAPE_KEY_SENTINEL\": " << flexser::TapeNode::kKeySentinel << ",\n"
-       << "    \"TAPE_VAL_SENTINEL\": " << flexser::TapeNode::kValSentinel << "\n"
+       << "    \"TAPE_VAL_SENTINEL\": " << flexser::TapeNode::kValSentinel << ",\n"
+       << "    \"MAX_SMF_VLQ_BYTES\": " << flexser::core::binary::MAX_SMF_VLQ_BYTES << ",\n"
+       << "    \"MAX_SMF_VLQ_VALUE\": " << flexser::core::binary::MAX_SMF_VLQ_VALUE << ",\n"
+       << "    \"DEFLATE_PRIMARY_BITS\": " << flexser::core::binary::DEFLATE_PRIMARY_BITS << ",\n"
+       << "    \"DEFLATE_MAX_BITS\": " << flexser::core::binary::DEFLATE_MAX_BITS << ",\n"
+       << "    \"DEFLATE_MAX_SYMS\": " << flexser::core::binary::DEFLATE_MAX_SYMS << ",\n"
+       << "    \"DEFLATE_MAX_HUFF_TABLE\": " << flexser::core::binary::DEFLATE_MAX_HUFF_TABLE << "\n"
        << "  },\n";
 
     static constexpr uint64_t kSampleWords[] = {
@@ -157,6 +163,34 @@ void emit_formal_contract(std::ostream& os) {
         os << "    {\"len\": " << len
            << ", \"reserved\": " << flexser::core::markup::max_markup_tape_nodes(len) << "}"
            << (i + 1u < std::size(kTapeBounds) ? "," : "") << "\n";
+    }
+    os << "  ],\n";
+
+    namespace cb = flexser::core::binary;
+    static constexpr int32_t kZigSamples[] = {0, -1, 1, -2, 2, -2147483647 - 1, 2147483647};
+    os << "  \"rice_zigzag_probes\": [\n";
+    for (size_t i = 0; i < std::size(kZigSamples); ++i) {
+        const int32_t v = kZigSamples[i];
+        const uint32_t u = cb::encode_rice_zigzag(v);
+        const int32_t rt = cb::decode_rice_zigzag(u);
+        os << "    {\"v\": " << v << ", \"u\": " << u << ", \"rt\": " << rt << "}"
+           << (i + 1u < std::size(kZigSamples) ? "," : "") << "\n";
+    }
+    os << "  ],\n";
+
+    static constexpr struct { int32_t l; int32_t r; } kMsSamples[] = {
+        {0, 0}, {2147483647, 2147483647}, {-2147483647 - 1, -2147483647 - 1},
+        {2147483647, -2147483647 - 1}, {-123456789, 987654321}
+    };
+    os << "  \"mid_side_probes\": [\n";
+    for (size_t i = 0; i < std::size(kMsSamples); ++i) {
+        int64_t m = 0, s = 0;
+        int32_t rl = 0, rr = 0;
+        cb::encode_mid_side_i64(kMsSamples[i].l, kMsSamples[i].r, m, s);
+        cb::decode_mid_side_i64(m, s, rl, rr);
+        os << "    {\"l\": " << kMsSamples[i].l << ", \"r\": " << kMsSamples[i].r
+           << ", \"m\": " << m << ", \"s\": " << s << ", \"rl\": " << rl << ", \"rr\": " << rr << "}"
+           << (i + 1u < std::size(kMsSamples) ? "," : "") << "\n";
     }
     os << "  ]\n}\n";
 }

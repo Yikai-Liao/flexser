@@ -160,23 +160,28 @@ void encode_toml_val(ByteSink& sink, const T& raw_v) {
 }
 
 struct SectionPath {
-    std::array<std::string_view, 32> segs{};
+    const SectionPath* parent = nullptr;
+    std::string_view seg{};
     size_t depth = 0;
 
-    [[nodiscard]] SectionPath child(std::string_view k) const noexcept {
-        SectionPath next = *this;
-        if (next.depth < next.segs.size()) next.segs[next.depth++] = k;
-        return next;
+    [[nodiscard]] constexpr SectionPath child(std::string_view k) const noexcept {
+        return SectionPath{this, k, depth + 1u};
+    }
+
+    template <auto PutSegFn>
+    void put_segments(ByteSink& sink) const {
+        if (parent && parent->depth > 0u) {
+            parent->template put_segments<PutSegFn>(sink);
+            sink.put_char('.');
+        }
+        if (depth > 0u) PutSegFn(sink, seg);
     }
 
     template <auto PutSegFn>
     void put_header(ByteSink& sink, std::string_view open = "[", std::string_view close = "]\n") const {
         if (sink.size() > 0u) sink.put_char('\n');
         sink.put_sv(open);
-        for (size_t i = 0; i < depth; ++i) {
-            if (i > 0u) sink.put_char('.');
-            PutSegFn(sink, segs[i]);
-        }
+        put_segments<PutSegFn>(sink);
         sink.put_sv(close);
     }
 };
@@ -719,41 +724,6 @@ struct StanzaKvEmitter {
                 write_reflected_stanza(sink, item);
             }
         }
-    }
-};
-
-struct IniSectionDialect {
-    static constexpr Format kFormat = Format::Ini;
-
-    [[nodiscard]] static Result<void> parse_dom_compiled(
-        Document& doc, std::string_view raw_input, bool validate_utf8 = true) {
-        return line_detail::parse_ini_dom_compiled(doc, raw_input, validate_utf8);
-    }
-
-    template <typename Fn>
-    [[nodiscard]] static Result<void> with_staging(std::string_view sv, bool validate_utf8, Fn&& fn) {
-        Error sz{};
-        if (!TapeBuilder::check_input_size(sv.size(), sz)) return sz;
-        const size_t bom = flexser::detail::strip_utf8_bom(sv);
-        StringArena sa;
-        auto& scratch = CoreStagingTree::tls_scratch();
-        CoreStagingTree tree(sv, sa, scratch, NodeKind::Object);
-        auto r = line_detail::build_ini_staging_tree(sv, bom, tree, validate_utf8);
-        if (r) r = fn(tree, bom);
-        scratch.trim_if_huge();
-        return r;
-    }
-
-    [[nodiscard]] static Result<void> validate_compiled(std::string_view raw_input, bool validate_utf8 = true) {
-        return with_staging(raw_input, validate_utf8, [](CoreStagingTree&, size_t) -> Result<void> { return {}; });
-    }
-
-    template <typename T>
-    [[nodiscard]] static Result<void> read_direct_compiled(
-        std::string_view raw_input, T& out, bool forbid_views, bool validate_utf8 = true) {
-        return with_staging(raw_input, validate_utf8, [&](CoreStagingTree& tree, size_t bom) {
-            return decode_staging_tree(tree, out, bom, forbid_views);
-        });
     }
 };
 

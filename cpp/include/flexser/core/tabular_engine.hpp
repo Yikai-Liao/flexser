@@ -20,6 +20,13 @@ struct TabularParseOptions {
     bool validate_utf8 = true;
 };
 
+template <typename T>
+inline constexpr bool IS_REFLECTABLE_STRUCT_SEQ_SCOPE = false;
+
+template <typename T>
+    requires requires { typename T::elem_type; T::kIsReflectableStructSeqScope; }
+inline constexpr bool IS_REFLECTABLE_STRUCT_SEQ_SCOPE<T> = T::kIsReflectableStructSeqScope;
+
 template <typename Spec>
 struct TabularDialect {
     static constexpr Format kFormat = Spec::kFormat;
@@ -134,15 +141,13 @@ struct TabularDialect {
             }
 
             using ArrScopeT = std::remove_cvref_t<decltype(arr)>;
-            if constexpr (requires { typename ArrScopeT::elem_type; arr.seq; } &&
-                          ArrScopeT::kIsReflectableStructSeqScope) {
+            if constexpr (IS_REFLECTABLE_STRUCT_SEQ_SCOPE<ArrScopeT>) {
                 using RowT = typename ArrScopeT::elem_type;
                 using KeyMap = reflect::CompileTimeKeyMap<RowT>;
                 constexpr size_t kN = reflect::field_count_v<RowT>;
                 if constexpr (kN <= 64u) {
                     int16_t col_map[128]{};
                     size_t mapped_cols = 0;
-                    uint64_t hdr_mask = 0ULL;
                     bool overflow_cols = false;
                     const char* const hdr_start = p;
                     if (p < end && !scan_row_cells(p, end, base, bom, opts.delimiter, scratch,
@@ -150,15 +155,12 @@ struct TabularDialect {
                                 const int fidx = KeyMap::lookup(htok.bytes, false);
                                 if (col < 128u) { col_map[col] = static_cast<int16_t>(fidx); mapped_cols = col + 1u; }
                                 else if (fidx >= 0) overflow_cols = true;
-                                if (fidx >= 0) hdr_mask |= (1ULL << fidx);
                                 return true;
                             }, ae)) return false;
                     if (!overflow_cols) [[likely]] {
-                        constexpr uint64_t kFullMask = kN == 64u ? ~0ULL : ((1ULL << kN) - 1ULL);
                         while (p < end) {
                             const bool reusing = (arr.idx < arr.seq.size());
                             RowT& row_obj = reusing ? arr.seq[arr.idx] : arr.seq.emplace_back();
-                            if (reusing && hdr_mask != kFullMask) row_obj = RowT{};
                             uint64_t row_seen = 0ULL;
                             if (!scan_row_cells(p, end, base, bom, opts.delimiter, scratch,
                                     [&](size_t col, const dsl::StringToken& ctok, Error& ce) {
@@ -170,10 +172,10 @@ struct TabularDialect {
                                             return dispatch_cell(fs, ctok, ce);
                                         });
                                     }, ae)) return false;
-                            if (reusing && row_seen != hdr_mask) [[unlikely]] {
-                                reflect::for_each_field(row_obj, [&](std::string_view, auto& f, auto ic) {
-                                    if ((row_seen & (1ULL << ic.value)) == 0ULL) serde::detail::unwrap_all(f) = {};
-                                });
+                            if (reusing) {
+                                typename dialect::DirectSink<RowT>::template StructScope<RowT, false> rscope{
+                                    row_obj, arr.forbid_views, row_seen};
+                                rscope.finalize_omitted_fields();
                             }
                             ++arr.idx;
                         }

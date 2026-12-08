@@ -28,40 +28,22 @@ using CompiledXPath  = core::xpath::CompiledXPath;
 using core::xpath::xpath;
 using core::xpath::xpath_count;
 
-namespace detail {
-[[nodiscard]] Result<void> parse_xml_into(Document& doc, std::string_view input, ParseOptions opts);
-} // namespace detail
-
 struct XmlDialect {
     static constexpr Format kFormat = Format::Xml;
 
     [[nodiscard]] static Result<void> parse_dom_compiled(
         Document& doc, std::string_view input, ParseOptions opts = {}) {
-        return detail::parse_xml_into(doc, input, opts);
+        return core::markup::detail::parse_markup_dom_hwy(doc, input, opts, Format::Xml);
     }
 
     [[nodiscard]] static Result<void> validate_compiled(std::string_view input, ParseOptions opts = {}) {
-        thread_local Document tls_doc;
-        auto r = detail::parse_xml_into(tls_doc, input, opts);
-        tls_doc.trim_scratch_if_huge();
-        return r;
+        return core::markup::detail::validate_markup_hwy(input, opts, Format::Xml);
     }
 
     template <typename T>
     [[nodiscard]] static Result<void> read_direct_compiled(
         std::string_view raw_input, T& out, bool forbid_views, ParseOptions opts = {}) {
-        thread_local Document tls_doc;
-        auto r = detail::parse_xml_into(tls_doc, raw_input, opts);
-        if (!r) {
-            tls_doc.trim_scratch_if_huge();
-            return r;
-        }
-        std::string_view sv = raw_input;
-        (void)flexser::detail::strip_utf8_bom(sv);
-        serde::detail::ViewLifetime life{(forbid_views || tls_doc.owns_input()) ? std::string_view{} : sv};
-        auto res = serde::detail::decode_node(tls_doc.root(), out, life);
-        tls_doc.trim_scratch_if_huge();
-        return res;
+        return core::markup::read_markup_direct(raw_input, out, forbid_views, opts, Format::Xml);
     }
 };
 

@@ -117,20 +117,202 @@ namespace detail {
 
 struct LexedMarkup;
 
-using PrologueFallbackFn = Result<void> (*)(
-    Document& doc, std::string_view raw_input, const ParseOptions& opts,
-    bool (*valid_name_fn)(std::string_view) noexcept,
-    Result<void> (*char_check_fn)(std::string_view, const ParseOptions&));
-
 [[nodiscard]] Result<void> parse_markup_dom_hwy(
-    Document& doc, std::string_view raw_input, const ParseOptions& opts, Format fmt, PrologueFallbackFn fallback_fn);
+    Document& doc, std::string_view raw_input, const ParseOptions& opts, Format fmt);
+[[nodiscard]] Result<void> validate_markup_hwy(
+    std::string_view raw_input, const ParseOptions& opts, Format fmt);
 [[nodiscard]] size_t find_complete_markup_prefix(std::string_view sv) noexcept;
 void put_markup_escaped(flexser::detail::ByteSink& sink, std::string_view s, bool escape_quotes);
 [[nodiscard]] std::string write_markup_dom_string(const Document& doc, WriteOptions opts);
 void write_markup_dom_into(const Document& doc, std::string& out, WriteOptions opts);
 [[nodiscard]] bool validate_xml_decl(std::string_view decl_inner, bool& out_standalone_yes) noexcept;
 
+struct DirectElemToken {
+    std::string_view name{};
+    AttributeRange attrs{};
+    size_t offset = 0;
+    bool self_closing = false;
+    bool attrs_in_arena = false;
+    bool has_attrs = false;
+};
+
+struct DirectChildStep {
+    enum class Kind : uint8_t { EndElem = 0, ChildElem = 1, Text = 2, Error = 3 };
+    Kind kind = Kind::EndElem;
+    DirectElemToken elem{};
+    std::string_view text{};
+    size_t offset = 0;
+    bool text_in_arena = false;
+};
+
+class DirectMarkupStream {
+public:
+    DirectMarkupStream() = default;
+
+    [[nodiscard]] bool open_root(
+        std::string_view raw_input, const ParseOptions& opts,
+        DirectElemToken& out_root, bool& out_needs_dtd_fallback, Error& err);
+    [[nodiscard]] DirectChildStep next_child(std::string_view open_elem_name);
+    [[nodiscard]] const DirectChildStep& peek_child(std::string_view open_elem_name);
+    [[nodiscard]] bool skip_open_element(const DirectElemToken& elem, Error& err);
+    [[nodiscard]] bool finish_after_root(Error& err);
+    [[nodiscard]] const Error& error() const noexcept { return err_; }
+    [[nodiscard]] std::string_view stripped_view() const noexcept { return std::string_view(buf_, len_); }
+
+private:
+    const char* buf_ = nullptr;
+    size_t len_ = 0;
+    size_t bom_off_ = 0;
+    size_t pos_ = 0;
+    uint32_t depth_ = 0;
+    ParseOptions opts_{};
+    StringArena arena_{};
+    bool has_peek_ = false;
+    DirectChildStep peek_{};
+    Error err_{ErrorCode::Ok, 0, {}};
+};
+
+class DirectMarkupCursor {
+public:
+    static constexpr bool kHasAttributes = true;
+    static constexpr bool kPluralizeTags = true;
+
+    DirectMarkupCursor(DirectMarkupStream& stream, const DirectElemToken& elem) noexcept
+        : stream_(stream), elem_(elem), consumed_(elem.self_closing) {}
+
+    [[nodiscard]] FLEXSER_AINLINE size_t offset() const noexcept { return elem_.offset; }
+    [[nodiscard]] constexpr bool is_null() const noexcept { return false; }
+    constexpr void consume_null() noexcept {}
+    [[nodiscard]] constexpr bool strict_types() const noexcept { return false; }
+    [[nodiscard]] constexpr bool allow_singular_tags() const noexcept { return true; }
+
+    [[nodiscard]] bool ensure_closed(Error& err) {
+        if (consumed_) return true;
+        consumed_ = true;
+        return stream_.skip_open_element(elem_, err);
+    }
+
+    [[nodiscard]] bool skip(Error& err) { return ensure_closed(err); }
+    [[nodiscard]] constexpr bool check_sequence(Error&) const noexcept { return true; }
+    [[nodiscard]] constexpr bool check_mapping(Error&) const noexcept { return true; }
+
+    template <typename Fn>
+    [[nodiscard]] bool for_each_attribute(Error&, Fn&& fn) {
+        if (!elem_.has_attrs) return true;
+        for (Attribute a : elem_.attrs) {
+            if (!fn(a.name(), a.value(), elem_.attrs_in_arena, elem_.offset)) return false;
+        }
+        return true;
+    }
+
+    template <typename Fn>
+    [[nodiscard]] bool for_each_element(Error& err, Fn&& fn) {
+        if (consumed_) return true;
+        consumed_ = true;
+        for (;;) {
+            const DirectChildStep step = stream_.next_child(elem_.name);
+            if (step.kind == DirectChildStep::Kind::EndElem) return true;
+            if (step.kind == DirectChildStep::Kind::Error) { err = stream_.error(); return false; }
+            if (step.kind == DirectChildStep::Kind::Text) continue;
+            DirectMarkupCursor sub(stream_, step.elem);
+            if (!fn(sub) || !sub.ensure_closed(err)) return false;
+        }
+    }
+
+    template <typename MemberFn, typename TextFn>
+    [[nodiscard]] bool for_each_member(Error& err, MemberFn&& on_member, TextFn&& on_text) {
+        if (consumed_) return true;
+        consumed_ = true;
+        for (;;) {
+            const DirectChildStep step = stream_.next_child(elem_.name);
+            if (step.kind == DirectChildStep::Kind::EndElem) return true;
+            if (step.kind == DirectChildStep::Kind::Error) { err = stream_.error(); return false; }
+            if (step.kind == DirectChildStep::Kind::Text) {
+                if (!on_text(step.text, step.text_in_arena, step.offset)) return false;
+                continue;
+            }
+            DirectMarkupCursor sub(stream_, step.elem);
+            if (!on_member(step.elem.name, false, step.elem.offset, sub) || !sub.ensure_closed(err)) return false;
+        }
+    }
+
+    template <typename ItemFn>
+    [[nodiscard]] bool read_plural_or_single(std::string_view wire_name, Error& err, ItemFn&& on_item) {
+        const std::string_view sing = reflect::singularize_plural(wire_name);
+        if (flexser::detail::fast_eq(elem_.name, wire_name) && sing != wire_name) {
+            if (elem_.self_closing) {
+                return !elem_.has_attrs ? true : on_item(*this);
+            }
+            const DirectChildStep& pk = stream_.peek_child(elem_.name);
+            if (pk.kind == DirectChildStep::Kind::Error) { err = stream_.error(); return false; }
+            if (pk.kind == DirectChildStep::Kind::EndElem && !elem_.has_attrs) {
+                (void)stream_.next_child(elem_.name);
+                consumed_ = true;
+                return true;
+            }
+            if (pk.kind == DirectChildStep::Kind::ChildElem && flexser::detail::fast_eq(pk.elem.name, sing)) {
+                return for_each_element(err, on_item);
+            }
+        }
+        return on_item(*this) && ensure_closed(err);
+    }
+
+    [[nodiscard]] bool read_scalar(
+        NodeKind& kind, std::string_view& sv, bool& temp_buf, size_t& out_off, Error& err) {
+        kind = NodeKind::Element;
+        sv = {};
+        temp_buf = false;
+        out_off = elem_.offset;
+        if (consumed_) return true;
+        consumed_ = true;
+        bool found_text = false;
+        for (;;) {
+            const DirectChildStep step = stream_.next_child(elem_.name);
+            if (step.kind == DirectChildStep::Kind::EndElem) return true;
+            if (step.kind == DirectChildStep::Kind::Error) { err = stream_.error(); return false; }
+            if (step.kind == DirectChildStep::Kind::Text) {
+                if (!found_text) {
+                    found_text = true;
+                    sv = step.text;
+                    temp_buf = step.text_in_arena;
+                }
+            } else if (!stream_.skip_open_element(step.elem, err)) {
+                return false;
+            }
+        }
+    }
+
+private:
+    DirectMarkupStream& stream_;
+    DirectElemToken elem_{};
+    bool consumed_ = false;
+};
+
 } // namespace detail
+
+template <typename T>
+[[nodiscard]] Result<void> read_markup_direct(
+    std::string_view raw_input, T& out, bool forbid_views, const ParseOptions& opts, Format fmt = Format::Xml) {
+    detail::DirectMarkupStream stream;
+    detail::DirectElemToken root{};
+    bool needs_dtd = false;
+    Error err{};
+    if (!stream.open_root(raw_input, opts, root, needs_dtd, err)) {
+        if (!needs_dtd) return err;
+        Document dtd_doc;
+        if (auto r = detail::parse_markup_dom_hwy(dtd_doc, raw_input, opts, fmt); !r) return r.error();
+        std::string_view sv = raw_input;
+        (void)flexser::detail::strip_utf8_bom(sv);
+        serde::detail::ViewLifetime life{(forbid_views || dtd_doc.owns_input()) ? std::string_view{} : sv};
+        return serde::detail::decode_node(dtd_doc.root(), out, life);
+    }
+    serde::detail::ViewLifetime life{forbid_views ? std::string_view{} : stream.stripped_view()};
+    detail::DirectMarkupCursor cur(stream, root);
+    if (!serde::detail::decode_cursor(cur, out, life, err) || !cur.ensure_closed(err) || !stream.finish_after_root(err)) {
+        return err;
+    }
+    return {};
+}
 
 class StreamReader;
 

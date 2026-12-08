@@ -4,10 +4,15 @@
 #include <flexser/core/markup_engine.hpp>
 #include <flexser/core/escape.hpp>
 #include <flexser/core/utf8_dfa.hpp>
+#include <stria/stria.hpp>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace flexser::core::markup {
 namespace detail {
@@ -937,9 +942,11 @@ struct OpenElemFrame {
     uint64_t name_w0  = 0;
 };
 
+[[nodiscard]] Result<void> parse_xml_dtd_integrated(
+    Document& doc, std::string_view raw_input, const ParseOptions& opts);
+
 [[nodiscard]] HWY_ATTR Result<void> parse_markup_dom_hwy_impl(
-    Document& doc, std::string_view raw_input, const ParseOptions& opts,
-    Format fmt, PrologueFallbackFn fallback_fn) {
+    Document& doc, std::string_view raw_input, const ParseOptions& opts, Format fmt) {
     Error size_err{};
     if (!TapeBuilder::check_input_size(raw_input.size(), size_err)) return size_err;
 
@@ -949,7 +956,7 @@ struct OpenElemFrame {
         if ((b0 == 0xFFu && b1 == 0xFEu) || (b0 == 0xFEu && b1 == 0xFFu) ||
             (b0 == 0x3Cu && b1 == 0x00u) || (b0 == 0x00u && b1 == 0x3Cu) ||
             (b0 == 0x00u && b1 == 0x00u)) [[unlikely]] {
-            if (fallback_fn) return fallback_fn(doc, raw_input, opts, &valid_xml_name, &check_xml_characters);
+            if (fmt == Format::Xml) return parse_xml_dtd_integrated(doc, raw_input, opts);
             return Error{ErrorCode::InvalidSyntax, 0, "unsupported markup prologue or DTD"};
         }
     }
@@ -964,7 +971,7 @@ struct OpenElemFrame {
             if (bom_off > 0 && !ascii_ieq(enc, "utf-8"))
                 return Error{ErrorCode::InvalidSyntax, bom_off, "XML encoding conflicts with UTF-8 BOM"};
             if (!ascii_ieq(enc, "utf-8")) [[unlikely]] {
-                if (fallback_fn) return fallback_fn(doc, raw_input, opts, &valid_xml_name, &check_xml_characters);
+                if (fmt == Format::Xml) return parse_xml_dtd_integrated(doc, raw_input, opts);
                 return Error{ErrorCode::InvalidSyntax, 0, "unsupported markup prologue or DTD"};
             }
         }
@@ -1055,7 +1062,7 @@ struct OpenElemFrame {
 
         if (lt + 1u < len && buf[lt + 1u] == '!' && opts.strict_xml && sv.substr(lt).starts_with("<!DOCTYPE")) [[unlikely]] {
             if (saw_root) return Error{ErrorCode::InvalidSyntax, bom_off + lt, "DOCTYPE after root element"};
-            if (fallback_fn) return fallback_fn(doc, raw_input, opts, &valid_xml_name, &check_xml_characters);
+            if (fmt == Format::Xml) return parse_xml_dtd_integrated(doc, raw_input, opts);
             return Error{ErrorCode::InvalidSyntax, 0, "unsupported markup prologue or DTD"};
         }
 
@@ -1152,9 +1159,8 @@ struct OpenElemFrame {
 
 
 Result<void> parse_markup_dom_hwy(
-    Document& doc, std::string_view raw_input, const ParseOptions& opts,
-    Format fmt, PrologueFallbackFn fallback_fn) {
-    return parse_markup_dom_hwy_impl(doc, raw_input, opts, fmt, fallback_fn);
+    Document& doc, std::string_view raw_input, const ParseOptions& opts, Format fmt) {
+    return parse_markup_dom_hwy_impl(doc, raw_input, opts, fmt);
 }
 
 size_t find_complete_markup_prefix(std::string_view sv) noexcept {
@@ -1457,6 +1463,1073 @@ std::string write_markup_dom_string(const Document& doc, WriteOptions opts) {
 
 void write_markup_dom_into(const Document& doc, std::string& out, WriteOptions opts) {
     out = write_markup_dom_string(doc, opts);
+}
+
+namespace {
+
+template <typename V>
+using DtdStrMap = stria::flat_map<std::string, V, stria::Hash<std::string_view>, std::equal_to<>>;
+using DtdStrSet = stria::flat_set<std::string, stria::Hash<std::string_view>, std::equal_to<>>;
+
+constexpr void dtd_skip_ws(std::string_view s, size_t& p) noexcept {
+    while (p < s.size() && xml_space(s[p])) ++p;
+}
+[[nodiscard]] constexpr bool dtd_req_ws(std::string_view s, size_t& p) noexcept {
+    if (p >= s.size() || !xml_space(s[p])) return false;
+    dtd_skip_ws(s, p);
+    return true;
+}
+
+[[nodiscard]] Result<void> normalize_xml_encoding(
+    std::string_view raw_input, std::string& out_transcoded, std::string_view& out_view) {
+    const size_t n = raw_input.size();
+    const auto* b = reinterpret_cast<const uint8_t*>(raw_input.data());
+    if (n >= 4u && ((b[0] == 0x00 && b[1] == 0x00 && b[2] == 0xFE && b[3] == 0xFF) ||
+                    (b[0] == 0xFF && b[1] == 0xFE && b[2] == 0x00 && b[3] == 0x00) ||
+                    (b[0] == 0x00 && b[1] == 0x00 && b[2] == 0x00 && b[3] == 0x3C) ||
+                    (b[0] == 0x3C && b[1] == 0x00 && b[2] == 0x00 && b[3] == 0x00))) {
+        return Error{ErrorCode::InvalidSyntax, 0, "unsupported UCS-4 XML encoding"};
+    }
+    bool is_u16 = false, le = true, has_u16_bom = false;
+    size_t start = 0;
+    if (n >= 2u && ((b[0] == 0xFFu && b[1] == 0xFEu) || (b[0] == 0xFEu && b[1] == 0xFFu))) {
+        is_u16 = has_u16_bom = true; le = (b[0] == 0xFFu); start = 2u;
+    } else if (n >= 4u && ((b[0] == 0x3Cu && b[1] == 0x00u && b[2] != 0x00u && b[3] == 0x00u) ||
+                           (b[0] == 0x00u && b[1] == 0x3Cu && b[2] == 0x00u && b[3] != 0x00u))) {
+        is_u16 = true; le = (b[0] == 0x3Cu);
+    }
+    if (is_u16) {
+        if (((n - start) & 1u) != 0u) return Error{ErrorCode::InvalidUtf8, n - 1u, "odd byte length in UTF-16 XML"};
+        out_transcoded.clear(); out_transcoded.reserve(n);
+        auto rd16 = [&](size_t o) noexcept -> uint16_t {
+            return static_cast<uint16_t>(le ? (b[o] | (b[o + 1u] << 8)) : ((b[o] << 8) | b[o + 1u]));
+        };
+        for (size_t i = start; i < n; i += 2u) {
+            uint32_t cp = rd16(i);
+            if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                if (i + 2u >= n) return Error{ErrorCode::InvalidUtf8, i, "truncated UTF-16 surrogate"};
+                const uint32_t lo = rd16(i + 2u);
+                if (lo < 0xDC00u || lo > 0xDFFFu) return Error{ErrorCode::InvalidUtf8, i, "unpaired high surrogate"};
+                i += 2u; cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+            } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                return Error{ErrorCode::InvalidUtf8, i, "unpaired low surrogate"};
+            }
+            char tmp[4]; char* p = tmp;
+            if (!is_valid_xml_char_ref(cp) || !escape::append_u32_utf8_checked(p, cp))
+                return Error{is_valid_xml_char_ref(cp) ? ErrorCode::InvalidUtf8 : ErrorCode::InvalidSyntax, i, "invalid UTF-16 XML char"};
+            out_transcoded.append(tmp, static_cast<size_t>(p - tmp));
+        }
+        const std::string_view enc = sniff_xml_decl_encoding(out_transcoded);
+        if (!has_u16_bom && enc.empty()) return Error{ErrorCode::InvalidSyntax, 0, "UTF-16 XML lacks BOM"};
+        if (!enc.empty() && (!valid_enc_name(enc) ||
+            !(ascii_ieq(enc, "utf-16") || (le && ascii_ieq(enc, "utf-16le")) || (!le && ascii_ieq(enc, "utf-16be"))))) {
+            return Error{ErrorCode::InvalidSyntax, 0, "encoding conflicts with UTF-16 stream"};
+        }
+        out_view = out_transcoded;
+        return {};
+    }
+    std::string_view sv = raw_input;
+    const bool has_utf8_bom = flexser::detail::strip_utf8_bom(sv) > 0;
+    const std::string_view enc = sniff_xml_decl_encoding(sv);
+    if (!enc.empty()) {
+        if (!valid_enc_name(enc)) return Error{ErrorCode::InvalidSyntax, 0, "invalid XML encoding name"};
+        if (has_utf8_bom && !ascii_ieq(enc, "utf-8"))
+            return Error{ErrorCode::InvalidSyntax, 3, "encoding conflicts with UTF-8 BOM"};
+        const bool is_lat1 = ascii_ieq(enc, "iso-8859-1") || ascii_ieq(enc, "latin1");
+        if (!has_utf8_bom && is_lat1 &&
+            std::any_of(sv.begin(), sv.end(), [](char ch) { return static_cast<uint8_t>(ch) >= 0x80u; })) {
+            out_transcoded.clear(); out_transcoded.reserve(sv.size() + 64u);
+            for (char ch : sv) {
+                const auto uc = static_cast<uint8_t>(ch);
+                if (uc < 0x80u) out_transcoded.push_back(ch);
+                else {
+                    out_transcoded.push_back(static_cast<char>(0xC0u | (uc >> 6)));
+                    out_transcoded.push_back(static_cast<char>(0x80u | (uc & 0x3Fu)));
+                }
+            }
+            out_view = out_transcoded;
+            return {};
+        }
+        if (ascii_ieq(enc, "us-ascii") || ascii_ieq(enc, "ascii")) {
+            for (size_t i = 0; i < sv.size(); ++i)
+                if (static_cast<uint8_t>(sv[i]) >= 0x80u)
+                    return Error{ErrorCode::InvalidUtf8, i, "non-ASCII byte in US-ASCII XML"};
+        } else if (!ascii_ieq(enc, "utf-8") && !is_lat1) {
+            return Error{ErrorCode::InvalidSyntax, 0, "unsupported XML encoding"};
+        }
+    }
+    out_view = raw_input;
+    return {};
+}
+
+struct EntityDef { std::string value; bool external = false, unparsed = false; };
+struct AttrDefInfo { bool non_cdata = false, has_default = false; std::string default_val; };
+
+class IntegratedDtdProcessor {
+public:
+    IntegratedDtdProcessor(TapeBuilder* tape, const ParseOptions& opts, size_t raw_size)
+        : tape_(tape), opts_(opts),
+          budget_(raw_size + std::min<size_t>(raw_size, 128u * 1024u) * 64u + 1024u * 1024u) {}
+
+    [[nodiscard]] static std::string normalize_eol(std::string_view raw) {
+        std::string out; out.reserve(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (raw[i] == '\r') { out.push_back('\n'); if (i + 1u < raw.size() && raw[i + 1u] == '\n') ++i; }
+            else out.push_back(raw[i]);
+        }
+        return out;
+    }
+
+    [[nodiscard]] Result<void> parse_document(std::string_view sv, size_t bom_off) {
+        if (auto rc = check_xml_characters(sv, opts_); !rc) { Error e = rc.error(); e.offset += bom_off; return e; }
+        src_ = sv;
+        size_t pos = 0;
+        if (sv.starts_with("<?xml") && sv.size() > 5u && (xml_space(sv[5]) || sv[5] == '?')) {
+            const size_t ep = sv.find("?>", 5u);
+            if (ep == std::string_view::npos) return Error{ErrorCode::UnexpectedEof, bom_off, "unterminated XML declaration"};
+            if (opts_.strict_xml && !validate_xml_decl(sv.substr(5u, ep - 5u), standalone_yes_))
+                return Error{ErrorCode::InvalidSyntax, bom_off, "malformed XML declaration"};
+            pos = ep + 2u;
+        }
+        auto fail_bom = [&]() -> Error { err_.offset += bom_off; return err_; };
+        bool saw_doctype = false;
+        while (pos < sv.size()) {
+            dtd_skip_ws(sv, pos);
+            if (pos >= sv.size()) break;
+            if (sv[pos] != '<') return Error{ErrorCode::InvalidSyntax, bom_off + pos, "unexpected char in XML prolog"};
+            const int mr = try_consume_misc(sv, pos, 0u, tape_ != nullptr);
+            if (mr < 0) return fail_bom();
+            if (mr > 0) continue;
+            if (sv.substr(pos).starts_with("<!DOCTYPE")) {
+                if (saw_doctype) return Error{ErrorCode::InvalidSyntax, bom_off + pos, "duplicate DOCTYPE"};
+                saw_doctype = true;
+                if (!parse_doctype(sv, pos)) return fail_bom();
+                continue;
+            }
+            break;
+        }
+        if (pos >= sv.size() || sv[pos] != '<' ||
+            (pos + 1u < sv.size() && (sv[pos + 1u] == '!' || sv[pos + 1u] == '?' || sv[pos + 1u] == '/')))
+            return Error{ErrorCode::InvalidSyntax, bom_off + pos, "missing root element"};
+        if (!parse_element_tree(sv, pos, 0u, 0u)) return fail_bom();
+        while (pos < sv.size()) {
+            dtd_skip_ws(sv, pos);
+            if (pos >= sv.size()) break;
+            const int mr = try_consume_misc(sv, pos, 0u, tape_ != nullptr);
+            if (mr < 0) return fail_bom();
+            if (mr == 0) return Error{ErrorCode::InvalidSyntax, bom_off + pos, "trailing content after root"};
+        }
+        if (tape_) tape_->finish();
+        return {};
+    }
+
+private:
+    bool fail(ErrorCode c, size_t off, const char* msg) noexcept { err_ = Error{c, off, msg}; return false; }
+    bool charge(size_t n, size_t off) noexcept {
+        if (n > budget_) return fail(ErrorCode::InputTooLarge, off, "XML expansion budget exceeded");
+        budget_ -= n; return true;
+    }
+    std::string_view read_name(std::string_view s, size_t& p) const noexcept {
+        const size_t st = p;
+        while (p < s.size() && !xml_space(s[p]) &&
+               std::string_view(">/=?[]()|,*+;%&\"'").find(s[p]) == std::string_view::npos) ++p;
+        const std::string_view nm = s.substr(st, p - st);
+        if (nm.empty() || !valid_xml_name(nm)) { p = st; return {}; }
+        return nm;
+    }
+    std::string_view read_ref_name(std::string_view s, size_t pos, size_t& after_semi) const noexcept {
+        const size_t semi = s.find(';', pos + 1u);
+        if (semi == std::string_view::npos) return {};
+        size_t np = pos + 1u;
+        const std::string_view nm = read_name(s, np);
+        if (nm.empty() || np != semi) return {};
+        after_semi = semi + 1u; return nm;
+    }
+    bool decode_char_ref(std::string_view s, size_t& pos, std::string& dst, bool strict, size_t err_off) {
+        char dec[8]; char* dp = dec;
+        if (!escape::decode_numeric_char_ref<is_valid_xml_char_ref>(s.data(), s.size(), pos, dp, strict))
+            return fail(ErrorCode::InvalidEscape, err_off, "invalid numeric char ref");
+        dst.append(dec, static_cast<size_t>(dp - dec)); return true;
+    }
+    static bool decode_builtin_entity(std::string_view en, std::string& dst) {
+        char c = 0;
+        if (en == "lt") c = '<'; else if (en == "gt") c = '>'; else if (en == "amp") c = '&';
+        else if (en == "quot") c = '"'; else if (en == "apos") c = '\''; else return false;
+        dst.push_back(c); return true;
+    }
+    int try_consume_misc(std::string_view s, size_t& pos, uint32_t parent, bool emit_dom) {
+        if (s.substr(pos).starts_with("<!--")) {
+            const size_t st = pos, end = s.find("-->", pos + 4u);
+            if (end == std::string_view::npos) return fail(ErrorCode::UnclosedComment, st, "unterminated comment") ? 1 : -1;
+            const std::string_view body = s.substr(pos + 4u, end - (pos + 4u));
+            if (opts_.strict_xml && (body.ends_with('-') || body.find("--") != std::string_view::npos))
+                return fail(ErrorCode::InvalidSyntax, st, "XML comment contains '--'") ? 1 : -1;
+            if (emit_dom && tape_ && opts_.preserve_comments) {
+                const std::string norm = normalize_eol(body);
+                tape_->emit_leaf(NodeKind::Comment, parent, 0, 0, false, tape_->arena().append(norm), static_cast<uint32_t>(norm.size()), true);
+            }
+            pos = end + 3u; return 1;
+        }
+        if (s.substr(pos).starts_with("<?")) {
+            const size_t st = pos, end = s.find("?>", pos + 2u);
+            if (end == std::string_view::npos) return fail(ErrorCode::UnexpectedEof, st, "unterminated PI") ? 1 : -1;
+            size_t p = pos + 2u;
+            const std::string_view target = read_name(s, p);
+            if (target.empty() || ascii_ieq(target, "xml") || (p < end && !xml_space(s[p])))
+                return fail(ErrorCode::InvalidSyntax, st, "invalid PI target") ? 1 : -1;
+            dtd_skip_ws(s, p);
+            if (emit_dom && tape_ && opts_.preserve_comments) {
+                const std::string norm = normalize_eol(s.substr(p, end - p));
+                tape_->emit_leaf(NodeKind::PI, parent, tape_->arena().append(target), static_cast<uint32_t>(target.size()), true,
+                                 tape_->arena().append(norm), static_cast<uint32_t>(norm.size()), true);
+            }
+            pos = end + 2u; return 1;
+        }
+        return 0;
+    }
+    static bool parse_quoted_literal(std::string_view s, size_t& p, std::string_view& out_lit) noexcept {
+        if (p >= s.size() || (s[p] != '"' && s[p] != '\'')) return false;
+        const char q = s[p++]; const size_t close = s.find(q, p);
+        if (close == std::string_view::npos) return false;
+        out_lit = s.substr(p, close - p); p = close + 1u; return true;
+    }
+    bool skip_external_id(std::string_view s, size_t& p, bool allow_pub_only, bool& found) {
+        found = false;
+        std::string_view lit;
+        if (s.substr(p).starts_with("SYSTEM")) {
+            p += 6u;
+            if (!dtd_req_ws(s, p) || !parse_quoted_literal(s, p, lit)) return false;
+            return found = has_external_subset_ = true;
+        }
+        if (s.substr(p).starts_with("PUBLIC")) {
+            p += 6u;
+            if (!dtd_req_ws(s, p) || !parse_quoted_literal(s, p, lit)) return false;
+            for (char c : lit) {
+                if (c != ' ' && c != '\r' && c != '\n' && static_cast<uint8_t>((c | 0x20) - 'a') >= 26u &&
+                    static_cast<uint8_t>(c - '0') > 9u &&
+                    std::string_view("-'()+,./:=?;!*#@$_%").find(c) == std::string_view::npos)
+                    return false;
+            }
+            const size_t ws = p; dtd_skip_ws(s, p);
+            if (p < s.size() && (s[p] == '"' || s[p] == '\'')) {
+                if (p == ws || !parse_quoted_literal(s, p, lit)) return false;
+            } else if (!allow_pub_only) return false;
+            return found = has_external_subset_ = true;
+        }
+        return true;
+    }
+    bool build_entity_value(std::string_view raw, bool from_pe, std::string& out, size_t err_off) {
+        out.clear();
+        for (size_t i = 0; i < raw.size();) {
+            const char c = raw[i];
+            if (c == '%') {
+                size_t next = 0;
+                const std::string_view pn = from_pe ? read_ref_name(raw, i, next) : std::string_view{};
+                if (pn.empty()) return fail(ErrorCode::InvalidSyntax, err_off, "invalid PE ref");
+                auto it = param_entities_.find(pn);
+                if (it == param_entities_.end()) {
+                    if (has_external_subset_ && !standalone_yes_) { i = next; continue; }
+                    return fail(ErrorCode::InvalidSyntax, err_off, "undeclared PE");
+                }
+                if (!charge(it->second.value.size() + 1u, err_off)) return false;
+                out.append(it->second.value); i = next;
+            } else if (c == '&' && i + 1u < raw.size() && raw[i + 1u] == '#') {
+                if (!decode_char_ref(raw, i, out, true, err_off)) return false;
+            } else if (c == '&') {
+                size_t next = 0;
+                if (read_ref_name(raw, i, next).empty()) return fail(ErrorCode::InvalidSyntax, err_off, "malformed entity ref");
+                out.append(raw.substr(i, next - i)); i = next;
+            } else if (c == '\r') {
+                out.push_back('\n'); i += (i + 1u < raw.size() && raw[i + 1u] == '\n') ? 2u : 1u;
+            } else { out.push_back(c); ++i; }
+        }
+        return true;
+    }
+    bool parse_entity_decl(std::string_view s, size_t& p, bool from_pe, size_t err_off) {
+        p += 8u;
+        if (!dtd_req_ws(s, p)) return fail(ErrorCode::InvalidSyntax, err_off, "missing space after <!ENTITY");
+        bool is_pe = false;
+        if (p < s.size() && s[p] == '%') {
+            is_pe = true; ++p;
+            if (!dtd_req_ws(s, p)) return fail(ErrorCode::InvalidSyntax, err_off, "malformed PE decl");
+        }
+        const std::string_view ename = read_name(s, p);
+        if (ename.empty() || !dtd_req_ws(s, p)) return fail(ErrorCode::InvalidSyntax, err_off, "invalid entity name");
+        EntityDef def{};
+        if (p < s.size() && (s[p] == '"' || s[p] == '\'')) {
+            std::string_view lit;
+            if (!parse_quoted_literal(s, p, lit) || !build_entity_value(lit, from_pe, def.value, err_off)) return false;
+        } else {
+            bool ext_ok = false;
+            if (!skip_external_id(s, p, false, ext_ok) || !ext_ok) return fail(ErrorCode::InvalidSyntax, err_off, "expected entity value");
+            def.external = true;
+            const size_t ws = p; dtd_skip_ws(s, p);
+            if (!is_pe && s.substr(p).starts_with("NDATA")) {
+                p += 5u;
+                if (ws == p - 5u || !dtd_req_ws(s, p) || read_name(s, p).empty()) return fail(ErrorCode::InvalidSyntax, err_off, "invalid NDATA");
+                def.unparsed = true;
+            }
+        }
+        dtd_skip_ws(s, p);
+        if (p >= s.size() || s[p++] != '>') return fail(ErrorCode::InvalidSyntax, err_off, "unclosed <!ENTITY>");
+        (is_pe ? param_entities_ : general_entities_).try_emplace(std::string(ename), std::move(def));
+        return true;
+    }
+    bool parse_attlist_decl(std::string_view s, size_t& p, bool from_pe, size_t err_off) {
+        p += 9u;
+        if (!dtd_req_ws(s, p)) return fail(ErrorCode::InvalidSyntax, err_off, "missing space after <!ATTLIST");
+        const std::string_view elem_name = read_name(s, p);
+        if (elem_name.empty()) return fail(ErrorCode::InvalidSyntax, err_off, "invalid ATTLIST element");
+        auto& elem_map = attlists_[std::string(elem_name)];
+        for (;;) {
+            const size_t wb = p; dtd_skip_ws(s, p);
+            if (p < s.size() && s[p] == '>') { ++p; return true; }
+            if (p == wb || (!from_pe && p < s.size() && s[p] == '%')) return fail(ErrorCode::InvalidSyntax, err_off, "malformed ATTLIST");
+            const std::string_view aname = read_name(s, p);
+            if (aname.empty() || !dtd_req_ws(s, p)) return fail(ErrorCode::InvalidSyntax, err_off, "invalid ATTLIST attr");
+            bool non_cdata = true;
+            if (s.substr(p).starts_with("CDATA") && p + 5u < s.size() && xml_space(s[p + 5u])) {
+                non_cdata = false; p += 5u;
+            } else if (p < s.size() && s[p] == '(') {
+                for (++p; p < s.size() && s[p] != ')'; ++p)
+                    if (s[p] == '<' || s[p] == '"' || s[p] == '\'') return fail(ErrorCode::InvalidSyntax, err_off, "bad enum in ATTLIST");
+                if (p >= s.size()) return fail(ErrorCode::InvalidSyntax, err_off, "unclosed '('");
+                ++p;
+            } else {
+                const std::string_view tn = read_name(s, p);
+                if (tn == "NOTATION") {
+                    if (!dtd_req_ws(s, p) || p >= s.size() || s[p++] != '(') return fail(ErrorCode::InvalidSyntax, err_off, "bad NOTATION");
+                    const size_t rp = s.find(')', p);
+                    if (rp == std::string_view::npos) return fail(ErrorCode::InvalidSyntax, err_off, "unclosed '('");
+                    p = rp + 1u;
+                } else if (tn != "ID" && tn != "IDREF" && tn != "IDREFS" && tn != "ENTITY" &&
+                           tn != "ENTITIES" && tn != "NMTOKEN" && tn != "NMTOKENS") {
+                    return fail(ErrorCode::InvalidSyntax, err_off, "unknown attribute type");
+                }
+            }
+            if (!dtd_req_ws(s, p)) return fail(ErrorCode::InvalidSyntax, err_off, "missing space before DefaultDecl");
+            AttrDefInfo info{non_cdata, false, {}};
+            if (s.substr(p).starts_with("#REQUIRED")) p += 9u;
+            else if (s.substr(p).starts_with("#IMPLIED")) p += 8u;
+            else {
+                if (s.substr(p).starts_with("#FIXED")) {
+                    p += 6u;
+                    if (!dtd_req_ws(s, p)) return fail(ErrorCode::InvalidSyntax, err_off, "missing space after #FIXED");
+                }
+                std::string_view dlit;
+                if (!parse_quoted_literal(s, p, dlit) || dlit.find('<') != std::string_view::npos ||
+                    !expand_attribute_value(dlit, info.non_cdata, info.default_val, err_off))
+                    return err_.code == ErrorCode::Ok ? fail(ErrorCode::InvalidSyntax, err_off, "bad default literal") : false;
+                info.has_default = true;
+            }
+            elem_map.try_emplace(std::string(aname), std::move(info));
+        }
+    }
+    bool parse_generic_markup_decl(std::string_view s, size_t& p, bool from_pe, size_t err_off) {
+        const bool is_elem = s.substr(p).starts_with("<!ELEMENT");
+        const bool is_not  = !is_elem && s.substr(p).starts_with("<!NOTATION");
+        p += 9u;
+        if ((!is_elem && !is_not) || !dtd_req_ws(s, p) || read_name(s, p).empty() || p >= s.size() || !xml_space(s[p]))
+            return fail(ErrorCode::InvalidSyntax, err_off, "invalid DTD declaration");
+        if (is_not) {
+            dtd_skip_ws(s, p); bool ext_ok = false;
+            if (!skip_external_id(s, p, true, ext_ok) || !ext_ok) return fail(ErrorCode::InvalidSyntax, err_off, "bad NOTATION");
+            dtd_skip_ws(s, p);
+            return (p < s.size() && s[p] == '>') ? (++p, true) : fail(ErrorCode::InvalidSyntax, err_off, "unclosed NOTATION");
+        }
+        int paren = 0; char q = 0;
+        while (p < s.size()) {
+            const char c = s[p++];
+            if (q) { if (c == q) q = 0; }
+            else if (c == '"' || c == '\'') q = c;
+            else if (!from_pe && c == '%') return fail(ErrorCode::InvalidSyntax, err_off, "PE inside <!ELEMENT>");
+            else if (c == '(') ++paren;
+            else if (c == ')' && --paren < 0) return fail(ErrorCode::InvalidSyntax, err_off, "unmatched ')'");
+            else if (c == '>' && paren == 0) return true;
+        }
+        return fail(ErrorCode::UnexpectedEof, err_off, "unterminated <!ELEMENT>");
+    }
+    bool parse_dtd_subset(std::string_view sub, bool from_pe, size_t err_off, size_t pe_depth) {
+        if (pe_depth > 64u) return fail(ErrorCode::InvalidSyntax, err_off, "PE recursion limit exceeded");
+        for (size_t p = 0; p < sub.size();) {
+            dtd_skip_ws(sub, p);
+            if (p >= sub.size()) break;
+            if (sub[p] == '%') {
+                size_t next = 0;
+                const std::string_view pn = read_ref_name(sub, p, next);
+                if (pn.empty()) return fail(ErrorCode::InvalidSyntax, err_off, "invalid PE ref");
+                auto it = param_entities_.find(pn);
+                if (it == param_entities_.end()) {
+                    if (has_external_subset_ && !standalone_yes_) { p = next; continue; }
+                    return fail(ErrorCode::InvalidSyntax, err_off, "undeclared PE");
+                }
+                if (it->second.external) { has_external_subset_ = true; p = next; continue; }
+                std::string key(pn);
+                if (!active_pes_.insert(key).second || !charge(it->second.value.size() + 8u, err_off))
+                    return fail(ErrorCode::InvalidSyntax, err_off, "recursive or excessive PE");
+                const std::string val_copy = it->second.value;
+                const bool ok = parse_dtd_subset(val_copy, true, err_off, pe_depth + 1u);
+                active_pes_.erase(key);
+                if (!ok) return false;
+                p = next; continue;
+            }
+            const int mr = try_consume_misc(sub, p, 0u, false);
+            if (mr < 0) return false;
+            if (mr > 0) continue;
+            if (sub.substr(p).starts_with("<!ENTITY")) { if (!parse_entity_decl(sub, p, from_pe, err_off)) return false; }
+            else if (sub.substr(p).starts_with("<!ATTLIST")) { if (!parse_attlist_decl(sub, p, from_pe, err_off)) return false; }
+            else if (sub.substr(p).starts_with("<!ELEMENT") || sub.substr(p).starts_with("<!NOTATION")) {
+                if (!parse_generic_markup_decl(sub, p, from_pe, err_off)) return false;
+            } else if (from_pe && sub.substr(p).starts_with("<![")) {
+                p += 3u; dtd_skip_ws(sub, p);
+                const bool inc = sub.substr(p).starts_with("INCLUDE");
+                const bool ign = !inc && sub.substr(p).starts_with("IGNORE");
+                if (!inc && !ign) return fail(ErrorCode::InvalidSyntax, err_off, "bad conditional section");
+                p += inc ? 7u : 6u; dtd_skip_ws(sub, p);
+                if (p >= sub.size() || sub[p++] != '[') return fail(ErrorCode::InvalidSyntax, err_off, "expected '['");
+                if (inc) {
+                    const size_t close = sub.rfind("]]>");
+                    if (close == std::string_view::npos || close < p ||
+                        !parse_dtd_subset(sub.substr(p, close - p), true, err_off, pe_depth + 1u))
+                        return err_.code == ErrorCode::Ok ? fail(ErrorCode::InvalidSyntax, err_off, "unclosed INCLUDE") : false;
+                    p = close + 3u;
+                } else {
+                    int d = 1;
+                    while (p + 2u < sub.size() && d > 0) {
+                        if (sub.substr(p, 3u) == "<![") { ++d; p += 3u; }
+                        else if (sub.substr(p, 3u) == "]]>") { --d; p += 3u; }
+                        else ++p;
+                    }
+                    if (d != 0) return fail(ErrorCode::InvalidSyntax, err_off, "unclosed IGNORE");
+                }
+            } else return fail(ErrorCode::InvalidSyntax, err_off, "malformed DTD declaration");
+        }
+        return true;
+    }
+    bool parse_doctype(std::string_view s, size_t& pos) {
+        const size_t st = pos; pos += 9u;
+        if (!dtd_req_ws(s, pos) || read_name(s, pos).empty()) return fail(ErrorCode::InvalidSyntax, st, "invalid DOCTYPE");
+        dtd_skip_ws(s, pos); bool ext = false;
+        if (!skip_external_id(s, pos, false, ext)) return fail(ErrorCode::InvalidSyntax, pos, "invalid ExternalID");
+        dtd_skip_ws(s, pos);
+        if (pos < s.size() && s[pos] == '[') {
+            const size_t sub_st = ++pos; char q = 0; int ib = 0;
+            while (pos < s.size()) {
+                if (!q && (s.substr(pos).starts_with("<!--") || s.substr(pos).starts_with("<?"))) {
+                    const bool is_c = (s[pos + 1u] == '!');
+                    const size_t ce = s.find(is_c ? "-->" : "?>", pos + (is_c ? 4u : 2u));
+                    if (ce == std::string_view::npos)
+                        return fail(is_c ? ErrorCode::UnclosedComment : ErrorCode::UnexpectedEof, pos, "unterminated misc");
+                    pos = ce + (is_c ? 3u : 2u); continue;
+                }
+                const char c = s[pos];
+                if (q) { if (c == q) q = 0; }
+                else if (c == '"' || c == '\'') q = c;
+                else if (c == '[') ++ib;
+                else if (c == ']') { if (ib == 0) break; --ib; }
+                ++pos;
+            }
+            if (pos >= s.size() || s[pos] != ']') return fail(ErrorCode::UnexpectedEof, st, "unclosed '[' in DOCTYPE");
+            const std::string_view isub = s.substr(sub_st, pos++ - sub_st);
+            if (!parse_dtd_subset(isub, false, sub_st, 0u)) return false;
+            dtd_skip_ws(s, pos);
+        }
+        return (pos < s.size() && s[pos] == '>') ? (++pos, true) : fail(ErrorCode::InvalidSyntax, pos, "expected '>'");
+    }
+    bool expand_attribute_value(std::string_view raw, bool non_cdata, std::string& out, size_t err_off, size_t depth = 0) {
+        if (depth > 64u) return fail(ErrorCode::InvalidSyntax, err_off, "entity recursion depth exceeded");
+        if (depth == 0) out.clear();
+        for (size_t i = 0; i < raw.size();) {
+            const char c = raw[i];
+            if (c == '<') return fail(ErrorCode::InvalidSyntax, err_off, "literal '<' forbidden in attribute");
+            if (c == '&') {
+                if (i + 1u < raw.size() && raw[i + 1u] == '#') {
+                    if (!decode_char_ref(raw, i, out, true, err_off)) return false;
+                    continue;
+                }
+                if (raw.find(';', i + 1u) == std::string_view::npos) return fail(ErrorCode::InvalidEscape, err_off, "unterminated '&'");
+                size_t next = 0;
+                const std::string_view en = read_ref_name(raw, i, next);
+                if (en.empty()) return fail(ErrorCode::InvalidSyntax, err_off, "invalid entity");
+                if (decode_builtin_entity(en, out)) { i = next; continue; }
+                auto it = general_entities_.find(en);
+                if (it == general_entities_.end() || it->second.external || it->second.unparsed)
+                    return fail(ErrorCode::InvalidSyntax, err_off, "undeclared/external entity in attribute");
+                std::string key(en);
+                if (!active_ges_.insert(key).second || !charge(it->second.value.size() + 4u, err_off))
+                    return fail(ErrorCode::InvalidSyntax, err_off, "recursive entity");
+                const bool ok = expand_attribute_value(it->second.value, false, out, err_off, depth + 1u);
+                active_ges_.erase(key);
+                if (!ok) return false;
+                i = next; continue;
+            }
+            if (c == '\r') {
+                if (depth == 0 && i + 1u < raw.size() && raw[i + 1u] == '\n') ++i;
+                out.push_back(' ');
+            } else out.push_back((c == '\n' || c == '\t') ? ' ' : c);
+            ++i;
+        }
+        if (depth == 0 && non_cdata) {
+            std::string col; col.reserve(out.size()); bool in_sp = true;
+            for (char ch : out) {
+                if (ch != ' ') { col.push_back(ch); in_sp = false; }
+                else if (!in_sp) { col.push_back(' '); in_sp = true; }
+            }
+            if (!col.empty() && col.back() == ' ') col.pop_back();
+            out = std::move(col);
+        }
+        return true;
+    }
+    struct PendingText {
+        std::string_view borrowed{};
+        std::string owned{};
+        bool has_borrowed = false, in_arena = false;
+        bool empty() const noexcept { return !has_borrowed && owned.empty(); }
+        void clear() noexcept { borrowed = {}; owned.clear(); has_borrowed = in_arena = false; }
+        std::string& materialize() {
+            if (has_borrowed && !in_arena) { owned.assign(borrowed); borrowed = {}; has_borrowed = false; }
+            in_arena = true;
+            return owned;
+        }
+    };
+    void flush_text(uint32_t parent, PendingText& pt) {
+        if (pt.empty()) return;
+        if (tape_) {
+            const std::string_view sv = (!pt.in_arena && pt.has_borrowed) ? pt.borrowed : std::string_view(pt.owned);
+            if (opts_.preserve_whitespace || sv.find_first_not_of(" \t\r\n") != std::string_view::npos) {
+                const bool arena = pt.in_arena || !pt.has_borrowed;
+                const uint32_t voff = arena ? tape_->arena().append(sv) : static_cast<uint32_t>(sv.data() - src_.data());
+                tape_->emit_leaf(NodeKind::Text, parent, 0, 0, false, voff, static_cast<uint32_t>(sv.size()), arena);
+            }
+        }
+        pt.clear();
+    }
+    bool parse_content_fragment(std::string_view s, size_t& pos, uint32_t parent, uint32_t depth,
+                                PendingText& pt, bool in_entity) {
+        const bool from_src = (!in_entity && s.data() >= src_.data() && s.data() + s.size() <= src_.data() + src_.size());
+        while (pos < s.size()) {
+            if (s[pos] != '<' && s[pos] != '&') {
+                const size_t st = pos;
+                while (pos < s.size() && s[pos] != '<' && s[pos] != '&') ++pos;
+                const std::string_view span = s.substr(st, pos - st);
+                if (opts_.strict_xml && span.find("]]>") != std::string_view::npos)
+                    return fail(ErrorCode::InvalidSyntax, st, "']]>' forbidden in text");
+                if (tape_) {
+                    if (from_src && pt.empty() && span.find('\r') == std::string_view::npos) {
+                        pt.borrowed = span; pt.has_borrowed = true; pt.in_arena = false;
+                    } else pt.materialize().append(normalize_eol(span));
+                }
+                continue;
+            }
+            if (s[pos] == '&') {
+                std::string dummy;
+                auto& dst = tape_ ? pt.materialize() : dummy;
+                if (pos + 1u < s.size() && s[pos + 1u] == '#') {
+                    if (!decode_char_ref(s, pos, dst, opts_.strict_xml, pos)) return false;
+                    continue;
+                }
+                if (s.find(';', pos + 1u) == std::string_view::npos) return fail(ErrorCode::InvalidEscape, pos, "unterminated '&'");
+                size_t next = 0;
+                const std::string_view en = read_ref_name(s, pos, next);
+                if (en.empty()) return fail(ErrorCode::InvalidSyntax, pos, "invalid entity");
+                if (decode_builtin_entity(en, dst)) { pos = next; continue; }
+                auto it = general_entities_.find(en);
+                if (it == general_entities_.end()) {
+                    if (has_external_subset_ && !standalone_yes_) { pos = next; continue; }
+                    return fail(ErrorCode::InvalidSyntax, pos, "undeclared general entity");
+                }
+                if (it->second.unparsed) return fail(ErrorCode::InvalidSyntax, pos, "unparsed entity forbidden");
+                if (it->second.external) { pos = next; continue; }
+                std::string key(en);
+                if (!active_ges_.insert(key).second || !charge(it->second.value.size() + 8u, pos))
+                    return fail(ErrorCode::InvalidSyntax, pos, "recursive entity");
+                size_t sp = 0;
+                const bool ok = parse_content_fragment(it->second.value, sp, parent, depth, pt, true);
+                active_ges_.erase(key);
+                if (!ok || sp != it->second.value.size())
+                    return err_.code == ErrorCode::Ok ? fail(ErrorCode::InvalidSyntax, pos, "unbalanced entity") : false;
+                pos = next; continue;
+            }
+            if (pos + 1u < s.size() && s[pos + 1u] == '/')
+                return in_entity ? fail(ErrorCode::MismatchedTag, pos, "closing tag in entity") : true;
+            flush_text(parent, pt);
+            const int mr = try_consume_misc(s, pos, parent, tape_ != nullptr);
+            if (mr < 0) return false;
+            if (mr > 0) continue;
+            if (s.substr(pos).starts_with("<![CDATA[")) {
+                const size_t ce = s.find("]]>", pos + 9u);
+                if (ce == std::string_view::npos) return fail(ErrorCode::UnclosedCData, pos, "unterminated CDATA");
+                if (tape_) {
+                    const std::string_view rcd = s.substr(pos + 9u, ce - (pos + 9u));
+                    const bool zero_cp = (from_src && rcd.find('\r') == std::string_view::npos);
+                    const std::string norm = zero_cp ? std::string{} : normalize_eol(rcd);
+                    const std::string_view vsv = zero_cp ? rcd : std::string_view(norm);
+                    const uint32_t voff = zero_cp ? static_cast<uint32_t>(rcd.data() - src_.data()) : tape_->arena().append(vsv);
+                    tape_->emit_leaf(NodeKind::CData, parent, 0, 0, false, voff, static_cast<uint32_t>(vsv.size()), !zero_cp);
+                }
+                pos = ce + 3u;
+            } else if (pos + 1u < s.size() && s[pos + 1u] == '!') {
+                return fail(ErrorCode::InvalidSyntax, pos, "unexpected '<!'");
+            } else if (!parse_element_tree(s, pos, parent, depth)) return false;
+        }
+        return true;
+    }
+    bool parse_element_tree(std::string_view s, size_t& pos, uint32_t parent, uint32_t depth) {
+        if (depth >= opts_.max_depth) return fail(ErrorCode::DepthLimitExceeded, pos, "XML depth exceeded");
+        const size_t lt = pos++;
+        const std::string_view tag_name = read_name(s, pos);
+        if (tag_name.empty() || !charge(tag_name.size() + sizeof(TapeNode), lt))
+            return err_.code == ErrorCode::Ok ? fail(ErrorCode::InvalidSyntax, lt, "invalid element name") : false;
+        const auto eit = attlists_.find(tag_name);
+        const auto* eattrs = (eit != attlists_.end()) ? &eit->second : nullptr;
+        std::vector<std::pair<std::string, std::string>> attrs;
+        while (pos < s.size()) {
+            const size_t ws = pos; dtd_skip_ws(s, pos);
+            if (pos >= s.size()) return fail(ErrorCode::UnclosedTag, lt, "unclosed start tag");
+            if (s[pos] == '>' || (s[pos] == '/' && pos + 1u < s.size() && s[pos + 1u] == '>')) break;
+            if (pos == ws) return fail(ErrorCode::InvalidSyntax, pos, "missing whitespace between attributes");
+            const std::string_view an = read_name(s, pos);
+            if (an.empty()) return fail(ErrorCode::InvalidSyntax, pos, "invalid attribute name");
+            for (const auto& [ex, _] : attrs)
+                if (ex == an) return fail(ErrorCode::InvalidSyntax, pos, "duplicate attribute");
+            dtd_skip_ws(s, pos);
+            if (pos >= s.size() || s[pos++] != '=') return fail(ErrorCode::InvalidSyntax, pos, "expected '='");
+            dtd_skip_ws(s, pos);
+            std::string_view rv;
+            if (!parse_quoted_literal(s, pos, rv)) return fail(ErrorCode::InvalidSyntax, pos, "expected quoted attribute");
+            bool non_cd = false;
+            if (eattrs) {
+                auto ait = eattrs->find(an);
+                if (ait != eattrs->end()) non_cd = ait->second.non_cdata;
+            }
+            std::string nv;
+            if (!expand_attribute_value(rv, non_cd, nv, pos)) return false;
+            attrs.emplace_back(std::string(an), std::move(nv));
+        }
+        if (eattrs && tape_) {
+            for (const auto& [dn, di] : *eattrs) {
+                if (di.has_default && std::none_of(attrs.begin(), attrs.end(), [&](const auto& kv) { return kv.first == dn; }))
+                    attrs.emplace_back(dn, di.default_val);
+            }
+        }
+        const bool self_close = (s[pos] == '/');
+        pos += self_close ? 2u : 1u;
+        uint32_t eidx = 0u;
+        if (tape_) {
+            const bool k_in_src = (tag_name.data() >= src_.data() && tag_name.data() + tag_name.size() <= src_.data() + src_.size());
+            const uint32_t k_off = k_in_src ? static_cast<uint32_t>(tag_name.data() - src_.data()) : tape_->arena().append(tag_name);
+            uint32_t ab_off = 0;
+            const bool has_attrs = !attrs.empty();
+            if (has_attrs) {
+                const auto cnt = static_cast<uint32_t>(attrs.size());
+                size_t tot = 4u;
+                for (const auto& [k, v] : attrs) tot += 8u + k.size() + v.size();
+                if (!charge(tot, lt)) return false;
+                char* cur = tape_->arena().alloc_raw(tot, ab_off);
+                std::memcpy(cur, &cnt, 4u); cur += 4u;
+                for (const auto& [k, v] : attrs) {
+                    const auto kl = static_cast<uint32_t>(k.size()), vl = static_cast<uint32_t>(v.size());
+                    std::memcpy(cur, &kl, 4u); std::memcpy(cur + 4u, &vl, 4u);
+                    std::memcpy(cur + 8u, k.data(), kl); std::memcpy(cur + 8u + kl, v.data(), vl);
+                    cur += 8u + kl + vl;
+                }
+            }
+            eidx = tape_->open_container(NodeKind::Element, parent, k_off, static_cast<uint32_t>(tag_name.size()),
+                                         !k_in_src, has_attrs, 0u, has_attrs, ab_off);
+        }
+        if (self_close) { if (tape_) tape_->close_container(eidx); return true; }
+        PendingText pt;
+        if (!parse_content_fragment(s, pos, eidx, depth + 1u, pt, false)) return false;
+        flush_text(eidx, pt);
+        if (pos + 2u >= s.size() || s[pos] != '<' || s[pos + 1u] != '/')
+            return fail(ErrorCode::UnclosedTag, pos, "unclosed XML element at EOF");
+        const size_t clt = pos; pos += 2u;
+        const std::string_view cn = read_name(s, pos);
+        dtd_skip_ws(s, pos);
+        if (cn != tag_name || pos >= s.size() || s[pos] != '>')
+            return fail((cn.empty() || pos >= s.size() || s[pos] != '>') ? ErrorCode::InvalidSyntax : ErrorCode::MismatchedTag,
+                        clt, "mismatched or malformed closing tag");
+        ++pos;
+        if (tape_) tape_->close_container(eidx);
+        return true;
+    }
+
+    TapeBuilder* tape_ = nullptr;
+    const ParseOptions& opts_;
+    size_t budget_;
+    std::string_view src_;
+    bool standalone_yes_ = false, has_external_subset_ = false;
+    DtdStrMap<EntityDef> param_entities_{};
+    DtdStrMap<EntityDef> general_entities_{};
+    DtdStrMap<DtdStrMap<AttrDefInfo>> attlists_{};
+    DtdStrSet active_pes_{};
+    DtdStrSet active_ges_{};
+    Error err_{ErrorCode::Ok, 0, {}};
+};
+
+[[nodiscard]] bool has_binary_xml_bom_or_interleave(std::string_view raw_input) noexcept {
+    if (raw_input.size() < 2u) return false;
+    const auto b0 = static_cast<uint8_t>(raw_input[0]), b1 = static_cast<uint8_t>(raw_input[1]);
+    return (b0 == 0xFFu && b1 == 0xFEu) || (b0 == 0xFEu && b1 == 0xFFu) ||
+           (b0 == 0x3Cu && b1 == 0x00u) || (b0 == 0x00u && b1 == 0x3Cu) || (b0 == 0x00u && b1 == 0x00u);
+}
+
+} // namespace
+
+Result<void> parse_xml_dtd_integrated(Document& doc, std::string_view raw_input, const ParseOptions& opts) {
+    std::string transcoded;
+    std::string_view active_view;
+    if (auto enc_res = normalize_xml_encoding(raw_input, transcoded, active_view); !enc_res) return enc_res.error();
+    if (!transcoded.empty()) {
+        doc.attach_owned_input(std::move(transcoded));
+        active_view = doc.raw_input();
+    }
+    const size_t bom_off = flexser::detail::strip_utf8_bom(active_view);
+    TapeBuilder tb(doc, Format::Xml, active_view.data(), active_view.size(), (active_view.size() / 24u) + 32u);
+    IntegratedDtdProcessor proc(&tb, opts, raw_input.size());
+    return proc.parse_document(active_view, bom_off);
+}
+Result<void> validate_markup_hwy(std::string_view raw_input, const ParseOptions& opts, Format fmt) {
+    Error size_err{};
+    if (!TapeBuilder::check_input_size(raw_input.size(), size_err)) return size_err;
+    auto validate_dtd = [&]() -> Result<void> {
+        if (fmt != Format::Xml) return Error{ErrorCode::InvalidSyntax, 0, "unsupported markup prologue or DTD"};
+        std::string transcoded;
+        std::string_view active_view;
+        if (auto enc_res = normalize_xml_encoding(raw_input, transcoded, active_view); !enc_res) return enc_res.error();
+        const size_t bom_off = flexser::detail::strip_utf8_bom(active_view);
+        IntegratedDtdProcessor proc(nullptr, opts, raw_input.size());
+        return proc.parse_document(active_view, bom_off);
+    };
+    if (has_binary_xml_bom_or_interleave(raw_input)) [[unlikely]] return validate_dtd();
+
+    std::string_view sv = raw_input;
+    const size_t bom_off = flexser::detail::strip_utf8_bom(sv);
+    if (opts.strict_xml && sv.starts_with("<?xml") && sv.size() > 5u && (xml_space(sv[5]) || sv[5] == '?')) {
+        const std::string_view enc = sniff_xml_decl_encoding(sv);
+        if (!enc.empty()) {
+            if (!valid_enc_name(enc)) return Error{ErrorCode::InvalidSyntax, bom_off, "invalid XML encoding name"};
+            if (bom_off > 0 && !ascii_ieq(enc, "utf-8"))
+                return Error{ErrorCode::InvalidSyntax, bom_off, "XML encoding conflicts with UTF-8 BOM"};
+            if (!ascii_ieq(enc, "utf-8")) [[unlikely]] return validate_dtd();
+        }
+    }
+
+    const char* const buf = sv.data();
+    const size_t len = sv.size();
+    const char* const buf_end = buf + len;
+    flexser::detail::SmallStack<OpenElemFrame, 128> stack;
+    StringArena scratch;
+    size_t pos = 0;
+    bool saw_root = false;
+    Error err{};
+
+    while (pos < len) {
+        size_t lt = pos;
+        if (buf[lt] != '<') {
+            const TextScanFlags tf = scan_xml_text_fused(buf, pos, len, opts.strict_xml);
+            lt = tf.lt_pos;
+            if (!stack.empty()) {
+                if (tf.has_bad_ctrl) return Error{ErrorCode::InvalidSyntax, bom_off + pos, "forbidden control character in XML text"};
+                const std::string_view text(buf + pos, lt - pos);
+                if (tf.has_rbracket && opts.strict_xml && text.find("]]>") != std::string_view::npos)
+                    return Error{ErrorCode::InvalidSyntax, bom_off + pos, "']]>' is forbidden in XML character data"};
+                if (tf.has_non_ascii && !validate_non_ascii_span(text, pos, opts, err)) { err.offset += bom_off; return err; }
+                if (tf.has_amp_or_cr) {
+                    scratch.clear();
+                    uint32_t aoff = 0;
+                    char* dst = scratch.alloc_raw(lt - pos + 4u, aoff);
+                    size_t ulen = 0;
+                    if (!unescape_xml_span(buf + pos, lt - pos, dst, ulen, opts.strict_xml))
+                        return Error{ErrorCode::InvalidEscape, bom_off + pos, "invalid XML entity or character reference"};
+                }
+            } else if (opts.strict_xml) {
+                if (tf.has_bad_ctrl) return Error{ErrorCode::InvalidSyntax, bom_off + pos, "forbidden control byte outside root"};
+                size_t ws = pos;
+                while (ws < lt && xml_space(buf[ws])) ++ws;
+                if (ws < lt) return Error{ErrorCode::InvalidSyntax, bom_off + ws, "text outside the XML root"};
+            }
+            if (lt == len) break;
+        }
+        if (lt + 1u < len && buf[lt + 1u] == '!' && opts.strict_xml && sv.substr(lt).starts_with("<!DOCTYPE")) [[unlikely]] {
+            if (saw_root) return Error{ErrorCode::InvalidSyntax, bom_off + lt, "DOCTYPE after root element"};
+            return validate_dtd();
+        }
+        LexedMarkup tok;
+        if (!lex_xml_construct(buf, len, lt, opts, tok, err) || (opts.strict_xml && tok.doctype && saw_root)) {
+            if (opts.strict_xml && tok.doctype && saw_root)
+                return Error{ErrorCode::InvalidSyntax, bom_off + lt, "DOCTYPE after root element"};
+            err.offset += bom_off; return err;
+        }
+        if (tok.has_non_ascii && !validate_non_ascii_span(std::string_view(buf + lt, tok.next_pos - lt), lt, opts, err)) {
+            err.offset += bom_off; return err;
+        }
+        if (tok.kind == EventKind::EmptyElement || tok.kind == EventKind::StartElement) {
+            if (opts.strict_xml && stack.empty() && saw_root)
+                return Error{ErrorCode::InvalidSyntax, bom_off + lt, "multiple root elements in XML document"};
+            if (stack.size() >= opts.max_depth)
+                return Error{ErrorCode::DepthLimitExceeded, bom_off + lt, "XML element nesting exceeds max_depth"};
+            if (tok.has_attrs && tok.has_amp_cr) {
+                scratch.clear();
+                uint32_t a_off = 0;
+                if (!pack_escaped_attrs_to_arena(scratch, buf + tok.span_off, tok.span_len, opts.strict_xml, a_off))
+                    return Error{ErrorCode::InvalidSyntax, bom_off + tok.span_off, "invalidly escaped XML attribute"};
+            }
+            saw_root = true;
+            if (tok.kind == EventKind::StartElement) {
+                const uint64_t w0 = flexser::detail::pack_first8_fast(buf + tok.name_off, tok.name_len, buf_end);
+                (void)stack.push_checked(OpenElemFrame{0u, static_cast<uint32_t>(tok.name_off),
+                                                       static_cast<uint32_t>(tok.name_len), w0}, opts.max_depth + 1u);
+            }
+        } else if (tok.kind == EventKind::EndElement) {
+            if (stack.empty()) return Error{ErrorCode::MismatchedTag, bom_off + lt, "closing tag without matching open element"};
+            const OpenElemFrame top = stack.pop();
+            const uint64_t cw0 = flexser::detail::pack_first8_fast(buf + tok.name_off, tok.name_len, buf_end);
+            if (tok.name_len != top.name_len || cw0 != top.name_w0 ||
+                (tok.name_len > 8u && std::memcmp(buf + tok.name_off + 8u, buf + top.name_off + 8u, tok.name_len - 8u) != 0))
+                return Error{ErrorCode::MismatchedTag, bom_off + lt, "closing tag name does not match open element"};
+        } else if (tok.kind == EventKind::CData && stack.empty() && opts.strict_xml) {
+            return Error{ErrorCode::InvalidSyntax, bom_off + lt, "CDATA outside root element"};
+        }
+        pos = tok.next_pos;
+    }
+    if (!stack.empty()) return Error{ErrorCode::UnclosedTag, bom_off + len, "unclosed XML element at EOF"};
+    if (opts.strict_xml && !saw_root) return Error{ErrorCode::InvalidSyntax, bom_off, "empty XML document (no root element)"};
+    return {};
+}
+
+bool DirectMarkupStream::open_root(
+    std::string_view raw_input, const ParseOptions& opts,
+    DirectElemToken& out_root, bool& out_needs_dtd_fallback, Error& err) {
+    out_needs_dtd_fallback = false;
+    if (!TapeBuilder::check_input_size(raw_input.size(), err)) return false;
+    if (has_binary_xml_bom_or_interleave(raw_input)) { out_needs_dtd_fallback = true; return false; }
+
+    opts_ = opts;
+    std::string_view sv = raw_input;
+    bom_off_ = flexser::detail::strip_utf8_bom(sv);
+    buf_ = sv.data(); len_ = sv.size(); pos_ = 0; depth_ = 0; has_peek_ = false;
+    arena_.clear();
+
+    if (opts.strict_xml && sv.starts_with("<?xml") && sv.size() > 5u && (xml_space(sv[5]) || sv[5] == '?')) {
+        const std::string_view enc = sniff_xml_decl_encoding(sv);
+        if (!enc.empty()) {
+            if (!valid_enc_name(enc)) { err = Error{ErrorCode::InvalidSyntax, bom_off_, "invalid XML encoding name"}; return false; }
+            if (bom_off_ > 0 && !ascii_ieq(enc, "utf-8")) {
+                err = Error{ErrorCode::InvalidSyntax, bom_off_, "XML encoding conflicts with UTF-8 BOM"}; return false;
+            }
+            if (!ascii_ieq(enc, "utf-8")) { out_needs_dtd_fallback = true; return false; }
+        }
+    }
+
+    while (pos_ < len_) {
+        size_t lt = pos_;
+        if (buf_[lt] != '<') {
+            const TextScanFlags tf = scan_xml_text_fused(buf_, pos_, len_, opts_.strict_xml);
+            lt = tf.lt_pos;
+            if (opts_.strict_xml) {
+                if (tf.has_bad_ctrl) { err = Error{ErrorCode::InvalidSyntax, bom_off_ + pos_, "forbidden control byte outside root"}; return false; }
+                size_t ws = pos_;
+                while (ws < lt && xml_space(buf_[ws])) ++ws;
+                if (ws < lt) { err = Error{ErrorCode::InvalidSyntax, bom_off_ + ws, "text outside the XML root"}; return false; }
+            }
+            if (lt == len_) break;
+        }
+        if (lt + 1u < len_ && buf_[lt + 1u] == '!' && opts_.strict_xml && sv.substr(lt).starts_with("<!DOCTYPE")) {
+            out_needs_dtd_fallback = true; return false;
+        }
+        LexedMarkup tok{};
+        if (!lex_xml_construct(buf_, len_, lt, opts_, tok, err)) { err.offset += bom_off_; return false; }
+        if (tok.has_non_ascii && !validate_non_ascii_span(std::string_view(buf_ + lt, tok.next_pos - lt), lt, opts_, err)) {
+            err.offset += bom_off_; return false;
+        }
+        pos_ = tok.next_pos;
+        if (tok.kind == EventKind::StartElement || tok.kind == EventKind::EmptyElement) {
+            AttributeRange ar{};
+            const bool arena_attrs = tok.has_attrs && tok.has_amp_cr;
+            if (tok.has_attrs) {
+                if (arena_attrs) {
+                    uint32_t boff = 0;
+                    if (!pack_escaped_attrs_to_arena(arena_, buf_ + tok.span_off, tok.span_len, opts_.strict_xml, boff)) {
+                        err = Error{ErrorCode::InvalidSyntax, bom_off_ + tok.span_off, "invalidly escaped XML attribute"};
+                        return false;
+                    }
+                    ar = AttributeRange(arena_.base(), boff);
+                } else ar = AttributeRange(std::string_view(buf_ + tok.span_off, tok.span_len));
+            }
+            const bool sc = (tok.kind == EventKind::EmptyElement);
+            depth_ = sc ? 0u : 1u;
+            out_root = DirectElemToken{std::string_view(buf_ + tok.name_off, tok.name_len), ar, bom_off_ + lt, sc, arena_attrs, tok.has_attrs};
+            return true;
+        }
+        if (tok.kind == EventKind::EndElement) {
+            err = Error{ErrorCode::MismatchedTag, bom_off_ + lt, "closing tag before root element"}; return false;
+        }
+        if (tok.kind == EventKind::CData && opts_.strict_xml) {
+            err = Error{ErrorCode::InvalidSyntax, bom_off_ + lt, "CDATA outside root element"}; return false;
+        }
+    }
+    err = Error{ErrorCode::InvalidSyntax, bom_off_, "empty XML document (no root element)"};
+    return false;
+}
+
+DirectChildStep DirectMarkupStream::next_child(std::string_view open_elem_name) {
+    if (has_peek_) { has_peek_ = false; return peek_; }
+    auto fail_step = [&](ErrorCode c, size_t off, const char* msg) noexcept -> DirectChildStep {
+        err_ = Error{c, bom_off_ + off, msg};
+        return DirectChildStep{DirectChildStep::Kind::Error};
+    };
+    while (pos_ < len_) {
+        size_t lt = pos_;
+        if (buf_[lt] != '<') {
+            if (!opts_.preserve_whitespace && (buf_[lt] == ' ' || buf_[lt] == '\n' || buf_[lt] == '\t')) {
+                size_t p_ws = lt + 1u;
+                while (p_ws + 8u <= len_ && flexser::detail::load_u64_le(buf_ + p_ws) == 0x2020202020202020ULL) p_ws += 8u;
+                while (p_ws < len_ && (buf_[p_ws] == ' ' || buf_[p_ws] == '\n' || buf_[p_ws] == '\t')) ++p_ws;
+                if (p_ws < len_ && buf_[p_ws] == '<') { pos_ = p_ws; continue; }
+            }
+            const TextScanFlags tf = scan_xml_text_fused(buf_, pos_, len_, opts_.strict_xml);
+            lt = tf.lt_pos;
+            if (tf.has_bad_ctrl) return fail_step(ErrorCode::InvalidSyntax, pos_, "forbidden control character in XML text");
+            const std::string_view text(buf_ + pos_, lt - pos_);
+            if (tf.has_rbracket && opts_.strict_xml && text.find("]]>") != std::string_view::npos)
+                return fail_step(ErrorCode::InvalidSyntax, pos_, "']]>' is forbidden in XML character data");
+            if (tf.has_non_ascii && !validate_non_ascii_span(text, pos_, opts_, err_)) {
+                err_.offset += bom_off_; return DirectChildStep{DirectChildStep::Kind::Error};
+            }
+            size_t ws = pos_;
+            if (!opts_.preserve_whitespace) {
+                while (ws < lt && static_cast<uint8_t>(buf_[ws]) <= 0x20u) ++ws;
+            }
+            const size_t text_off = pos_;
+            pos_ = lt;
+            if (ws < lt) {
+                const size_t tlen = lt - text_off;
+                if (!tf.has_amp_or_cr)
+                    return DirectChildStep{DirectChildStep::Kind::Text, {}, std::string_view(buf_ + text_off, tlen), bom_off_ + text_off, false};
+                uint32_t aoff = 0;
+                char* dst = arena_.alloc_raw(tlen + 4u, aoff);
+                size_t ulen = 0;
+                if (!unescape_xml_span(buf_ + text_off, tlen, dst, ulen, opts_.strict_xml))
+                    return fail_step(ErrorCode::InvalidEscape, text_off, "invalid XML entity or character reference");
+                arena_.commit_used(aoff, ulen);
+                return DirectChildStep{DirectChildStep::Kind::Text, {}, arena_.view(aoff, static_cast<uint32_t>(ulen)), bom_off_ + text_off, true};
+            }
+            continue;
+        }
+        if (lt + 1u < len_ && buf_[lt + 1u] == '!' && opts_.strict_xml && std::string_view(buf_ + lt, len_ - lt).starts_with("<!DOCTYPE"))
+            return fail_step(ErrorCode::InvalidSyntax, lt, "DOCTYPE after root element");
+        LexedMarkup tok{};
+        if (!lex_xml_construct(buf_, len_, lt, opts_, tok, err_, false) || (opts_.strict_xml && tok.doctype)) {
+            if (opts_.strict_xml && tok.doctype) return fail_step(ErrorCode::InvalidSyntax, lt, "DOCTYPE after root element");
+            err_.offset += bom_off_; return DirectChildStep{DirectChildStep::Kind::Error};
+        }
+        if (tok.has_non_ascii && !validate_non_ascii_span(std::string_view(buf_ + lt, tok.next_pos - lt), lt, opts_, err_)) {
+            err_.offset += bom_off_; return DirectChildStep{DirectChildStep::Kind::Error};
+        }
+        pos_ = tok.next_pos;
+        if (tok.kind == EventKind::StartElement || tok.kind == EventKind::EmptyElement) {
+            if (depth_ >= opts_.max_depth) return fail_step(ErrorCode::DepthLimitExceeded, lt, "XML element nesting exceeds max_depth");
+            AttributeRange ar{};
+            const bool arena_attrs = tok.has_attrs && tok.has_amp_cr;
+            if (tok.has_attrs) {
+                if (arena_attrs) {
+                    uint32_t boff = 0;
+                    if (!pack_escaped_attrs_to_arena(arena_, buf_ + tok.span_off, tok.span_len, opts_.strict_xml, boff))
+                        return fail_step(ErrorCode::InvalidSyntax, tok.span_off, "invalidly escaped XML attribute");
+                    ar = AttributeRange(arena_.base(), boff);
+                } else ar = AttributeRange(std::string_view(buf_ + tok.span_off, tok.span_len));
+            }
+            const bool sc = (tok.kind == EventKind::EmptyElement);
+            if (!sc) ++depth_;
+            return DirectChildStep{DirectChildStep::Kind::ChildElem,
+                                   DirectElemToken{std::string_view(buf_ + tok.name_off, tok.name_len), ar, bom_off_ + lt, sc, arena_attrs, tok.has_attrs}};
+        }
+        if (tok.kind == EventKind::EndElement) {
+            const std::string_view cnm(buf_ + tok.name_off, tok.name_len);
+            if (!flexser::detail::fast_eq(cnm, open_elem_name))
+                return fail_step(ErrorCode::MismatchedTag, lt, "closing tag name does not match open element");
+            --depth_;
+            return DirectChildStep{DirectChildStep::Kind::EndElem};
+        }
+        if (tok.kind == EventKind::CData) {
+            const std::string_view raw(buf_ + tok.span_off, tok.span_len);
+            if (raw.find('\r') == std::string_view::npos)
+                return DirectChildStep{DirectChildStep::Kind::Text, {}, raw, bom_off_ + lt, false};
+            uint32_t voff = 0, vsz = 0;
+            char* dst = arena_.alloc_raw(raw.size(), voff);
+            for (size_t i = 0; i < raw.size(); ++i) {
+                dst[vsz++] = raw[i] == '\r' ? '\n' : raw[i];
+                if (raw[i] == '\r' && i + 1u < raw.size() && raw[i + 1u] == '\n') ++i;
+            }
+            arena_.commit_used(voff, vsz);
+            return DirectChildStep{DirectChildStep::Kind::Text, {}, arena_.view(voff, vsz), bom_off_ + lt, true};
+        }
+    }
+    return fail_step(ErrorCode::UnclosedTag, len_, "unclosed XML element at EOF");
+}
+
+const DirectChildStep& DirectMarkupStream::peek_child(std::string_view open_elem_name) {
+    if (!has_peek_) { peek_ = next_child(open_elem_name); has_peek_ = true; }
+    return peek_;
+}
+
+bool DirectMarkupStream::skip_open_element(const DirectElemToken& elem, Error& err) {
+    if (elem.self_closing) return true;
+    flexser::detail::SmallStack<std::string_view, 64> open_names;
+    (void)open_names.push_checked(elem.name, opts_.max_depth + 2u);
+    while (!open_names.empty()) {
+        const DirectChildStep step = next_child(open_names.back());
+        if (step.kind == DirectChildStep::Kind::Error) { err = err_; return false; }
+        if (step.kind == DirectChildStep::Kind::EndElem) open_names.pop();
+        else if (step.kind == DirectChildStep::Kind::ChildElem && !step.elem.self_closing) {
+            if (!open_names.push_checked(step.elem.name, opts_.max_depth + 2u)) {
+                err = Error{ErrorCode::DepthLimitExceeded, step.elem.offset, "XML depth exceeded"}; return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool DirectMarkupStream::finish_after_root(Error& err) {
+    while (pos_ < len_) {
+        size_t lt = pos_;
+        if (buf_[lt] != '<') {
+            const TextScanFlags tf = scan_xml_text_fused(buf_, pos_, len_, opts_.strict_xml);
+            lt = tf.lt_pos;
+            if (opts_.strict_xml) {
+                if (tf.has_bad_ctrl) { err = Error{ErrorCode::InvalidSyntax, bom_off_ + pos_, "forbidden control byte outside root"}; return false; }
+                size_t ws = pos_;
+                while (ws < lt && xml_space(buf_[ws])) ++ws;
+                if (ws < lt) { err = Error{ErrorCode::InvalidSyntax, bom_off_ + ws, "text outside the XML root"}; return false; }
+            }
+            pos_ = lt;
+            if (lt == len_) break;
+        }
+        if (lt + 1u < len_ && buf_[lt + 1u] == '!' && opts_.strict_xml && std::string_view(buf_ + lt, len_ - lt).starts_with("<!DOCTYPE")) {
+            err = Error{ErrorCode::InvalidSyntax, bom_off_ + lt, "DOCTYPE after root element"}; return false;
+        }
+        LexedMarkup tok{};
+        if (!lex_xml_construct(buf_, len_, lt, opts_, tok, err, false) || (opts_.strict_xml && tok.doctype)) {
+            if (opts_.strict_xml && tok.doctype) err = Error{ErrorCode::InvalidSyntax, bom_off_ + lt, "DOCTYPE after root element"};
+            else err.offset += bom_off_;
+            return false;
+        }
+        if (tok.has_non_ascii && !validate_non_ascii_span(std::string_view(buf_ + lt, tok.next_pos - lt), lt, opts_, err)) {
+            err.offset += bom_off_; return false;
+        }
+        if (tok.kind == EventKind::StartElement || tok.kind == EventKind::EmptyElement) {
+            err = Error{ErrorCode::InvalidSyntax, bom_off_ + lt, "multiple root elements in XML document"}; return false;
+        }
+        if (tok.kind == EventKind::EndElement) {
+            err = Error{ErrorCode::MismatchedTag, bom_off_ + lt, "closing tag after root element"}; return false;
+        }
+        if (tok.kind == EventKind::CData && opts_.strict_xml) {
+            err = Error{ErrorCode::InvalidSyntax, bom_off_ + lt, "CDATA outside root element"}; return false;
+        }
+        pos_ = tok.next_pos;
+    }
+    return true;
 }
 
 } // namespace detail

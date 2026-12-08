@@ -34,6 +34,9 @@
 #include "formats/properties.hpp"
 #include "formats/toml.hpp"
 #include "formats/xml.hpp"
+#include "formats/flac.hpp"
+#include "formats/midi.hpp"
+#include "formats/png.hpp"
 #include "formats/yaml.hpp"
 
 namespace flexser {
@@ -41,6 +44,9 @@ namespace flexser {
 [[nodiscard]] inline const char* simd_target() noexcept { return simd::target_name(); }
 
 [[nodiscard]] inline Format detect_format(std::string_view src) noexcept {
+    if (src.size() >= 8u && src.substr(0, 8u) == "\x89PNG\r\n\x1a\n") return Format::Png;
+    if (src.size() >= 4u && src.substr(0, 4u) == "fLaC") return Format::Flac;
+    if (src.size() >= 4u && src.substr(0, 4u) == "MThd") return Format::Midi;
     (void)detail::strip_utf8_bom(src);
     size_t pos = 0;
     while (pos < src.size()) {
@@ -81,6 +87,9 @@ namespace flexser {
         case Format::Deb822:     return M_BOOL(deb822); \
         case Format::Bencode:    return M_RAW(bencode); \
         case Format::MsgPack:    return M_RAW(msgpack); \
+        case Format::Midi:       return M_RAW(midi); \
+        case Format::Png:        return M_RAW(png); \
+        case Format::Flac:       return M_RAW(flac); \
         default: return Error{ErrorCode::InvalidSyntax, 0, "unsupported format"}; \
     }
 
@@ -178,6 +187,9 @@ FLEXSER_TOP_READ_OPTS(gitconfig, bool, true)
 FLEXSER_TOP_READ_OPTS(deb822, bool, true)
 FLEXSER_TOP_READ_NO_OPTS(bencode)
 FLEXSER_TOP_READ_NO_OPTS(msgpack)
+FLEXSER_TOP_READ_NO_OPTS(midi)
+FLEXSER_TOP_READ_NO_OPTS(png)
+FLEXSER_TOP_READ_NO_OPTS(flac)
 
 template <typename T> [[nodiscard]] Result<T> from_msgpack(std::span<const std::byte> src) { return msgpack::read_direct<T>(src, false); }
 template <typename T> [[nodiscard]] Result<void> from_msgpack_into(std::span<const std::byte> src, T& out) { return msgpack::read_direct_into<T>(src, out, false); }
@@ -194,6 +206,9 @@ FLEXSER_TOP_WRITE(properties)
 FLEXSER_TOP_WRITE(gitconfig)
 FLEXSER_TOP_WRITE(deb822)
 FLEXSER_TOP_WRITE(bencode)
+FLEXSER_TOP_WRITE(midi)
+FLEXSER_TOP_WRITE(png)
+FLEXSER_TOP_WRITE(flac)
 
 template <typename T> void to_json_into(const T& val, std::string& out) { json::to_string_into(val, out); }
 template <typename T> void to_bencode_into(const T& val, std::string& out) { bencode::to_string_into(val, out); }

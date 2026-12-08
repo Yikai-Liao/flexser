@@ -25,6 +25,11 @@ namespace detail {
 struct ViewLifetime {
     std::optional<std::string_view> borrowed;
 
+    constexpr ViewLifetime() noexcept = default;
+    constexpr explicit ViewLifetime(std::nullopt_t) noexcept : borrowed(std::nullopt) {}
+    constexpr explicit ViewLifetime(std::string_view sv) noexcept : borrowed(sv) {}
+    constexpr explicit ViewLifetime(std::optional<std::string_view> opt) noexcept : borrowed(opt) {}
+
     [[nodiscard]] FLEXSER_AINLINE bool allows(std::string_view value, bool in_temp_arena = false) const noexcept {
         if (!borrowed) return true;
         if (in_temp_arena) return false;
@@ -179,6 +184,23 @@ template <typename Cursor, typename T>
             return false;
         }
         return true;
+    } else if constexpr (reflect::is_byte_vector_v<Clean>) {
+        if (!cur.raw_node().is_array() && !cur.raw_node().is_element()) {
+            NodeKind kind = NodeKind::Null;
+            std::string_view sv{};
+            bool temp_buf = false;
+            size_t off = cur.offset();
+            return cur.read_scalar(kind, sv, temp_buf, off, err) &&
+                   decode_scalar_leaf(kind, sv, temp_buf, off, cur.strict_types(), out, lifetime, err);
+        }
+        if (!cur.check_sequence(err)) return false;
+        out.clear();
+        return cur.for_each_element(err, [&](auto& elem_cur) -> bool {
+            typename Clean::value_type elem{};
+            if (!decode_cursor(elem_cur, elem, lifetime, err)) return false;
+            out.push_back(elem);
+            return true;
+        });
     } else if constexpr (reflect::SequenceContainerLike<Clean>) {
         using ElemT = typename Clean::value_type;
         if (!cur.check_sequence(err)) return false;
@@ -274,7 +296,7 @@ template <typename Cursor, typename T>
                     using FC = std::remove_cvref_t<decltype(field)>;
                     if constexpr (reflect::is_attr_v<FC> || reflect::is_text_v<FC>) {
                         return decode_cursor(val_cur, field.get(), lifetime, err);
-                    } else if constexpr (reflect::is_vector_v<FC> && Cursor::kPluralizeTags) {
+                    } else if constexpr (reflect::is_vector_v<FC> && !reflect::is_byte_vector_v<FC> && Cursor::kPluralizeTags) {
                         using ElemT = typename FC::value_type;
                         return [&](auto& vc) {
                             return vc.read_plural_or_single(KeyMap::kNames[ic.value], err, [&](auto& item_cur) -> bool {

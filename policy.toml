@@ -32,6 +32,7 @@ runtime_simd = [
   "cpp/src/core/core_runtime.cpp",
   "cpp/src/core/brace_runtime.cpp",
   "cpp/src/core/block_runtime.cpp",
+  "cpp/src/core/binary_runtime.cpp",
   "cpp/src/core/line_runtime.cpp",
   "cpp/src/core/simd_hwy_internal.hpp",
 ]
@@ -53,6 +54,7 @@ runtime_simd = [
   "cpp/src/core/core_runtime.cpp",
   "cpp/src/core/brace_runtime.cpp",
   "cpp/src/core/block_runtime.cpp",
+  "cpp/src/core/binary_runtime.cpp",
   "cpp/src/core/line_runtime.cpp",
   "cpp/src/core/simd_hwy_internal.hpp",
 ]
@@ -94,7 +96,7 @@ reason = "Use CMake config packages, PkgConfig, or FetchContent without machine-
 name = "formats-cpp-allowlist"
 dir = "cpp/src/formats"
 extensions = [".cpp", ".hpp", ".h", ".c"]
-allow_files = ["toml.cpp", "xml.cpp", "yaml.cpp"]
+allow_files = []
 reason = "Only non-streaming specifications (TOML, XML, YAML) may carry out-of-line cpp/src/formats/*.cpp units."
 
 [[max_loc]]
@@ -112,7 +114,12 @@ files = [
   "cpp/include/flexser/formats/json5.hpp",
   "cpp/include/flexser/formats/msgpack.hpp",
   "cpp/include/flexser/formats/properties.hpp",
+  "cpp/include/flexser/formats/flac.hpp",
+  "cpp/include/flexser/formats/midi.hpp",
+  "cpp/include/flexser/formats/png.hpp",
+  "cpp/include/flexser/formats/toml.hpp",
   "cpp/include/flexser/formats/xml.hpp",
+  "cpp/include/flexser/formats/yaml.hpp",
 ]
 max_lines = 260
 reason = "Streaming format bindings must stay thin declarative specifications (~25-250 production SLOC); push shared mechanics into core/."

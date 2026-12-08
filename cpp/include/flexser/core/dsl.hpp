@@ -180,6 +180,12 @@ struct SafeInputWindow {
         return SafeInputWindow{p, e, (sv.size() >= Margin) ? (e - Margin) : p, bom_off};
     }
 
+    [[nodiscard]] FLEXSER_AINLINE static constexpr SafeInputWindow from_binary(std::string_view sv) noexcept {
+        const char* const p = sv.data();
+        const char* const e = p + sv.size();
+        return SafeInputWindow{p, e, (sv.size() >= Margin) ? (e - Margin) : p, 0u};
+    }
+
     [[nodiscard]] FLEXSER_AINLINE static constexpr SafeInputWindow from_stripped(
         std::string_view sv, size_t bom_off) noexcept {
         const char* const p = sv.data();

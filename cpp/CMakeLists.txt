@@ -89,13 +89,11 @@ add_library(flexser STATIC
     src/core/core_runtime.cpp
     src/core/brace_runtime.cpp
     src/core/block_runtime.cpp
+    src/core/binary_runtime.cpp
     src/core/line_runtime.cpp
     src/core/markup_runtime.cpp
     src/core/xpath.cpp
-    src/formats/xml.cpp
-    src/formats/toml.cpp
-    src/formats/yaml.cpp
-)
+    )
 add_library(flexser::flexser ALIAS flexser)
 
 target_include_directories(flexser PUBLIC

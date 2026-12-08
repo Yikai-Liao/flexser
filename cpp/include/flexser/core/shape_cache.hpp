@@ -244,16 +244,29 @@ inline constexpr std::array<bool, 256> kDisallowedPlainFirstLut = []() consteval
         const uint64_t w = flexser::detail::load_u64_le(s0 + off);
         const uint64_t lt20 = (w - (kOne * 0x20u)) & ~w & kHi;
         const uint64_t xc = w ^ kCol, xh = w ^ kHash, xd = w ^ kDel;
-        const uint64_t m = lt20 | ((xc - kOne) & ~xc & kHi) | ((xh - kOne) & ~xh & kHi) | ((xd - kOne) & ~xd & kHi);
+        uint64_t m = lt20 | ((xc - kOne) & ~xc & kHi) | ((xh - kOne) & ~xh & kHi) | ((xd - kOne) & ~xd & kHi);
         if (m == 0ULL) [[likely]] { hi_acc |= w; continue; }
-        const size_t in_w = static_cast<size_t>(std::countr_zero(m) >> 3);
-        if (in_w > 0u) hi_acc |= (w << ((8u - in_w) * 8u));
-        const size_t hit = off + in_w;
-        if (hit == 0u || s0[hit] != '\n' || s0[hit - 1u] == ' ') [[unlikely]] return false;
-        if ((hi_acc & kHi) != 0ULL) saw_non_ascii = true;
-        out_len = static_cast<uint32_t>(hit);
-        p = s0 + hit;
-        return true;
+        while (m != 0ULL) {
+            const size_t in_w = static_cast<size_t>(std::countr_zero(m) >> 3);
+            const size_t hit = off + in_w;
+            const char ch = s0[hit];
+            if (ch == ':' && s0[hit + 1u] != ' ' && s0[hit + 1u] != '\t' &&
+                s0[hit + 1u] != '\n' && s0[hit + 1u] != '\r') {
+                m &= (m - 1ULL);
+                continue;
+            }
+            if (ch == '#' && hit > 0u && s0[hit - 1u] != ' ' && s0[hit - 1u] != '\t') {
+                m &= (m - 1ULL);
+                continue;
+            }
+            if (in_w > 0u) hi_acc |= (w << ((8u - in_w) * 8u));
+            if (hit == 0u || ch != '\n' || s0[hit - 1u] == ' ' || s0[hit - 1u] == '\t') [[unlikely]] return false;
+            if ((hi_acc & kHi) != 0ULL) saw_non_ascii = true;
+            out_len = static_cast<uint32_t>(hit);
+            p = s0 + hit;
+            return true;
+        }
+        hi_acc |= w;
     }
     return false;
 }
