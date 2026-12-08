@@ -834,6 +834,33 @@ template <typename Codec, typename PtrT, typename AggT>
     PtrT& __restrict q, const PtrT safe_end, const PtrT end,
     bool chk_u8, bool forbid_views, AggT& obj);
 
+template <typename Codec, size_t K, size_t I, typename AggT, typename FirstKeys, typename NextKeys, typename PtrT, typename FieldT>
+[[nodiscard]] FLEXSER_AINLINE bool try_decode_struct_field_k(
+    PtrT& __restrict q, const PtrT safe_end, const PtrT end,
+    bool chk_u8, bool forbid_views, FieldT& fref) {
+    constexpr auto& ent = (K == 0u) ? FirstKeys::kEntries[I] : NextKeys::kEntries[I];
+    if (q >= safe_end) [[unlikely]] return false;
+    if (dsl::detail::match_bytes_unchecked<ent.len>(reinterpret_cast<const char*>(q), ent.bytes.data())) [[likely]] {
+        q += ent.len;
+    } else if constexpr (requires { Codec::template try_match_alt_key_reg<K, I, AggT>(q, safe_end); }) {
+        if (!Codec::template try_match_alt_key_reg<K, I, AggT>(q, safe_end)) [[unlikely]] return false;
+    } else return false;
+    using FT = std::remove_cvref_t<FieldT>;
+    if constexpr (reflect::ReflectableAggregate<FT>)
+        return try_decode_struct_reg<Codec>(q, safe_end, end, chk_u8, forbid_views, fref);
+    else
+        return Codec::try_read_scalar_reg(q, safe_end, end, chk_u8, forbid_views, fref);
+}
+
+template <typename Codec, bool kSorted, typename FirstKeys, typename NextKeys, typename PtrT, typename AggT, typename RefsT, size_t... Ks>
+[[nodiscard]] FLEXSER_AINLINE bool try_decode_struct_fields_seq(
+    PtrT& __restrict q, const PtrT safe_end, const PtrT end,
+    bool chk_u8, bool forbid_views, RefsT& refs, std::index_sequence<Ks...>) {
+    constexpr auto kPerm = sorted_field_perm<AggT, kSorted>();
+    return (try_decode_struct_field_k<Codec, Ks, kPerm[Ks], AggT, FirstKeys, NextKeys>(
+                q, safe_end, end, chk_u8, forbid_views, std::get<kPerm[Ks]>(refs)) && ...);
+}
+
 template <typename Codec, typename PtrT, typename AggT>
 [[nodiscard]] FLEXSER_AINLINE bool try_decode_struct_fields_reg(
     PtrT& __restrict q, const PtrT safe_end, const PtrT end,
@@ -847,27 +874,9 @@ template <typename Codec, typename PtrT, typename AggT>
     using NextKeys  = core::PreFormattedKeys<AggT, Codec::kNextKeySpec>;
     if constexpr (!FirstKeys::kAllBounded || !NextKeys::kAllBounded) return false;
     else {
-        constexpr auto kPerm = sorted_field_perm<AggT, kSorted>();
         auto refs = reflect::detail::tie_fields<N>(obj);
-        return [&]<size_t... Ks>(std::index_sequence<Ks...>) __attribute__((always_inline)) -> bool {
-            auto step_k = [&]<size_t K>() __attribute__((always_inline)) -> bool {
-                constexpr size_t I = kPerm[K];
-                constexpr auto& ent = (K == 0u) ? FirstKeys::kEntries[I] : NextKeys::kEntries[I];
-                if (q >= safe_end) [[unlikely]] return false;
-                if (dsl::detail::match_bytes_unchecked<ent.len>(reinterpret_cast<const char*>(q), ent.bytes.data())) [[likely]] {
-                    q += ent.len;
-                } else if constexpr (requires { Codec::template try_match_alt_key_reg<K, I, AggT>(q, safe_end); }) {
-                    if (!Codec::template try_match_alt_key_reg<K, I, AggT>(q, safe_end)) [[unlikely]] return false;
-                } else return false;
-                auto& fref = std::get<I>(refs);
-                using FT = std::remove_cvref_t<decltype(fref)>;
-                if constexpr (reflect::ReflectableAggregate<FT>)
-                    return try_decode_struct_reg<Codec>(q, safe_end, end, chk_u8, forbid_views, fref);
-                else
-                    return Codec::try_read_scalar_reg(q, safe_end, end, chk_u8, forbid_views, fref);
-            };
-            return (step_k.template operator()<Ks>() && ...);
-        }(std::make_index_sequence<N>{});
+        return try_decode_struct_fields_seq<Codec, kSorted, FirstKeys, NextKeys, PtrT, AggT>(
+            q, safe_end, end, chk_u8, forbid_views, refs, std::make_index_sequence<N>{});
     }
 }
 

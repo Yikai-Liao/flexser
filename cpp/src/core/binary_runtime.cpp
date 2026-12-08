@@ -182,6 +182,53 @@ void md5_128(const uint8_t* data, size_t len, uint8_t out16[16]) noexcept {
     }
 }
 
+struct Md5Hasher {
+    uint32_t st[4] = {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u};
+    uint8_t buf[64]{};
+    size_t buf_len = 0;
+    uint64_t total_len = 0;
+
+    void update(const uint8_t* data, size_t len) noexcept {
+        total_len += len;
+        size_t off = 0;
+        if (buf_len > 0u) {
+            const size_t take = std::min<size_t>(64u - buf_len, len);
+            std::memcpy(buf + buf_len, data, take);
+            buf_len += take;
+            off += take;
+            if (buf_len == 64u) {
+                md5_block(buf, st);
+                buf_len = 0;
+            }
+        }
+        while (off + 64u <= len) {
+            md5_block(data + off, st);
+            off += 64u;
+        }
+        if (off < len) {
+            buf_len = len - off;
+            std::memcpy(buf, data + off, buf_len);
+        }
+    }
+
+    void finish(uint8_t out16[16]) noexcept {
+        uint8_t tail[128]{};
+        if (buf_len > 0u) std::memcpy(tail, buf, buf_len);
+        tail[buf_len] = 0x80u;
+        const size_t pad_blocks = (buf_len >= 56u) ? 2u : 1u;
+        const uint64_t bit_len = total_len * 8ULL;
+        for (int i = 0; i < 8; ++i) tail[pad_blocks * 64u - 8u + i] = static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFu);
+        md5_block(tail, st);
+        if (pad_blocks == 2u) md5_block(tail + 64u, st);
+        for (int i = 0; i < 4; ++i) {
+            out16[i * 4 + 0] = static_cast<uint8_t>(st[i] & 0xFFu);
+            out16[i * 4 + 1] = static_cast<uint8_t>((st[i] >> 8) & 0xFFu);
+            out16[i * 4 + 2] = static_cast<uint8_t>((st[i] >> 16) & 0xFFu);
+            out16[i * 4 + 3] = static_cast<uint8_t>((st[i] >> 24) & 0xFFu);
+        }
+    }
+};
+
 namespace {
 
 constexpr uint16_t DEFLATE_LEN_BASE[29] = {
@@ -723,7 +770,15 @@ void encode_midi_core(flexser::detail::ByteSink& sink, const MidiFile& midi) {
         bool has_eot = false;
         for (size_t i = 0; i < trk.events.size(); ++i) {
             const auto& ev = trk.events[i];
-            write_vlq_u32(ts, ev.delta_ticks);
+            uint32_t rem_delta = ev.delta_ticks;
+            while (rem_delta > MAX_SMF_VLQ_VALUE) {
+                write_vlq_u32(ts, MAX_SMF_VLQ_VALUE);
+                ts.put_char('\xF7');
+                ts.put_char('\x00');
+                running = 0u;
+                rem_delta -= MAX_SMF_VLQ_VALUE;
+            }
+            write_vlq_u32(ts, rem_delta);
             if (ev.status < 0xF0u && ev.status >= 0x80u) {
                 if (ev.status != running) {
                     ts.put_char(static_cast<char>(ev.status));
@@ -906,7 +961,7 @@ constexpr uint8_t PNG_SIG[8] = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au,
         return Error{ErrorCode::InvalidSyntax, input.size(), "incomplete PNG stream (missing IHDR/PLTE/IDAT/IEND)"};
 
     const size_t pixel_bits = static_cast<size_t>(img.channels) * img.bit_depth;
-    const size_t bpp = (pixel_bits + 7u) >> 3;
+    const size_t bpp = std::max<size_t>(1u, (pixel_bits + 7u) >> 3);
     uint64_t expected_raw = 0;
     if (img.interlace == 0u) {
         expected_raw = uint64_t(img.height) * (1ULL + img.stride);
@@ -956,6 +1011,20 @@ constexpr uint8_t PNG_SIG[8] = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au,
                         const uint32_t dx = X0[pass] + px * DX[pass];
                         std::memcpy(pix.data() + size_t(dy) * img.stride + size_t(dx) * bpp,
                                     pass_pix.data() + size_t(py) * ps + size_t(px) * bpp, bpp);
+                    }
+                }
+            } else {
+                const uint32_t mask = (1u << pixel_bits) - 1u;
+                for (uint32_t py = 0; py < ph; ++py) {
+                    const uint32_t dy = Y0[pass] + py * DY[pass];
+                    const uint8_t* srow = pass_pix.data() + size_t(py) * ps;
+                    uint8_t* drow = pix.data() + size_t(dy) * img.stride;
+                    for (uint32_t px = 0; px < pw; ++px) {
+                        const uint32_t sbit = px * static_cast<uint32_t>(pixel_bits);
+                        const uint8_t val = static_cast<uint8_t>((srow[sbit >> 3] >> (8u - pixel_bits - (sbit & 7u))) & mask);
+                        const uint32_t dx = X0[pass] + px * DX[pass];
+                        const uint32_t dbit = dx * static_cast<uint32_t>(pixel_bits);
+                        drow[dbit >> 3] |= static_cast<uint8_t>(val << (8u - pixel_bits - (dbit & 7u)));
                     }
                 }
             }
@@ -1191,6 +1260,8 @@ void write_flac_utf8(flexser::detail::ByteSink& s, uint64_t v) {
     }
     if (wasted >= sub_bps) return false;
     const uint32_t eff_bps = sub_bps - wasted;
+    const int64_t sample_min = -(int64_t{1} << (eff_bps - 1u));
+    const int64_t sample_max = (int64_t{1} << (eff_bps - 1u)) - 1LL;
 
     if (type == 0u) {
         int64_t val = 0;
@@ -1214,6 +1285,7 @@ void write_flac_utf8(flexser::detail::ByteSink& s, uint64_t v) {
             else if (order == 3u) pred = 3 * dst[i - 1u] - 3 * dst[i - 2u] + dst[i - 3u];
             else if (order == 4u) pred = 4 * dst[i - 1u] - 6 * dst[i - 2u] + 4 * dst[i - 3u] - dst[i - 4u];
             dst[i] += pred;
+            if (dst[i] < sample_min || dst[i] > sample_max) return false;
         }
     } else if (type >= 32u) {
         const uint32_t order = (type - 32u) + 1u;
@@ -1235,12 +1307,15 @@ void write_flac_utf8(flexser::detail::ByteSink& s, uint64_t v) {
             int64_t sum = 0;
             for (uint32_t j = 0; j < order; ++j) sum += coeffs[j] * dst[i - 1u - j];
             dst[i] += (sum >> qshift);
+            if (dst[i] < sample_min || dst[i] > sample_max) return false;
         }
     } else {
         return false;
     }
     if (wasted > 0u) {
-        for (uint32_t i = 0; i < block_size; ++i) dst[i] <<= wasted;
+        for (uint32_t i = 0; i < block_size; ++i) {
+            dst[i] = static_cast<int64_t>(static_cast<uint64_t>(dst[i]) << wasted);
+        }
     }
     return true;
 }
@@ -1317,9 +1392,23 @@ void compute_flac_pcm_md5(std::span<const int32_t> samples, uint8_t bps, uint8_t
         p += mlen;
     }
 
+    constexpr uint64_t MAX_FLAC_PCM_BYTES = 134217728ULL;
+    const size_t bytes_per_sample = (audio.bits_per_sample + 7u) / 8u;
+    bool has_nonzero_md5 = false;
+    for (uint8_t b : audio.md5) if (b != 0u) { has_nonzero_md5 = true; break; }
+
     std::vector<int32_t> all_pcm;
-    if (audio.total_samples > 0u && audio.total_samples <= 16777216ULL)
+    if (out && audio.total_samples > 0u) {
+        const uint64_t est_bytes = audio.total_samples * uint64_t(audio.channels) * uint64_t(bytes_per_sample);
+        if (est_bytes > MAX_FLAC_PCM_BYTES)
+            return Error{ErrorCode::InputTooLarge, 18u, "FLAC decoded PCM exceeds 128 MiB limit"};
         all_pcm.reserve(static_cast<size_t>(audio.total_samples) * audio.channels);
+    }
+
+    Md5Hasher md5_hasher{};
+    std::vector<uint8_t> frame_md5_buf;
+    uint64_t total_frame_samples = 0;
+    uint64_t total_pcm_bytes = 0;
 
     std::array<std::vector<int64_t>, 8> ch_buf{};
     for (uint8_t c = 0; c < audio.channels; ++c) ch_buf[c].resize(std::max<uint32_t>(audio.max_block_size, 65536u));
@@ -1408,23 +1497,42 @@ void compute_flac_pcm_md5(std::span<const int32_t> samples, uint8_t bps, uint8_t
             }
         }
 
-        for (uint32_t i = 0; i < block_size; ++i) {
-            for (uint8_t c = 0; c < frame_ch; ++c) all_pcm.push_back(static_cast<int32_t>(ch_buf[c][i]));
+        const uint64_t frame_pcm_bytes = uint64_t(block_size) * uint64_t(frame_ch) * uint64_t(bytes_per_sample);
+        if (total_pcm_bytes + frame_pcm_bytes > MAX_FLAC_PCM_BYTES)
+            return Error{ErrorCode::InputTooLarge, static_cast<size_t>(fstart - base), "FLAC decoded PCM exceeds 128 MiB limit"};
+        if (audio.total_samples > 0u && total_frame_samples + block_size > audio.total_samples)
+            return Error{ErrorCode::InvalidSyntax, static_cast<size_t>(fstart - base), "FLAC decoded samples exceed STREAMINFO total_samples"};
+        total_frame_samples += block_size;
+        total_pcm_bytes += frame_pcm_bytes;
+
+        if (has_nonzero_md5) {
+            frame_md5_buf.resize(static_cast<size_t>(frame_pcm_bytes));
+            uint8_t* q = frame_md5_buf.data();
+            for (uint32_t i = 0; i < block_size; ++i) {
+                for (uint8_t c = 0; c < frame_ch; ++c) {
+                    const auto u = static_cast<uint32_t>(static_cast<int32_t>(ch_buf[c][i]));
+                    for (size_t b = 0; b < bytes_per_sample; ++b) *q++ = static_cast<uint8_t>((u >> (b * 8u)) & 0xFFu);
+                }
+            }
+            md5_hasher.update(frame_md5_buf.data(), frame_md5_buf.size());
+        }
+        if (out) {
+            for (uint32_t i = 0; i < block_size; ++i) {
+                for (uint8_t c = 0; c < frame_ch; ++c) all_pcm.push_back(static_cast<int32_t>(ch_buf[c][i]));
+            }
         }
         p = fstart + crc_span_len + 2u;
     }
 
-    bool has_nonzero_md5 = false;
-    for (uint8_t b : audio.md5) if (b != 0u) { has_nonzero_md5 = true; break; }
     if (has_nonzero_md5) {
         uint8_t actual_md5[16]{};
-        compute_flac_pcm_md5(all_pcm, audio.bits_per_sample, actual_md5);
+        md5_hasher.finish(actual_md5);
         if (std::memcmp(actual_md5, audio.md5.data(), 16u) != 0)
             return Error{ErrorCode::InvalidSyntax, 26u, "FLAC STREAMINFO PCM MD5 signature mismatch"};
     }
 
     if (out) {
-        audio.total_samples = (audio.channels > 0u) ? (all_pcm.size() / audio.channels) : 0u;
+        audio.total_samples = total_frame_samples;
         audio.set_samples_i32(all_pcm);
         *out = std::move(audio);
     }

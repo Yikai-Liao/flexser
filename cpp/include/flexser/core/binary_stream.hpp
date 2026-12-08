@@ -98,7 +98,7 @@ constexpr void encode_mid_side_i64(int32_t left, int32_t right, int64_t& out_mid
     out_side = l - r;
 }
 constexpr void decode_mid_side_i64(int64_t mid, int64_t side, int32_t& out_left, int32_t& out_right) noexcept {
-    const int64_t m2 = (mid << 1) | (side & 1LL);
+    const int64_t m2 = (mid * 2LL) + (side & 1LL);
     out_left = static_cast<int32_t>((m2 + side) >> 1);
     out_right = static_cast<int32_t>((m2 - side) >> 1);
 }
@@ -120,11 +120,12 @@ constexpr void decode_mid_side_i64(int64_t mid, int64_t side, int32_t& out_left,
 }
 
 inline void write_vlq_u32(flexser::detail::ByteSink& s, uint32_t v) {
-    uint8_t buf[5];
+    if (v > MAX_SMF_VLQ_VALUE) v = MAX_SMF_VLQ_VALUE;
+    uint8_t buf[MAX_SMF_VLQ_BYTES];
     size_t n = 1u;
     buf[0] = static_cast<uint8_t>(v & 0x7Fu);
     v >>= 7;
-    while (v > 0u && n < 5u) {
+    while (v > 0u && n < MAX_SMF_VLQ_BYTES) {
         buf[n++] = static_cast<uint8_t>((v & 0x7Fu) | 0x80u);
         v >>= 7;
     }

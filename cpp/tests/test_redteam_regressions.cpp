@@ -534,6 +534,34 @@ int main() {
         std::string bad_crc16 = flac_wire;
         bad_crc16.back() ^= 0x01;
         assert(!flexser::flac::validate(bad_crc16).has_value());
+
+        // Regression: negative mid-side stereo reconstruction without signed-shift UB
+        {
+            int64_t mid = 0, side = 0;
+            int32_t out_l = 0, out_r = 0;
+            flexser::core::binary::encode_mid_side_i64(-1000, -1001, mid, side);
+            assert(mid < 0);
+            flexser::core::binary::decode_mid_side_i64(mid, side, out_l, out_r);
+            assert(out_l == -1000 && out_r == -1001);
+        }
+
+        // Regression: MIDI delta-time 0x0FFFFFFF round-trip and > 0x0FFFFFFF split into valid SMF
+        {
+            flexser::midi::MidiFile mf{};
+            mf.format = 0u; mf.division = 480u;
+            flexser::midi::MidiTrack trk{};
+            trk.events.push_back({0x0FFFFFFFu, 0x90u, 60u, 100u, {}});
+            trk.events.push_back({0x10000000u, 0x80u, 60u, 0u, {}});
+            mf.tracks.push_back(std::move(trk));
+            const std::string midi_wire = flexser::to_midi(mf);
+            assert(flexser::midi::validate(midi_wire).has_value());
+            auto rt_m = flexser::from_midi<flexser::midi::MidiFile>(midi_wire).value();
+            assert(rt_m.tracks.size() == 1u);
+            assert(rt_m.tracks[0].events[0].delta_ticks == 0x0FFFFFFFu);
+            uint64_t total_ticks = 0;
+            for (const auto& ev : rt_m.tracks[0].events) total_ticks += ev.delta_ticks;
+            assert(total_ticks == uint64_t{0x0FFFFFFFu} + uint64_t{0x10000000u});
+        }
     }
 
     std::cout << "ALL 24 RED-TEAM REGRESSION SUITES PASSED!\n";
