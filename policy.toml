@@ -123,3 +123,21 @@ files = [
 ]
 max_lines = 260
 reason = "Streaming format bindings must stay thin declarative specifications (~25-250 production SLOC); push shared mechanics into core/."
+
+[code.languages.rust]
+core = ["rust/flexser/src/core/*.rs"]
+
+[code.languages.rust.subsystems]
+core_engines = ["rust/flexser/src/core/*.rs"]
+
+[[boundaries]]
+name = "strict-rust-simd-containment"
+files = ["rust/flexser/src/formats/*.rs", "rust/flexser/src/lib.rs"]
+forbid_patterns = ["fearless_simd"]
+reason = "Zero fearless_simd leakage outside rust/flexser/src/core/."
+
+[[max_loc]]
+name = "rust-streaming-format-bindings-concise"
+files = ["rust/flexser/src/formats/*.rs"]
+max_lines = 260
+reason = "Rust format dialect files must stay thin declarative bindings over shared core/ engines (<= 260 lines)."
