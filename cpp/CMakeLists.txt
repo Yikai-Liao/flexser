@@ -85,15 +85,26 @@ function(flexser_apply_warnings target_name)
     endif()
 endfunction()
 
-add_library(flexser STATIC
+set(FLEXSER_SOURCES
     src/core/core_runtime.cpp
     src/core/brace_runtime.cpp
     src/core/block_runtime.cpp
-    src/core/binary_runtime.cpp
     src/core/line_runtime.cpp
     src/core/markup_runtime.cpp
     src/core/xpath.cpp
-    )
+)
+foreach(_opt_src
+    src/core/binary_runtime.cpp
+    src/formats/toml.cpp
+    src/formats/xml.cpp
+    src/formats/yaml.cpp
+)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_opt_src}")
+        list(APPEND FLEXSER_SOURCES "${_opt_src}")
+    endif()
+endforeach()
+
+add_library(flexser STATIC ${FLEXSER_SOURCES})
 add_library(flexser::flexser ALIAS flexser)
 
 target_include_directories(flexser PUBLIC
