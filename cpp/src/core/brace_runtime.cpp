@@ -291,6 +291,23 @@ template <bool BuildTape>
     return false;
 #else
     if (p >= safe_end || *p != '[') return false;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    static constexpr uint8_t kBitW[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t v_w  = vld1q_u8(kBitW);
+    const uint8x16_t v_lb = vdupq_n_u8(uint8_t('['));
+    const uint8x16_t v_rb = vdupq_n_u8(uint8_t(']'));
+    const uint8x16_t v_cm = vdupq_n_u8(uint8_t(','));
+    const uint8x16_t v_mn = vdupq_n_u8(uint8_t('-'));
+    const uint8x16_t v_dt = vdupq_n_u8(uint8_t('.'));
+    const uint8x16_t v_z0 = vdupq_n_u8(uint8_t('0'));
+    const uint8x16_t v_10 = vdupq_n_u8(uint8_t(10));
+    auto mask4 = [v_w](uint8x16_t m0, uint8x16_t m1, uint8x16_t m2, uint8x16_t m3) noexcept -> uint64_t {
+        const uint8x16_t q = vpaddq_u8(
+            vpaddq_u8(vandq_u8(m0, v_w), vandq_u8(m1, v_w)),
+            vpaddq_u8(vandq_u8(m2, v_w), vandq_u8(m3, v_w)));
+        return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(q, q)), 0);
+    };
+#else
     namespace hn = hwy::HWY_NAMESPACE;
     const hn::FixedTag<uint8_t, 16> d16;
     const auto v_lb = hn::Set(d16, uint8_t('['));
@@ -300,10 +317,32 @@ template <bool BuildTape>
     const auto v_dt = hn::Set(d16, uint8_t('.'));
     const auto v_z0 = hn::Set(d16, uint8_t('0'));
     const auto v_10 = hn::Set(d16, uint8_t(10));
+#endif
 
     bool drained_any = false;
     while (p < safe_end && *p == '[') {
         const auto* const ptr = reinterpret_cast<const uint8_t*>(p);
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        const uint8x16_t v0 = vld1q_u8(ptr + 0);
+        const uint8x16_t v1 = vld1q_u8(ptr + 16);
+        const uint8x16_t v2 = vld1q_u8(ptr + 32);
+        const uint8x16_t v3 = vld1q_u8(ptr + 48);
+
+        uint64_t lb = mask4(vceqq_u8(v0, v_lb), vceqq_u8(v1, v_lb), vceqq_u8(v2, v_lb), vceqq_u8(v3, v_lb));
+        uint64_t rb = mask4(vceqq_u8(v0, v_rb), vceqq_u8(v1, v_rb), vceqq_u8(v2, v_rb), vceqq_u8(v3, v_rb));
+        uint64_t cm = mask4(vceqq_u8(v0, v_cm), vceqq_u8(v1, v_cm), vceqq_u8(v2, v_cm), vceqq_u8(v3, v_cm));
+        const uint64_t end_comma = cm & (rb << 1);
+        const uint64_t next_lb = (lb >> 1) | (static_cast<uint64_t>(p[64] == '[') << 63);
+        const uint64_t tuple_link = end_comma & next_lb;
+        if (tuple_link == 0ULL) break;
+
+        uint64_t mn = mask4(vceqq_u8(v0, v_mn), vceqq_u8(v1, v_mn), vceqq_u8(v2, v_mn), vceqq_u8(v3, v_mn));
+        uint64_t dt = mask4(vceqq_u8(v0, v_dt), vceqq_u8(v1, v_dt), vceqq_u8(v2, v_dt), vceqq_u8(v3, v_dt));
+        uint64_t dg = mask4(
+            vcltq_u8(vsubq_u8(v0, v_z0), v_10), vcltq_u8(vsubq_u8(v1, v_z0), v_10),
+            vcltq_u8(vsubq_u8(v2, v_z0), v_10), vcltq_u8(vsubq_u8(v3, v_z0), v_10));
+        uint64_t z0 = mask4(vceqq_u8(v0, v_z0), vceqq_u8(v1, v_z0), vceqq_u8(v2, v_z0), vceqq_u8(v3, v_z0));
+#else
         const auto v0 = hn::LoadU(d16, ptr + 0);
         const auto v1 = hn::LoadU(d16, ptr + 16);
         const auto v2 = hn::LoadU(d16, ptr + 32);
@@ -324,6 +363,7 @@ template <bool BuildTape>
             hn::Lt(hn::Sub(v0, v_z0), v_10), hn::Lt(hn::Sub(v1, v_z0), v_10),
             hn::Lt(hn::Sub(v2, v_z0), v_10), hn::Lt(hn::Sub(v3, v_z0), v_10));
         uint64_t z0 = simd::mask_bits_4x16(d16, hn::Eq(v0, v_z0), hn::Eq(v1, v_z0), hn::Eq(v2, v_z0), hn::Eq(v3, v_z0));
+#endif
 
         const uint64_t other = ~(lb | rb | cm | mn | dt | dg);
         const uint64_t bad_rb = rb & ~(tuple_link >> 1);
