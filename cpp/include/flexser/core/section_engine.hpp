@@ -1057,8 +1057,8 @@ template <typename T>
     T& out, bool& hard_err, Error& err) {
     hard_err = false;
     using Clean = std::remove_cvref_t<decltype(serde::detail::unwrap_all(out))>;
-    if constexpr (reflect::ReflectableAggregate<Clean> &&
-                  reflect::field_count_v<Clean> > 0u && reflect::field_count_v<Clean> <= 64u) {
+    if constexpr (reflect::ReflectableAggregate<Clean>) {
+        if constexpr (reflect::field_count_v<Clean> > 0u && reflect::field_count_v<Clean> <= 64u) {
         const auto win = dsl::SafeInputWindow<core::SAFE_SHAPE_READ_MARGIN>::from_stripped(sv, bom);
         const char* const base = win.base;
         const char* const end = win.end;
@@ -1213,6 +1213,7 @@ template <typename T>
         }
         if (!check_utf8()) { hard_err = true; return false; }
         return true;
+        }
     }
     return false;
 }

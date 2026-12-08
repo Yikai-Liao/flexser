@@ -1458,8 +1458,8 @@ template <typename T>
     std::string_view raw_input, bool forbid_views, bool validate_utf8, T& out, bool& hard_err, Error& err) {
     hard_err = false;
     using Clean = std::remove_cvref_t<decltype(serde::detail::unwrap_all(out))>;
-    if constexpr (reflect::ReflectableAggregate<Clean> &&
-                  reflect::field_count_v<Clean> > 0u && reflect::field_count_v<Clean> <= 64u) {
+    if constexpr (reflect::ReflectableAggregate<Clean>) {
+        if constexpr (reflect::field_count_v<Clean> > 0u && reflect::field_count_v<Clean> <= 64u) {
         const auto win = dsl::SafeInputWindow<SAFE_SHAPE_READ_MARGIN>::from_raw(raw_input);
         if (!win.has_safe_zone()) return false;
         const std::string_view sv = win.view();
@@ -1520,6 +1520,7 @@ template <typename T>
         if (!ok || !finished || p != end) return false;
         if (validate_utf8 && saw_non_ascii && !check_yaml_utf8(sv, bom, err)) { hard_err = true; return false; }
         return true;
+        }
     }
     return false;
 }
@@ -1552,8 +1553,8 @@ template <typename T>
         if (!ok || !finished || p != end) return false;
         if (validate_utf8 && saw_non_ascii && !check_yaml_utf8(sv, bom, err)) { hard_err = true; return false; }
         return true;
-    } else if constexpr (reflect::ReflectableAggregate<Clean> &&
-                         reflect::field_count_v<Clean> > 0u && reflect::field_count_v<Clean> <= 64u) {
+    } else if constexpr (reflect::ReflectableAggregate<Clean>) {
+        if constexpr (reflect::field_count_v<Clean> > 0u && reflect::field_count_v<Clean> <= 64u) {
         bool flat_ok = false;
         (void)sink.template enter_object<false>(0u, bom, [&](auto& root_obj, Error&) {
             flat_ok = try_decode_flat_struct_scope<YAML_PLAIN_SPEC>(
@@ -1634,6 +1635,7 @@ template <typename T>
         if (!ok || deopt || p != end) return false;
         if (validate_utf8 && saw_non_ascii && !check_yaml_utf8(sv, bom, err)) { hard_err = true; return false; }
         return true;
+        }
     }
     return false;
 }
