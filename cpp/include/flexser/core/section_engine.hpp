@@ -166,7 +166,7 @@ struct TomlLexer {
     }
     FLEXSER_AINLINE bool newline() noexcept {
         if (cur < end && *cur == '\n') { ++cur; return true; }
-        if (cur + 1 < end && cur[0] == '\r' && cur[1] == '\n') { cur += 2; return true; }
+        if (static_cast<size_t>(end - cur) >= 2u && cur[0] == '\r' && cur[1] == '\n') { cur += 2; return true; }
         return false;
     }
     [[nodiscard]] FLEXSER_AINLINE bool comment() noexcept {
@@ -263,7 +263,7 @@ struct TomlLexer {
                 if (!read_escape(decoded, multiline)) return false;
                 chunk = cur; changed = true; continue;
             }
-            if (c == '\r' && multiline && cur + 1 < end && cur[1] == '\n') {
+            if (c == '\r' && multiline && static_cast<size_t>(end - cur) >= 2u && cur[1] == '\n') {
                 decoded.append(chunk, static_cast<size_t>(cur - chunk));
                 decoded.push_back('\n');
                 cur += 2; chunk = cur; changed = true; continue;
@@ -554,13 +554,13 @@ private:
     }
 
     template <typename SubT>
-    [[nodiscard]] bool parse_section_statements(TomlLexer& lx, uint32_t sid, SubT& target) {
+    [[nodiscard]] bool parse_section_statements(TomlLexer& lx, uint32_t sid, SubT& target, size_t base_depth = 0u) {
         bind_scope_once(sid, target);
         if (try_fast_flat_section(sid, target)) return true;
         for (;;) {
             if (!lx.skip_lines()) return fail_syntax();
             if (cur_ == end_ || *cur_ == '[') return true;
-            if (!parse_assignment(lx, sid, target, 0u)) return false;
+            if (!parse_assignment(lx, sid, target, base_depth)) return false;
             if (!lx.end_statement()) return fail_syntax();
         }
     }
@@ -744,11 +744,7 @@ private:
     [[nodiscard]] bool dispatch_header_path(
         TomlLexer& lx, const HeaderSeg* segs, size_t nsegs, size_t idx, uint32_t parent_sid, CurT& cur_target) {
         if (idx == nsegs) {
-            return parse_section_statements(lx, parent_sid, cur_target);
-        }
-        if (idx > 16u) {
-            SkipSectionTarget skip{};
-            return parse_section_statements(lx, segs[nsegs - 1u].scope_id, skip);
+            return parse_section_statements(lx, parent_sid, cur_target, nsegs);
         }
         return step_target(parent_sid, segs[idx], cur_target, [&](auto& next_target) -> bool {
             return dispatch_header_path(lx, segs, nsegs, idx + 1u, segs[idx].scope_id, next_target);
@@ -757,13 +753,13 @@ private:
 
     [[nodiscard]] bool parse_root_loop(TomlLexer& lx) {
         auto& root_clean = serde::detail::unwrap_all(root_out_);
-        if (!parse_section_statements(lx, 0u, root_clean)) return false;
+        if (!parse_section_statements(lx, 0u, root_clean, 0u)) return false;
 
         while (cur_ < end_) {
             using RootAgg = std::remove_cvref_t<decltype(root_clean)>;
             if constexpr (!std::same_as<RootAgg, SkipSectionTarget> && reflect::ReflectableAggregate<RootAgg>) {
                 if constexpr (reflect::field_count_v<RootAgg> > 0u) {
-                if (cur_ + 4 < end_ && cur_[0] == '[' && cur_[1] != '[') {
+                if (static_cast<size_t>(end_ - cur_) > 4u && cur_[0] == '[' && cur_[1] != '[') {
                     const char* s0 = cur_ + 1u;
                     const char* q = s0;
                     while (q < end_ && kIdentByteLut[static_cast<uint8_t>(*q)]) ++q;
@@ -1106,7 +1102,7 @@ template <typename T>
             while (p < end) {
                 while (p < end && *p == '\n') ++p;
                 if (p >= end) break;
-                if (p + 3 >= end || *p != '[') { deopt = true; return false; }
+                if (static_cast<size_t>(end - p) < 4u || *p != '[') { deopt = true; return false; }
                 const size_t hdr_off = bom + static_cast<size_t>(p - base);
 
                 if (p[1] == '[') {
@@ -1114,7 +1110,7 @@ template <typename T>
                     const char* q = s0;
                     while (q < end && core::kIdentByteLut[static_cast<uint8_t>(*q)]) ++q;
                     const auto slen = static_cast<size_t>(q - s0);
-                    if (slen == 0u || slen > 22u || q + 2 >= end || q[0] != ']' || q[1] != ']' || q[2] != '\n') {
+                    if (slen == 0u || slen > 22u || static_cast<size_t>(end - q) < 3u || q[0] != ']' || q[1] != ']' || q[2] != '\n') {
                         deopt = true; return false;
                     }
                     const std::string_view name(s0, slen);
@@ -1166,7 +1162,7 @@ template <typename T>
                 if (*q == '.') {
                     const char* const s1 = ++q;
                     while (q < end && core::kIdentByteLut[static_cast<uint8_t>(*q)]) ++q;
-                    if (q == s1 || q + 1 >= end || q[0] != ']' || q[1] != '\n') { deopt = true; return false; }
+                    if (q == s1 || static_cast<size_t>(end - q) < 2u || q[0] != ']' || q[1] != '\n') { deopt = true; return false; }
                     bool map_ok = false;
                     const bool k_ok = root_obj.on_key(ktok, [&](auto& sub_sink, Error& se) -> bool {
                         using SubTarget = std::remove_cvref_t<typename std::remove_cvref_t<decltype(sub_sink)>::target_type>;
@@ -1187,7 +1183,7 @@ template <typename T>
                         return false;
                     }, [&](Error&) noexcept { deopt = true; return false; }, re);
                     if (!k_ok || !map_ok) { if (re.code == ErrorCode::Ok) deopt = true; return false; }
-                } else if (q + 1 < end && q[0] == ']' && q[1] == '\n') {
+                } else if (static_cast<size_t>(end - q) >= 2u && q[0] == ']' && q[1] == '\n') {
                     p = q + 2u;
                     bool sec_ok = false;
                     const bool k_ok = root_obj.on_key(ktok, [&](auto& sub_sink, Error& se) {

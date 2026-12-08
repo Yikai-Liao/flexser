@@ -170,6 +170,19 @@ def verify_cpp_model_anchor(contract: dict) -> None:
         exp_s = l - r
         assert (mp["m"], mp["s"], mp["rl"], mp["rr"]) == (exp_m, exp_s, l, r), f"mid_side drift on {mp}"
 
+    lsb_w = int.from_bytes(bytes([0xA5, 0x3C, 0xF0, 0x0F, 0x55, 0xAA, 0x12, 0x34]), "little")
+    msb_w = int.from_bytes(bytes([0xA5, 0x3C, 0xF0, 0x0F, 0x55, 0xAA, 0x12, 0x34]), "big")
+    for bp in contract["bit_reader_probes"]:
+        n = bp["n"]
+        exp_lp0 = 0 if n == 0 else (lsb_w & (0xFFFFFFFF if n == 32 else ((1 << n) - 1)))
+        exp_lbuf = lsb_w if n == 0 else ((lsb_w >> n) & MASK64)
+        exp_lp1 = exp_lbuf & 0xFFFFFFFF
+        exp_mp0 = 0 if n == 0 else ((msb_w >> (64 - n)) & 0xFFFFFFFF)
+        exp_mbuf = msb_w if n == 0 else ((msb_w << n) & MASK64)
+        exp_mp1 = (exp_mbuf >> 32) & 0xFFFFFFFF
+        assert (bp["lsb_p0"], bp["lsb_cnt"], bp["lsb_p1"]) == (exp_lp0, 64 - n, exp_lp1), f"LSB bit_reader drift on {bp}"
+        assert (bp["msb_p0"], bp["msb_cnt"], bp["msb_p1"]) == (exp_mp0, 64 - n, exp_mp1), f"MSB bit_reader drift on {bp}"
+
 
 def prove_unsat(name: str, build_negation: Callable[[Solver], None]) -> float:
     t0 = time.perf_counter()
@@ -565,13 +578,54 @@ def run_all_proofs(contract: dict) -> list[tuple[str, float]]:
     add_proof("T14_simd_numeric_tuple_carry_firewall", p_tuple_dot_firewall)
 
     def p_bit_reservoir_shift(s: Solver) -> None:
-        cnt, n = Int("cnt"), Int("n")
-        s.add(cnt >= 0, cnt <= 64, n >= 0, n <= 32, n <= cnt)
-        lsb_peek_bad = And(n > 0, n < 32, Or(n < 0, n >= 64))
-        msb_peek_bad = And(n > 0, Or(64 - n < 0, 64 - n >= 64))
-        drop_bad = And(n > 0, n < 64, Or(n < 0, n >= 64))
-        next_cnt = cnt - n
-        s.add(Or(lsb_peek_bad, msb_peek_bad, drop_bad, next_cnt < 0, next_cnt > 64))
+        buf = BitVec("bit_buf", 64)
+
+        def lsb_peek(b, n: int):
+            if n == 0:
+                return BitVecVal(0, 64)
+            mask = 0xFFFFFFFF if n == 32 else ((1 << n) - 1)
+            return b & BitVecVal(mask, 64)
+
+        def lsb_drop(b, n: int):
+            if n == 0:
+                return b
+            if n == 64:
+                return BitVecVal(0, 64)
+            assert 1 <= n <= 63
+            return LShR(b, n)
+
+        def msb_peek(b, n: int):
+            if n == 0:
+                return BitVecVal(0, 64)
+            assert 1 <= 64 - n <= 63
+            return LShR(b, 64 - n)
+
+        def msb_drop(b, n: int):
+            if n == 0:
+                return b
+            if n == 64:
+                return BitVecVal(0, 64)
+            assert 1 <= n <= 63
+            return b << n
+
+        mismatches = []
+        for n1 in range(0, 33):
+            lb1 = lsb_drop(buf, n1)
+            mb1 = msb_drop(buf, n1)
+            lp1 = lsb_peek(buf, n1)
+            mp1 = msb_peek(buf, n1)
+            for n2 in range(0, 33):
+                ntot = n1 + n2
+                tot_mask = MASK64 if ntot == 64 else ((1 << ntot) - 1)
+                lsb_comb = lp1 | (lsb_peek(lb1, n2) << n1)
+                lsb_exp = BitVecVal(0, 64) if ntot == 0 else (buf & BitVecVal(tot_mask, 64))
+                msb_comb = (mp1 << n2) | msb_peek(mb1, n2)
+                msb_exp = BitVecVal(0, 64) if ntot == 0 else LShR(buf, 64 - ntot)
+                mismatches.append(lsb_comb != lsb_exp)
+                mismatches.append(lsb_drop(lb1, n2) != lsb_drop(buf, ntot))
+                mismatches.append(msb_comb != msb_exp)
+                mismatches.append(msb_drop(mb1, n2) != msb_drop(buf, ntot))
+        s.add(Or(*mismatches))
 
     add_proof("T15_bit_reservoir_shift_safety", p_bit_reservoir_shift)
 

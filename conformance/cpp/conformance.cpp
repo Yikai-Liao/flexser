@@ -192,6 +192,30 @@ void emit_formal_contract(std::ostream& os) {
            << ", \"m\": " << m << ", \"s\": " << s << ", \"rl\": " << rl << ", \"rr\": " << rr << "}"
            << (i + 1u < std::size(kMsSamples) ? "," : "") << "\n";
     }
+    os << "  ],\n";
+
+    static constexpr uint8_t kBitSample[8] = {0xA5u, 0x3Cu, 0xF0u, 0x0Fu, 0x55u, 0xAAu, 0x12u, 0x34u};
+    static constexpr uint32_t kBitSteps[] = {0u, 1u, 7u, 16u, 31u, 32u};
+    os << "  \"bit_reader_probes\": [\n";
+    for (size_t i = 0; i < std::size(kBitSteps); ++i) {
+        const uint32_t n = kBitSteps[i];
+        cb::VirtualChunkBitReader<true> lsb(kBitSample, 8u);
+        cb::VirtualChunkBitReader<false> msb(kBitSample, 8u);
+        lsb.refill();
+        msb.refill();
+        const uint32_t lp0 = lsb.peek_bits(n);
+        lsb.drop_bits(n);
+        const uint32_t lcnt = lsb.bits_available_in_buf();
+        const uint32_t lp1 = lsb.peek_bits(32u);
+        const uint32_t mp0 = msb.peek_bits(n);
+        msb.drop_bits(n);
+        const uint32_t mcnt = msb.bits_available_in_buf();
+        const uint32_t mp1 = msb.peek_bits(32u);
+        os << "    {\"n\": " << n
+           << ", \"lsb_p0\": " << lp0 << ", \"lsb_cnt\": " << lcnt << ", \"lsb_p1\": " << lp1
+           << ", \"msb_p0\": " << mp0 << ", \"msb_cnt\": " << mcnt << ", \"msb_p1\": " << mp1 << "}"
+           << (i + 1u < std::size(kBitSteps) ? "," : "") << "\n";
+    }
     os << "  ]\n}\n";
 }
 

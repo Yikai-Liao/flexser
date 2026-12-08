@@ -562,6 +562,26 @@ int main() {
             for (const auto& ev : rt_m.tracks[0].events) total_ticks += ev.delta_ticks;
             assert(total_ticks == uint64_t{0x0FFFFFFFu} + uint64_t{0x10000000u});
         }
+
+        // Regression: TOML EOF without trailing newline, short trailing '[', and >=18-segment typed paths
+        {
+            struct SimplePort { int port = 0; };
+            auto p1 = flexser::from_toml<SimplePort>("port = 42").value();
+            auto p2 = flexser::from_toml<SimplePort>("port = 42\n").value();
+            assert(p1.port == 42 && p2.port == 42);
+            assert(!flexser::from_toml<SimplePort>("port = 42\n[").has_value());
+
+            struct L18 { int val = 0; };
+            struct L17 { L18 s18; }; struct L16 { L17 s17; }; struct L15 { L16 s16; };
+            struct L14 { L15 s15; }; struct L13 { L14 s14; }; struct L12 { L13 s13; };
+            struct L11 { L12 s12; }; struct L10 { L11 s11; }; struct L09 { L10 s10; };
+            struct L08 { L09 s09; }; struct L07 { L08 s08; }; struct L06 { L07 s07; };
+            struct L05 { L06 s06; }; struct L04 { L05 s05; }; struct L03 { L04 s04; };
+            struct L02 { L03 s03; }; struct L01 { L02 s02; }; struct L00 { L01 s01; };
+            auto deep = flexser::from_toml<L00>(
+                "[s01.s02.s03.s04.s05.s06.s07.s08.s09.s10.s11.s12.s13.s14.s15.s16.s17.s18]\nval = 777").value();
+            assert(deep.s01.s02.s03.s04.s05.s06.s07.s08.s09.s10.s11.s12.s13.s14.s15.s16.s17.s18.val == 777);
+        }
     }
 
     std::cout << "ALL 24 RED-TEAM REGRESSION SUITES PASSED!\n";

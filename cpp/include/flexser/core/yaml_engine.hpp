@@ -1031,7 +1031,7 @@ private:
                                     const char* const ls = sp_p;
                                     while (sp_p < lim && *sp_p == ' ') ++sp_p;
                                     const int ind = static_cast<int>(sp_p - ls);
-                                    if (ind == seq_indent && sp_p + 1 < lim && sp_p[0] == '-' && sp_p[1] == ' ') {
+                                    if (ind == seq_indent && static_cast<size_t>(lim - sp_p) >= 2u && sp_p[0] == '-' && sp_p[1] == ' ') {
                                         q = sp_p;
                                         return ShapedSeqStep::Continue;
                                     }
@@ -1444,7 +1444,7 @@ template <typename ArrScopeT>
             const char* const ls = sp_p;
             while (sp_p < lim && *sp_p == ' ') ++sp_p;
             const int ind = static_cast<int>(sp_p - ls);
-            if (ind == seq_indent && sp_p + 1 < lim && sp_p[0] == '-' && sp_p[1] == ' ') {
+            if (ind == seq_indent && static_cast<size_t>(lim - sp_p) >= 2u && sp_p[0] == '-' && sp_p[1] == ' ') {
                 q = sp_p;
                 return ShapedSeqStep::Continue;
             }
@@ -1472,7 +1472,7 @@ template <typename T>
     dialect::DirectSink<T> sink(out, forbid_views);
 
     if constexpr (reflect::SequenceContainerLike<Clean> && !reflect::is_byte_vector_v<Clean>) {
-        if (p + 1 >= end || p[0] != '-' || p[1] != ' ') return false;
+        if (static_cast<size_t>(end - p) < 2u || p[0] != '-' || p[1] != ' ') return false;
         bool finished = false;
         const bool ok = sink.template enter_array<false>(0u, bom, [&](auto& arr, Error&) {
             finished = drain_yaml_block_seq(p, safe_end, end, saw_non_ascii, 0, arr);
@@ -1510,7 +1510,7 @@ template <typename T>
                 const char* const k0 = p;
                 if ((static_cast<uint8_t>((*p | 0x20) - 'a') > 25u) && *p != '_') { deopt = true; return false; }
                 while (p < end && kIdentByteLut[static_cast<uint8_t>(*p)]) ++p;
-                if (p == k0 || p + 1 >= end || p[0] != ':' || p[1] != '\n') { deopt = true; return false; }
+                if (p == k0 || static_cast<size_t>(end - p) < 2u || p[0] != ':' || p[1] != '\n') { deopt = true; return false; }
                 const std::string_view key_sv(k0, static_cast<size_t>(p - k0));
                 const int fidx = reflect::CompileTimeKeyMap<Clean>::lookup(key_sv, false);
                 if (fidx < 0 || (seen_root_mask & (1ULL << fidx)) != 0ULL) { deopt = true; return false; }
@@ -1524,7 +1524,7 @@ template <typename T>
 
                 const dialect::StringToken ktok{key_sv, dialect::StringOrigin::InputBorrowed, koff};
                 bool field_ok = false;
-                if (p + 1 < end && p[0] == '-' && p[1] == ' ') {
+                if (static_cast<size_t>(end - p) >= 2u && p[0] == '-' && p[1] == ' ') {
                     const bool k_ok = root_obj.on_key(ktok, [&](auto& sub_sink, Error& se) {
                         return sub_sink.template enter_array<false>(0u, bom + static_cast<size_t>(p - base), [&](auto& arr, Error&) {
                             field_ok = drain_yaml_block_seq(p, safe_end, end, saw_non_ascii, ind, arr);
