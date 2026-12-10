@@ -17,6 +17,13 @@
 #include <cstring>
 #include <string_view>
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
+#if defined(__PCLMUL__) && (defined(__x86_64__) || defined(_M_X64))
+#include <wmmintrin.h>
+#endif
+
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wshift-count-overflow" // upstream highway.h template warning
@@ -28,6 +35,19 @@
 
 namespace flexser::simd {
 namespace hwy_detail {
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+[[nodiscard]] FLEXSER_AINLINE uint64_t neon_pack_4x16(
+    uint8x16_t m0, uint8x16_t m1, uint8x16_t m2, uint8x16_t m3) noexcept {
+    alignas(16) static constexpr uint8_t kBitWeights[16] = {
+        1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t w = vld1q_u8(kBitWeights);
+    const uint8x16_t p01 = vpaddq_u8(vandq_u8(m0, w), vandq_u8(m1, w));
+    const uint8x16_t p23 = vpaddq_u8(vandq_u8(m2, w), vandq_u8(m3, w));
+    const uint8x16_t q = vpaddq_u8(p01, p23);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(q, q)), 0);
+}
+#endif
 
 HWY_BEFORE_NAMESPACE();
 
@@ -82,9 +102,16 @@ template <class D, class M>
 }
 
 [[nodiscard]] HWY_ATTR FLEXSER_AINLINE uint64_t prefix_xor64(uint64_t bitmask) noexcept {
-#if defined(HWY_NATIVE_AES) && HWY_TARGET != HWY_SCALAR
+#if defined(__ARM_FEATURE_CRYPTO) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+    const poly128_t prod = vmull_p64(static_cast<poly64_t>(bitmask), ~poly64_t{0});
+    return vgetq_lane_u64(vreinterpretq_u64_p128(prod), 0);
+#elif defined(__PCLMUL__) && (defined(__x86_64__) || defined(_M_X64))
+    const __m128i prod = _mm_clmulepi64_si128(
+        _mm_cvtsi64_si128(static_cast<int64_t>(bitmask)), _mm_set1_epi8(-1), 0x00);
+    return static_cast<uint64_t>(_mm_cvtsi128_si64(prod));
+#elif defined(HWY_NATIVE_AES) && HWY_TARGET != HWY_SCALAR
     namespace hn = hwy::HWY_NAMESPACE;
-    if constexpr (!HWY_HAVE_SCALABLE && hn::MaxLanes(hn::CappedTag<uint8_t, 64>()) >= 32) {
+    if constexpr (!HWY_HAVE_SCALABLE && hn::MaxLanes(hn::CappedTag<uint8_t, 64>()) >= 16) {
         const hn::FixedTag<uint64_t, 2> d64;
         return hn::GetLane(hn::CLMulLower(hn::Set(d64, bitmask), hn::Set(d64, ~uint64_t{0})));
     }
@@ -196,6 +223,9 @@ HWY_AFTER_NAMESPACE();
 using hwy_detail::ascii_prefix;
 using hwy_detail::mask_bits_4x16;
 using hwy_detail::mask_bits_u64;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+using hwy_detail::neon_pack_4x16;
+#endif
 using hwy_detail::prefix_xor64;
 using hwy_detail::prefix_xor_64;
 using hwy_detail::scan_escaped_prefix;

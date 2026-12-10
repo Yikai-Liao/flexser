@@ -152,8 +152,8 @@ template <typename T>
         const char* const base = win.base;
         const char* const end = win.end;
         const char* const safe_end = win.safe_end;
-        const char* p = base;
-        while (p < end && *p == '\n') ++p;
+        bool saw_non_ascii = false;
+        const char* p = core::skip_toml_blank_and_comments(base, end, saw_non_ascii);
         if (p + 5 >= end || p[0] != '[' || p[1] == '[') return false;
         const char* const s0_start = p + 1u;
         const char* q = s0_start;
@@ -162,9 +162,10 @@ template <typename T>
         const std::string_view s0(s0_start, static_cast<size_t>(q - s0_start));
         const char* const s1_start = ++q;
         while (q < end && core::kIdentByteLut[static_cast<uint8_t>(*q)]) ++q;
-        if (q == s1_start || q + 1 >= end || q[0] != ']' || q[1] != '\n') return false;
+        if (q == s1_start || q >= end || *q != ']') return false;
+        ++q;
+        if (q >= end || !core::consume_toml_line_end(q, end, saw_non_ascii)) return false;
 
-        bool saw_non_ascii = false;
         bool matched_map = false;
         dialect::DirectSink<T> sink(out, forbid_views);
         const size_t hdr_off = bom + static_cast<size_t>(p - base);
