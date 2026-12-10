@@ -31,6 +31,7 @@
 #include "formats/json.hpp"
 #include "formats/json5.hpp"
 #include "formats/msgpack.hpp"
+#include "formats/ndjson.hpp"
 #include "formats/properties.hpp"
 #include "formats/toml.hpp"
 #include "formats/xml.hpp"
@@ -80,6 +81,7 @@ using node_kind = NodeKind;
         case Format::Json:       return M_DEF(json); \
         case Format::Json5:      return M_DEF(json5); \
         case Format::Hjson:      return M_DEF(hjson); \
+        case Format::Ndjson:     return M_DEF(ndjson); \
         case Format::Csv:        return M_DEF(csv); \
         case Format::Toml:       return M_BOOL(toml); \
         case Format::Yaml:       return M_BOOL(yaml); \
@@ -177,6 +179,7 @@ FLEXSER_TOP_READ_OPTS(xml, xml::ParseOptions, xml::ParseOptions{})
 FLEXSER_TOP_READ_OPTS(json, json::ParseOptions, json::ParseOptions{})
 FLEXSER_TOP_READ_OPTS(json5, json5::ParseOptions, json5::ParseOptions{})
 FLEXSER_TOP_READ_OPTS(hjson, hjson::ParseOptions, hjson::ParseOptions{})
+FLEXSER_TOP_READ_OPTS(ndjson, ndjson::ParseOptions, ndjson::ParseOptions{})
 FLEXSER_TOP_READ_OPTS(csv, csv::ParseOptions, csv::ParseOptions{})
 FLEXSER_TOP_READ_OPTS(toml, bool, true)
 FLEXSER_TOP_READ_OPTS(yaml, bool, true)
@@ -195,6 +198,7 @@ template <typename T> [[nodiscard]] std::string to_xml(const T& val, std::string
 FLEXSER_TOP_WRITE(json)
 FLEXSER_TOP_WRITE(json5)
 FLEXSER_TOP_WRITE(hjson)
+FLEXSER_TOP_WRITE(ndjson)
 FLEXSER_TOP_WRITE(toml)
 FLEXSER_TOP_WRITE(yaml)
 FLEXSER_TOP_WRITE(ini)
@@ -205,6 +209,7 @@ FLEXSER_TOP_WRITE(deb822)
 FLEXSER_TOP_WRITE(bencode)
 
 template <typename T> void to_json_into(const T& val, std::string& out) { json::to_string_into(val, out); }
+template <typename T> void to_ndjson_into(const T& val, std::string& out) { ndjson::to_string_into(val, out); }
 template <typename T> void to_bencode_into(const T& val, std::string& out) { bencode::to_string_into(val, out); }
 template <typename T> [[nodiscard]] std::string to_msgpack(const T& val) { return msgpack::to_bytes(val); }
 template <typename T> void to_msgpack_into(const T& val, std::string& out) { msgpack::to_bytes_into(val, out); }

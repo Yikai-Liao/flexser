@@ -120,6 +120,6 @@ go run ./cmd/toml-test test -toml=1.0.0 '-decoder=/path/to/build/cpp/flexser_con
 
 Implemented as `flexser::flexser` (`STATIC`) with C++20 aggregate reflection, compile-time `PreFormattedKeys`, Google Highway SIMD compiled strictly inside `cpp/src/core/`, and zero external C parser or `libarrow` dependencies. See [`cpp/AGENTS.md`](../cpp/AGENTS.md) for C++20 implementation and sanitizer rules.
 
-### Rust (`rust/flexser/`, planned)
+### Rust (`rust/flexser/`)
 
-The planned native Rust implementation will share the exact wire-format, DOM tape, canonical Bencode, strict XML 1.0, TOML 1.0, YAML 1.2.2, MessagePack, and Arrow C Data Interface contracts above, using Rust lifetimes (`'de`) to enforce zero-copy borrows at compile time and passing the exact same `conformance/run_conformance.py` and `conformance/check_against_oracles.py` runners. See [`ROADMAP.md`](../ROADMAP.md).
+Implemented as the safe Rust `flexser` crate (`#[forbid(unsafe_code)] pub mod core;` with portable `fearless_simd` contained inside `src/core/`), sharing the exact 16-byte single-node-per-KV `TapeNode` layout, zero-copy `Document<'a>` borrows (`Cow<'a, [u8]>`), strict RFC 8259 JSON and NDJSON, strict W3C XML 1.0 Fifth Edition, canonical BEP-0003 Bencode, binary MessagePack, and ABI-stable `ArrowSchema` / `ArrowArray` C Data Interface contracts above, verified via `conformance/check_against_oracles.py`. See [`rust/AGENTS.md`](../rust/AGENTS.md).

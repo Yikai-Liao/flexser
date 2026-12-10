@@ -32,6 +32,7 @@ enum class Format : uint8_t {
     Csv,
     Json5,
     Hjson,
+    Ndjson,
 };
 
 enum class NodeKind : uint8_t {

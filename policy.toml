@@ -9,12 +9,15 @@ include = [
   "bench/catalog.toml",
   "bench/plans/*.toml",
   "conformance/formal/*.py",
+  "rust/flexser/src/**/*.rs",
+  "rust/flexser/tests/**/*.rs",
   ".github/workflows/*.yml",
 ]
 
 [symlinks]
 "CLAUDE.md" = "AGENTS.md"
 "cpp/CLAUDE.md" = "AGENTS.md"
+"rust/CLAUDE.md" = "AGENTS.md"
 
 [pins]
 bun_package_manager = true
@@ -65,11 +68,34 @@ xpath_and_markup = [
   "cpp/src/core/xpath.cpp",
 ]
 
+[code.languages.rust]
+core = ["rust/flexser/src/core/**/*.rs"]
+
+[code.languages.rust.subsystems]
+tape_and_columnar = [
+  "rust/flexser/src/core/mod.rs",
+  "rust/flexser/src/core/error.rs",
+  "rust/flexser/src/core/tape.rs",
+  "rust/flexser/src/core/columnar.rs",
+]
+simd_and_engines = [
+  "rust/flexser/src/core/simd_scan.rs",
+  "rust/flexser/src/core/brace_engine.rs",
+  "rust/flexser/src/core/markup_engine.rs",
+  "rust/flexser/src/core/tlv_engine.rs",
+]
+
 [[boundaries]]
 name = "strict-simd-containment"
 files = ["cpp/include/**/*.hpp", "cpp/src/formats/**/*.cpp"]
 forbid_imports = ["^hwy/", "simd_hwy_internal"]
 reason = "Zero Google Highway SIMD header leakage outside cpp/src/core/."
+
+[[boundaries]]
+name = "strict-rust-simd-containment"
+files = ["rust/flexser/src/formats/*.rs", "rust/flexser/src/lib.rs", "rust/flexser/src/arrow_ffi.rs"]
+forbid_patterns = ["fearless_simd"]
+reason = "Zero fearless_simd leakage outside rust/flexser/src/core/."
 
 [[boundaries]]
 name = "format-header-purity"
@@ -90,6 +116,7 @@ files = [
   "conformance/cpp/**/*.cpp",
   "conformance/*.py",
   "conformance/formal/*.py",
+  "rust/**/*.rs",
 ]
 forbid_patterns = ["/opt/homebrew", "/Users/", "/home/"]
 reason = "Use CMake config packages, PkgConfig, or FetchContent without machine-local paths."
@@ -115,11 +142,18 @@ files = [
   "cpp/include/flexser/formats/json.hpp",
   "cpp/include/flexser/formats/json5.hpp",
   "cpp/include/flexser/formats/msgpack.hpp",
+  "cpp/include/flexser/formats/ndjson.hpp",
   "cpp/include/flexser/formats/properties.hpp",
   "cpp/include/flexser/formats/xml.hpp",
 ]
 max_lines = 260
 reason = "Streaming format bindings must stay thin declarative specifications (~25-250 production SLOC); push shared mechanics into core/."
+
+[[max_loc]]
+name = "rust-streaming-format-bindings-concise"
+files = ["rust/flexser/src/formats/*.rs"]
+max_lines = 260
+reason = "Rust format dialect files must stay thin declarative bindings over shared core/ engines (<= 260 lines)."
 
 [[max_loc]]
 name = "core-public-headers-bounded"
