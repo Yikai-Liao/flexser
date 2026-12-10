@@ -158,9 +158,19 @@ template <bool BuildTape>
 template <bool BuildTape>
 [[nodiscard]] __attribute__((noinline)) bool unescape_quoted_inline(
     const char* s_start, const char* first_bs, const char* end_in, const char* base_in,
-    size_t bom, bool validate_utf8, StringArena* __restrict arena,
+    size_t bom, bool validate_utf8, bool prefix_has_hi, StringArena* __restrict arena,
     RawSpan& span, const char*& out_after_q, Error& err) {
     const size_t prefix_len = static_cast<size_t>(first_bs - s_start);
+    auto check_prefix_utf8_on_err = [&]() noexcept -> bool {
+        if (validate_utf8 && prefix_has_hi && !simd::is_valid_utf8_l1(s_start, prefix_len)) {
+            err = Error{ErrorCode::InvalidUtf8,
+                        bom + static_cast<size_t>(s_start - base_in) +
+                            utf8::valid_up_to(std::string_view(s_start, prefix_len)),
+                        "invalid UTF-8 in string"};
+            return true;
+        }
+        return false;
+    };
     if constexpr (BuildTape) {
         if (prefix_len < BRACE_UNESCAPE_INLINE_PREFIX_LIMIT) [[likely]] {
             uint64_t hi_post = 0ULL;
@@ -174,7 +184,8 @@ template <bool BuildTape>
             for (;;) {
                 const char* const bs_ptr = q;
                 if (q + 1 >= end_in) [[unlikely]] {
-                    err = Error{ErrorCode::UnclosedQuote, bom + static_cast<size_t>(end_in - base_in), "unclosed string"};
+                    if (!check_prefix_utf8_on_err())
+                        err = Error{ErrorCode::UnclosedQuote, bom + static_cast<size_t>(end_in - base_in), "unclosed string"};
                     return false;
                 }
                 const uint8_t esc = static_cast<uint8_t>(q[1]);
@@ -186,13 +197,16 @@ template <bool BuildTape>
                     char* up = dst + wpos;
                     size_t rel = 0;
                     if (!escape::detail::decode_u16_escape(q, static_cast<size_t>(end_in - q), rel, up)) [[unlikely]] {
-                        err = Error{ErrorCode::InvalidEscape, bom + static_cast<size_t>(bs_ptr - base_in), "invalid escape"};
+                        if (!check_prefix_utf8_on_err())
+                            err = Error{ErrorCode::InvalidEscape, bom + static_cast<size_t>(bs_ptr - base_in), "invalid escape"};
                         return false;
                     }
                     q += rel;
+                    if (validate_utf8 && static_cast<size_t>(up - (dst + wpos)) > 1u) hi_post |= 0x80ULL;
                     wpos = static_cast<size_t>(up - dst);
                 } else [[unlikely]] {
-                    err = Error{ErrorCode::InvalidEscape, bom + static_cast<size_t>(bs_ptr - base_in), "invalid escape"};
+                    if (!check_prefix_utf8_on_err())
+                        err = Error{ErrorCode::InvalidEscape, bom + static_cast<size_t>(bs_ptr - base_in), "invalid escape"};
                     return false;
                 }
                 while (q <= safe16 && wpos <= BRACE_UNESCAPE_INLINE_W16_MAX) {
@@ -232,16 +246,20 @@ template <bool BuildTape>
                     ++q;
                 }
                 if (wpos >= BRACE_UNESCAPE_INLINE_W1_LIMIT) [[unlikely]] break;
-                err = Error{ErrorCode::UnclosedQuote, bom + static_cast<size_t>(end_in - base_in), "unclosed string"};
+                if (!check_prefix_utf8_on_err())
+                    err = Error{ErrorCode::UnclosedQuote, bom + static_cast<size_t>(end_in - base_in), "unclosed string"};
                 return false;
             a_hit:
                 if (static_cast<uint8_t>(*q) < 0x20u) [[unlikely]] {
-                    err = Error{ErrorCode::InvalidSyntax, bom + static_cast<size_t>(q - base_in), "control char in string"};
+                    if (!check_prefix_utf8_on_err())
+                        err = Error{ErrorCode::InvalidSyntax, bom + static_cast<size_t>(q - base_in), "control char in string"};
                     return false;
                 }
                 if (*q == '\\') continue;
-                if (validate_utf8 && (hi_post & 0x8080808080808080ULL) != 0ULL &&
-                    !simd::is_valid_utf8_l1(dst + prefix_len, wpos - prefix_len)) [[unlikely]] break;
+                if (validate_utf8 && (prefix_has_hi || (hi_post & 0x8080808080808080ULL) != 0ULL)) {
+                    const size_t v_off = prefix_has_hi ? 0u : prefix_len;
+                    if (!simd::is_valid_utf8_l1(dst + v_off, wpos - v_off)) [[unlikely]] break;
+                }
                 arena->commit_used(aoff, wpos);
                 span = RawSpan{aoff, static_cast<uint32_t>(wpos), true};
                 out_after_q = q + 1u;
@@ -250,19 +268,73 @@ template <bool BuildTape>
             arena->commit_used(aoff, 0u);
         }
     }
+    if (check_prefix_utf8_on_err()) return false;
     uint32_t aoff = 0u;
     const char* out_data = nullptr;
     size_t out_len = 0, eoff = 0;
     bool escaped = false;
     const ErrorCode ec = dsl::detail::scan_or_unescape_quoted_wide(
         s_start, first_bs, end_in, '"', escape::kEscapeStrict,
-        validate_utf8, false, BuildTape, arena, nullptr, aoff, out_data, out_len, escaped, out_after_q, eoff, base_in);
+        validate_utf8, prefix_has_hi, BuildTape, arena, nullptr, aoff, out_data, out_len, escaped, out_after_q, eoff, base_in);
     if (ec != ErrorCode::Ok) [[unlikely]] {
         err = Error{ec, bom + eoff, "invalid string"};
         return false;
     }
     if constexpr (BuildTape) span = RawSpan{aoff, static_cast<uint32_t>(out_len), true};
     return true;
+}
+
+template <char Delim>
+[[nodiscard]] FLEXSER_AINLINE bool scan_coord_delim_gpr(
+    const char*& __restrict p, const char* const base_in, const char* const safe_end,
+    uint32_t& out_off, uint32_t& out_len, NodeKind& out_kind) noexcept {
+    if (static_cast<uint8_t>(*p) <= 0x20u) [[unlikely]] {
+        while (p < safe_end && dsl::detail::is_ws4(*p)) ++p;
+        if (p >= safe_end) return false;
+    }
+    const char* const n0 = p;
+    const uint32_t neg = (*n0 == '-') ? 1u : 0u;
+    const uint64_t wi = flexser::detail::load_u64_le(n0 + neg);
+    const uint64_t noni = num::detail::swar_non_digit_mask_u64(wi);
+    if (noni == 0ULL) [[unlikely]] return false;
+    const uint32_t ri = static_cast<uint32_t>(std::countr_zero(noni) >> 3);
+    if (ri == 0u || (ri > 1u && static_cast<uint8_t>(wi) == uint8_t('0'))) [[unlikely]] return false;
+    const uint8_t sep = static_cast<uint8_t>(wi >> (ri * 8u));
+    const uint32_t ilen = neg + ri;
+    out_off = static_cast<uint32_t>(n0 - base_in);
+    if (sep == uint8_t('.')) [[likely]] {
+        const uint32_t f_off = ilen + 1u;
+        const uint64_t wf = flexser::detail::load_u64_le(n0 + f_off);
+        const uint64_t nonf = num::detail::swar_non_digit_mask_u64(wf);
+        if (nonf == 0ULL) [[unlikely]] return false;
+        const uint32_t rf = static_cast<uint32_t>(std::countr_zero(nonf) >> 3);
+        if (rf == 0u) [[unlikely]] return false;
+        const uint8_t dbyte = static_cast<uint8_t>(wf >> (rf * 8u));
+        out_len = f_off + rf;
+        out_kind = NodeKind::Float;
+        if (dbyte == static_cast<uint8_t>(Delim)) [[likely]] {
+            p = n0 + out_len + 1u;
+            return true;
+        }
+        if (dbyte <= 0x20u && dsl::detail::is_ws4(static_cast<char>(dbyte))) {
+            const char* after = n0 + out_len + 1u;
+            while (after < safe_end && dsl::detail::is_ws4(*after)) ++after;
+            if (after < safe_end && *after == Delim) { p = after + 1u; return true; }
+        }
+        return false;
+    }
+    out_len = ilen;
+    out_kind = NodeKind::Int;
+    if (sep == static_cast<uint8_t>(Delim)) [[likely]] {
+        p = n0 + ilen + 1u;
+        return true;
+    }
+    if (sep <= 0x20u && dsl::detail::is_ws4(static_cast<char>(sep))) {
+        const char* after = n0 + ilen + 1u;
+        while (after < safe_end && dsl::detail::is_ws4(*after)) ++after;
+        if (after < safe_end && *after == Delim) { p = after + 1u; return true; }
+    }
+    return false;
 }
 
 template <bool BuildTape, bool AllowEmpty>
@@ -277,10 +349,14 @@ template <bool BuildTape, bool AllowEmpty>
         *out++ = TapeNode::make_container(NodeKind::Array, parent_idx, key.off, key.len, arr_idx + 1u, key.in_arena);
     }
     if constexpr (AllowEmpty) {
-        if (*q == ']') { ++q; p = q; return true; }
+        while (q < safe_end && dsl::detail::is_ws4(*q)) ++q;
+        if (q < safe_end && *q == ']') { ++q; p = q; return true; }
     }
     uint32_t cnt = 0u;
     for (;;) {
+        if (q < safe_end && static_cast<uint8_t>(*q) <= 0x20u) {
+            while (q < safe_end && dsl::detail::is_ws4(*q)) ++q;
+        }
         if (q >= safe_end) [[unlikely]] { out = saved_out; return false; }
         const uint32_t voff = static_cast<uint32_t>(q - base_in);
         uint32_t nlen = 0u;
@@ -290,6 +366,10 @@ template <bool BuildTape, bool AllowEmpty>
             *out++ = TapeNode::make_leaf(nk, arr_idx, 0u, 0u, voff, nlen, false, false, false);
         }
         ++cnt;
+        if (static_cast<uint8_t>(*q) <= 0x20u) {
+            while (q < safe_end && dsl::detail::is_ws4(*q)) ++q;
+            if (q >= safe_end) [[unlikely]] { out = saved_out; return false; }
+        }
         if (*q == ',') [[likely]] { ++q; q += (*q == ' '); continue; }
         if (*q == ']') [[likely]] { ++q; break; }
         out = saved_out;
@@ -339,21 +419,24 @@ template <bool BuildTape, bool AllowNested>
             if (vc != '"' || q >= safe_end) [[unlikely]] return false;
             const char* const s0 = ++q;
             const uint32_t voff = static_cast<uint32_t>(s0 - base_in);
-            if constexpr (AllowNested) {
-                if (fp.sub_slot_or_len >= 8u && fp.sub_slot_or_len <= 16u && s0[fp.sub_slot_or_len] == '"') [[likely]] {
-                    const uint64_t w0 = flexser::detail::load_u64_le(s0);
-                    const uint64_t wt = flexser::detail::load_u64_le(s0 + fp.sub_slot_or_len - 8u);
-                    const uint64_t mh = validate_utf8
-                        ? (simd::quote_bs_ctrl_hi_mask_u64<'"'>(w0) | simd::quote_bs_ctrl_hi_mask_u64<'"'>(wt))
-                        : (simd::quote_bs_ctrl_mask_u64<'"'>(w0) | simd::quote_bs_ctrl_mask_u64<'"'>(wt));
-                    if (mh == 0ULL) [[likely]] {
-                        if constexpr (BuildTape) {
-                            *out++ = TapeNode::make_leaf(
-                                NodeKind::String, obj_idx, koff, fp.key_len, voff, fp.sub_slot_or_len, false, false, false);
-                        }
-                        q = s0 + fp.sub_slot_or_len + 1u;
-                        return true;
+            if (fp.sub_slot_or_len >= 8u && fp.sub_slot_or_len <= 24u && s0[fp.sub_slot_or_len] == '"') [[likely]] {
+                const uint64_t w0 = flexser::detail::load_u64_le(s0);
+                const uint64_t wt = flexser::detail::load_u64_le(s0 + fp.sub_slot_or_len - 8u);
+                const uint64_t wm = (fp.sub_slot_or_len > 16u) ? flexser::detail::load_u64_le(s0 + 8u) : w0;
+                const uint64_t mh = validate_utf8
+                    ? (simd::quote_bs_ctrl_hi_mask_u64<'"'>(w0) |
+                       simd::quote_bs_ctrl_hi_mask_u64<'"'>(wm) |
+                       simd::quote_bs_ctrl_hi_mask_u64<'"'>(wt))
+                    : (simd::quote_bs_ctrl_mask_u64<'"'>(w0) |
+                       simd::quote_bs_ctrl_mask_u64<'"'>(wm) |
+                       simd::quote_bs_ctrl_mask_u64<'"'>(wt));
+                if (mh == 0ULL) [[likely]] {
+                    if constexpr (BuildTape) {
+                        *out++ = TapeNode::make_leaf(
+                            NodeKind::String, obj_idx, koff, fp.key_len, voff, fp.sub_slot_or_len, false, false, false);
                     }
+                    q = s0 + fp.sub_slot_or_len + 1u;
+                    return true;
                 }
             }
             uint64_t hi_acc = 0ULL;
@@ -376,28 +459,43 @@ template <bool BuildTape, bool AllowNested>
                     q = s0 + hit + 1u;
                     return true;
                 }
-                if constexpr (AllowNested) {
-                    if (ch == '\\') {
-                        if (validate_utf8 && (hi_acc & 0x8080808080808080ULL) != 0ULL &&
-                            !simd::is_valid_utf8_l1(s0, hit)) [[unlikely]] return false;
-                        RawSpan esc_sp{};
-                        const char* after_q = nullptr;
-                        Error dummy_err{};
-                        if (!unescape_quoted_inline<BuildTape>(
-                                s0, s0 + hit, end_in, base_in, bom, validate_utf8, arena, esc_sp, after_q, dummy_err)) [[unlikely]]
-                            return false;
-                        if (BuildTape && esc_sp.len > TapeNode::MAX_INLINE_VAL) [[unlikely]] return false;
-                        if constexpr (BuildTape) {
-                            *out++ = TapeNode::make_leaf(
-                                NodeKind::String, obj_idx, koff, fp.key_len, esc_sp.off, esc_sp.len, false, false, true);
-                        }
-                        q = after_q;
-                        return true;
+                if (ch == '\\') [[likely]] {
+                    RawSpan esc_sp{};
+                    const char* after_q = nullptr;
+                    Error dummy_err{};
+                    if (!unescape_quoted_inline<BuildTape>(
+                            s0, s0 + hit, end_in, base_in, bom, validate_utf8,
+                            (hi_acc & 0x8080808080808080ULL) != 0ULL, arena, esc_sp, after_q, dummy_err)) [[unlikely]]
+                        return false;
+                    if (BuildTape && esc_sp.len > TapeNode::MAX_INLINE_VAL) [[unlikely]] return false;
+                    if constexpr (BuildTape) {
+                        *out++ = TapeNode::make_leaf(
+                            NodeKind::String, obj_idx, koff, fp.key_len, esc_sp.off, esc_sp.len, false, false, true);
                     }
+                    q = after_q;
+                    return true;
                 }
                 return false;
             }
-            return false;
+            uint32_t aoff = 0u;
+            const char* out_data = nullptr;
+            const char* after_q = nullptr;
+            size_t out_len = 0u, eoff = 0u;
+            bool escaped = false;
+            if (dsl::detail::scan_or_unescape_quoted_wide(
+                    s0, s0 + 64u, end_in, '"', escape::kEscapeStrict,
+                    validate_utf8, (hi_acc & 0x8080808080808080ULL) != 0ULL, BuildTape,
+                    arena, nullptr, aoff, out_data, out_len, escaped, after_q, eoff, base_in) != ErrorCode::Ok ||
+                out_len > TapeNode::MAX_INLINE_VAL) [[unlikely]] {
+                return false;
+            }
+            if constexpr (BuildTape) {
+                *out++ = TapeNode::make_leaf(
+                    NodeKind::String, obj_idx, koff, fp.key_len,
+                    escaped ? aoff : voff, static_cast<uint32_t>(out_len), false, false, escaped);
+            }
+            q = after_q;
+            return true;
         }
         if constexpr (AllowNested) {
             if (fp.kind_hint == NodeKind::Object) {
@@ -521,16 +619,10 @@ template <bool BuildTape>
                     return true;
                 }
                 if (ch == '\\') [[likely]] {
-                    if (validate_utf8 && (hi_acc & 0x8080808080808080ULL) != 0ULL &&
-                        !simd::is_valid_utf8_l1(s_start, hit)) [[unlikely]] {
-                        err = Error{ErrorCode::InvalidUtf8,
-                                    bom + raw_off + utf8::valid_up_to(std::string_view(s_start, hit)),
-                                    "invalid UTF-8 in string"};
-                        return false;
-                    }
                     const char* after_q = nullptr;
                     if (!unescape_quoted_inline<BuildTape>(
-                            s_start, s_start + hit, end_in, base_in, bom, validate_utf8, arena, span, after_q, err))
+                            s_start, s_start + hit, end_in, base_in, bom, validate_utf8,
+                            (hi_acc & 0x8080808080808080ULL) != 0ULL, arena, span, after_q, err))
                         return false;
                     p = after_q;
                     return true;
@@ -697,8 +789,40 @@ template <bool BuildTape>
             if (depth_rem > 0u) [[likely]] {
                 uint32_t pred_cnt = frame.field_idx;
                 uint32_t cur_idx = BuildTape ? static_cast<uint32_t>(out - tape_base) : 0u;
+                auto step_next_tuple = [&]() __attribute__((always_inline)) -> bool {
+                    if (*p == ',') [[likely]] {
+                        ++p;
+                        if (*p == ' ') ++p;
+                        else if (static_cast<uint8_t>(*p) <= 0x20u) skip_ws();
+                        return true;
+                    }
+                    if (static_cast<uint8_t>(*p) <= 0x20u) {
+                        skip_ws();
+                        if (p < safe_end && *p == ',') { ++p; skip_ws(); return true; }
+                    }
+                    return false;
+                };
                 while (p < safe_end && *p == '[') {
-                    if (pred_cnt > 0u) [[likely]] {
+                    if (pred_cnt == 2u) [[likely]] {
+                        const char* q = p + 1u;
+                        uint32_t off0 = 0u, len0 = 0u, off1 = 0u, len1 = 0u;
+                        NodeKind k0 = NodeKind::Float, k1 = NodeKind::Float;
+                        if (scan_coord_delim_gpr<','>(q, base_in, safe_end, off0, len0, k0) &&
+                            scan_coord_delim_gpr<']'>(q, base_in, safe_end, off1, len1, k1)) [[likely]] {
+                            if constexpr (BuildTape) {
+                                *out++ = TapeNode::make_container(
+                                    NodeKind::Array, frame.container_idx, 0u, 0u, cur_idx + 3u, false);
+                                *out++ = TapeNode::make_leaf(k0, cur_idx, 0u, 0u, off0, len0, false, false, false);
+                                *out++ = TapeNode::make_leaf(k1, cur_idx, 0u, 0u, off1, len1, false, false, false);
+                                cur_idx += 3u;
+                            }
+                            p = q;
+                            if (step_next_tuple()) [[likely]] continue;
+                            frame.field_idx = 2u;
+                            goto after_val;
+                        }
+                        pred_cnt = 0u;
+                    } else if (pred_cnt > 0u) {
                         const char* q = p + 1u;
                         TapeNode* dst = out;
                         if constexpr (BuildTape) {
@@ -707,30 +831,27 @@ template <bool BuildTape>
                         }
                         bool pred_ok = true;
                         for (uint32_t i = 1u; i < pred_cnt; ++i) {
-                            const uint32_t off_i = static_cast<uint32_t>(q - base_in);
-                            uint32_t len_i = 0u;
+                            uint32_t off_i = 0u, len_i = 0u;
                             NodeKind kind_i = NodeKind::Float;
-                            if (q >= safe_end || !core::scan_num_delim_swar<','>(q, len_i, kind_i)) [[unlikely]] {
+                            if (q >= safe_end || !scan_coord_delim_gpr<','>(q, base_in, safe_end, off_i, len_i, kind_i)) [[unlikely]] {
                                 pred_ok = false;
                                 break;
                             }
                             if constexpr (BuildTape) {
                                 *dst++ = TapeNode::make_leaf(kind_i, cur_idx, 0u, 0u, off_i, len_i, false, false, false);
                             }
-                            q += (*q == ' ');
                         }
                         if (pred_ok && q < safe_end) [[likely]] {
-                            const uint32_t off_n = static_cast<uint32_t>(q - base_in);
-                            uint32_t len_n = 0u;
+                            uint32_t off_n = 0u, len_n = 0u;
                             NodeKind kind_n = NodeKind::Float;
-                            if (core::scan_num_delim_swar<']'>(q, len_n, kind_n)) [[likely]] {
+                            if (scan_coord_delim_gpr<']'>(q, base_in, safe_end, off_n, len_n, kind_n)) [[likely]] {
                                 if constexpr (BuildTape) {
                                     *dst++ = TapeNode::make_leaf(kind_n, cur_idx, 0u, 0u, off_n, len_n, false, false, false);
                                     out = dst;
                                     cur_idx += pred_cnt + 1u;
                                 }
                                 p = q;
-                                if (*p == ',') [[likely]] { ++p; p += (*p == ' '); continue; }
+                                if (step_next_tuple()) [[likely]] continue;
                                 frame.field_idx = static_cast<uint8_t>(pred_cnt);
                                 goto after_val;
                             }
@@ -738,7 +859,8 @@ template <bool BuildTape>
                         pred_cnt = 0u;
                     }
                     const char* q = p + 1u;
-                    if (*q != '-' && static_cast<uint8_t>(*q - '0') > 9u) break;
+                    while (q < safe_end && dsl::detail::is_ws4(*q)) ++q;
+                    if (q >= safe_end || (*q != '-' && static_cast<uint8_t>(*q - '0') > 9u)) break;
                     uint32_t cur_cnt = 0u;
                     if (!try_scan_num_array<BuildTape, false>(
                             q, base_in, safe_end, frame.container_idx, RawSpan{}, out, tape_base, &cur_cnt))
@@ -746,7 +868,7 @@ template <bool BuildTape>
                     if constexpr (BuildTape) cur_idx = static_cast<uint32_t>(out - tape_base);
                     if (cur_cnt <= 64u) pred_cnt = cur_cnt;
                     p = q;
-                    if (*p == ',') [[likely]] { ++p; p += (*p == ' '); continue; }
+                    if (step_next_tuple()) [[likely]] continue;
                     frame.field_idx = static_cast<uint8_t>(pred_cnt);
                     goto after_val;
                 }

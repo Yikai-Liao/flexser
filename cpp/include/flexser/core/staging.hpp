@@ -25,33 +25,220 @@ namespace flexser::core {
 
 struct RawTapeEmitter;
 
-[[nodiscard]] FLEXSER_AINLINE uint64_t make_short_key_tag(const char* p, size_t len) noexcept {
-    if (len == 0u || len > 8u) return 0ULL;
+inline constexpr uint64_t MAP_KEY_HASHED_TOP_BYTE = 0xFFULL;
+
+[[nodiscard]] FLEXSER_AINLINE uint64_t make_map_key_tag(const char* p, size_t len) noexcept {
+    if (len == 0u) return 0x80ULL << 56;
     if (len < 8u) return flexser::detail::pack_first8(p, len) | ((0x80ULL | len) << 56);
-    const uint64_t w = flexser::detail::load_u64_le(p);
-    return (w & (1ULL << 63)) == 0ULL ? w : 0ULL;
+    if (len == 8u) {
+        const uint64_t w = flexser::detail::load_u64_le(p);
+        if ((w & (1ULL << 63)) == 0ULL) return w;
+    }
+    return (stria::Hash<std::string_view>{}(std::string_view(p, len)) & 0x00FFFFFFFFFFFFFFULL) |
+           (MAP_KEY_HASHED_TOP_BYTE << 56);
 }
 
-[[nodiscard]] FLEXSER_AINLINE uint64_t make_short_key_tag_unchecked(const char* p, size_t len) noexcept {
-    if (len == 0u || len > 8u) return 0ULL;
-    const uint64_t w = flexser::detail::load_u64_le(p);
-    if (len == 8u) return (w & (1ULL << 63)) == 0ULL ? w : 0ULL;
-    return (w & ((1ULL << (len * 8u)) - 1ULL)) | ((0x80ULL | len) << 56);
+[[nodiscard]] FLEXSER_AINLINE uint64_t make_map_key_tag_unchecked(const char* p, size_t len) noexcept {
+    if (len == 0u) return 0x80ULL << 56;
+    if (len <= 8u) {
+        const uint64_t w = flexser::detail::load_u64_le(p);
+        if (len < 8u) return (w & ((1ULL << (len * 8u)) - 1ULL)) | ((0x80ULL | len) << 56);
+        if ((w & (1ULL << 63)) == 0ULL) return w;
+    }
+    return (stria::Hash<std::string_view>{}(std::string_view(p, len)) & 0x00FFFFFFFFFFFFFFULL) |
+           (MAP_KEY_HASHED_TOP_BYTE << 56);
 }
 
-struct ReuseVal {
+struct OrderedReuseSlot {
     uintptr_t pair_ptr = 0;
+    uint64_t tag = 0;
+    uint64_t bracket_w0 = 0;
+    uint64_t bracket_w1 = 0;
+    uint32_t key_len = 0;
     uint32_t gen = 0;
+
+    static FLEXSER_AINLINE OrderedReuseSlot make(uintptr_t ptr, uint64_t t, const char* k, size_t len) noexcept {
+        OrderedReuseSlot s{ptr, t, 0ULL, 0ULL, static_cast<uint32_t>(len), 0u};
+        if (len <= 15u) {
+            alignas(8) char tmp[16]{};
+            if (len > 0u) std::memcpy(tmp, k, len);
+            tmp[len] = ']';
+            s.bracket_w0 = flexser::detail::load_u64_le(tmp);
+            s.bracket_w1 = flexser::detail::load_u64_le(tmp + 8u);
+        }
+        return s;
+    }
+
+    [[nodiscard]] FLEXSER_AINLINE bool matches_inline_key(const char* k, size_t len) const noexcept {
+        if (len != key_len || len > 15u) return false;
+        if (len == 0u) return true;
+        if (len <= 8u) {
+            const uint64_t m = (len == 8u) ? ~0ULL : ((1ULL << (len * 8u)) - 1ULL);
+            return ((flexser::detail::load_u64_le(k) ^ bracket_w0) & m) == 0ULL;
+        }
+        const size_t rem = len - 8u;
+        const uint64_t m1 = ((1ULL << (rem * 8u)) - 1ULL);
+        return flexser::detail::load_u64_le(k) == bracket_w0 &&
+               ((flexser::detail::load_u64_le(k + 8u) ^ bracket_w1) & m1) == 0ULL;
+    }
+
+    [[nodiscard]] FLEXSER_AINLINE bool matches_bracket_unchecked(const char* bk0) const noexcept {
+        if (key_len == 0u || key_len > 15u) return false;
+        const size_t total = static_cast<size_t>(key_len) + 1u;
+        if (total <= 8u) {
+            const uint64_t m0 = (total == 8u) ? ~0ULL : ((1ULL << (total * 8u)) - 1ULL);
+            return ((flexser::detail::load_u64_le(bk0) ^ bracket_w0) & m0) == 0ULL;
+        }
+        const size_t rem = total - 8u;
+        const uint64_t m1 = (rem == 8u) ? ~0ULL : ((1ULL << (rem * 8u)) - 1ULL);
+        return flexser::detail::load_u64_le(bk0) == bracket_w0 &&
+               ((flexser::detail::load_u64_le(bk0 + 8u) ^ bracket_w1) & m1) == 0ULL;
+    }
 };
 
 struct MapReuseScratch {
-    stria::flat_map<uint64_t, ReuseVal> short_map;
+    stria::flat_map<uint64_t, uint32_t> key_map;
+    PodBuffer<OrderedReuseSlot> slots;
+    PodBuffer<uint32_t> wire_order;
     const void* cached_map = nullptr;
     const void* cached_first_val = nullptr;
     size_t cached_size = 0;
     uint64_t cached_first_tag = 0;
     uint32_t gen = 1u;
+    bool wire_valid = false;
     bool in_use = false;
+
+    void step_generation() noexcept {
+        if (++gen == 0u) [[unlikely]] {
+            for (size_t i = 0; i < slots.size(); ++i) slots[i].gen = 0u;
+            gen = 1u;
+        }
+    }
+
+    template <typename MapT>
+    [[nodiscard]] bool init_from_map(MapT& map) {
+        const size_t n = map.size();
+        step_generation();
+        const auto fit = map.begin();
+        const std::string_view fksv(fit->first);
+        const uint64_t ftag = make_map_key_tag(fksv.data(), fksv.size());
+        const void* fv = &fit->second;
+        if (cached_map == &map && cached_size == n &&
+            cached_first_val == fv && cached_first_tag == ftag) [[likely]] {
+            if (!wire_valid) wire_order.clear();
+            return true;
+        }
+        cached_map = nullptr;
+        wire_valid = false;
+        wire_order.clear();
+        wire_order.reserve(n);
+        slots.clear();
+        slots.reserve(n);
+        key_map.clear();
+        key_map.reserve(n);
+        for (auto& kv : map) {
+            const std::string_view ksv(kv.first);
+            const uint64_t tag = make_map_key_tag(ksv.data(), ksv.size());
+            const uint32_t idx = slots.push_back(
+                OrderedReuseSlot::make(reinterpret_cast<uintptr_t>(&kv), tag, ksv.data(), ksv.size()));
+            if (!key_map.emplace(tag, idx).second) [[unlikely]] {
+                map.clear();
+                return false;
+            }
+        }
+        cached_map = &map;
+        cached_size = n;
+        cached_first_val = fv;
+        cached_first_tag = ftag;
+        return true;
+    }
+
+    template <typename PairPtr>
+    [[nodiscard]] FLEXSER_AINLINE PairPtr predict_bracket_pair(
+        size_t& wire_cursor, const char* bk0, const char* buf_end,
+        size_t& out_klen, OrderedReuseSlot*& out_slot, uint32_t& out_idx) noexcept {
+        if (!wire_valid || wire_cursor >= wire_order.size()) return nullptr;
+        const uint32_t idx = wire_order[wire_cursor];
+        OrderedReuseSlot& sl = slots[idx];
+        if (sl.gen == gen) { wire_valid = false; return nullptr; }
+        auto* pair_p = reinterpret_cast<PairPtr>(sl.pair_ptr);
+        const size_t avail = static_cast<size_t>(buf_end - bk0);
+        const bool ok = (sl.key_len <= 15u && avail >= 16u)
+            ? sl.matches_bracket_unchecked(bk0)
+            : (avail > sl.key_len && bk0[sl.key_len] == ']' &&
+               std::memcmp(bk0, std::string_view(pair_p->first).data(), sl.key_len) == 0);
+        if (!ok) { wire_valid = false; return nullptr; }
+        ++wire_cursor;
+        out_klen = sl.key_len;
+        out_slot = &sl;
+        out_idx = idx;
+        return pair_p;
+    }
+
+    template <typename PairPtr>
+    [[nodiscard]] FLEXSER_AINLINE PairPtr lookup_pair(
+        size_t& wire_cursor, const char* k0, size_t klen, bool in_safe_zone,
+        bool& out_dup, OrderedReuseSlot*& out_slot, uint32_t& out_idx) {
+        if (wire_valid && wire_cursor < wire_order.size()) {
+            const uint32_t idx = wire_order[wire_cursor];
+            OrderedReuseSlot& sl = slots[idx];
+            auto* pair_p = reinterpret_cast<PairPtr>(sl.pair_ptr);
+            const bool match = (sl.key_len <= 15u && in_safe_zone)
+                ? sl.matches_inline_key(k0, klen)
+                : (sl.key_len == klen && std::string_view(pair_p->first) == std::string_view(k0, klen));
+            if (match) [[likely]] {
+                ++wire_cursor;
+                out_slot = &sl;
+                out_idx = idx;
+                out_dup = (sl.gen == gen);
+                return pair_p;
+            }
+            wire_valid = false;
+        }
+        const uint64_t tag = in_safe_zone ? make_map_key_tag_unchecked(k0, klen) : make_map_key_tag(k0, klen);
+        auto it = key_map.find(tag);
+        if (it == key_map.end()) return nullptr;
+        OrderedReuseSlot& sl = slots[it->second];
+        auto* pair_p = reinterpret_cast<PairPtr>(sl.pair_ptr);
+        if ((tag >> 56) == MAP_KEY_HASHED_TOP_BYTE &&
+            std::string_view(pair_p->first) != std::string_view(k0, klen)) [[unlikely]] {
+            return nullptr;
+        }
+        out_slot = &sl;
+        out_idx = it->second;
+        out_dup = (sl.gen == gen);
+        return pair_p;
+    }
+
+    FLEXSER_AINLINE void mark_slot_visited(
+        OrderedReuseSlot* rv, uint32_t slot_idx, size_t& visited_unique, size_t map_sz) noexcept {
+        if (rv->gen != gen) {
+            rv->gen = gen;
+            ++visited_unique;
+            if (!wire_valid && wire_order.size() + 1u == visited_unique) {
+                wire_order.push_back(slot_idx);
+                if (wire_order.size() == map_sz) wire_valid = true;
+            }
+        }
+    }
+
+    template <typename MapT>
+    void erase_unvisited(MapT& map, size_t visited_unique) {
+        cached_map = nullptr;
+        wire_valid = false;
+        if (visited_unique == 0u) { map.clear(); return; }
+        if (visited_unique >= map.size()) return;
+        if constexpr (requires { map.erase(map.begin()); }) {
+            for (auto it = map.begin(); it != map.end();) {
+                const std::string_view ksv(it->first);
+                auto f = key_map.find(make_map_key_tag(ksv.data(), ksv.size()));
+                if (f == key_map.end() || slots[f->second].gen != gen) {
+                    if constexpr (std::is_void_v<decltype(map.erase(it))>) map.erase(it++);
+                    else it = map.erase(it);
+                } else ++it;
+            }
+        }
+    }
 
     static MapReuseScratch& tls() noexcept;
 };

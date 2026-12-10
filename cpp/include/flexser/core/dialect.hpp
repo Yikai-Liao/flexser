@@ -524,78 +524,53 @@ private:
         size_t visited_unique = 0;
         bool reuse_active = false;
         bool forbid_views = false;
+        size_t wire_cursor = 0;
 
         void init_reuse(core::MapReuseScratch& s) {
             if constexpr (kRefIter) {
                 sc = &s;
-                const size_t n = map.size();
-                if (++s.gen == 0u) [[unlikely]] { s.short_map.clear(); s.cached_map = nullptr; s.gen = 1u; }
-                const auto fit = map.begin();
-                const std::string_view fksv(fit->first);
-                const uint64_t ftag = core::make_short_key_tag(fksv.data(), fksv.size());
-                const void* fv = &fit->second;
-                if (ftag != 0ULL && s.cached_map == &map && s.cached_size == n &&
-                    s.cached_first_val == fv && s.cached_first_tag == ftag) [[likely]] {
-                    reuse_active = true;
-                    return;
-                }
-                s.cached_map = nullptr;
-                s.short_map.clear();
-                s.short_map.reserve(n);
-                for (auto& kv : map) {
-                    const std::string_view ksv(kv.first);
-                    const uint64_t tag = core::make_short_key_tag(ksv.data(), ksv.size());
-                    if (tag == 0ULL) { map.clear(); return; }
-                    s.short_map.emplace(tag, core::ReuseVal{reinterpret_cast<uintptr_t>(&kv), 0u});
-                }
-                s.cached_map = &map;
-                s.cached_size = n;
-                s.cached_first_val = fv;
-                s.cached_first_tag = ftag;
-                reuse_active = true;
+                wire_cursor = 0;
+                reuse_active = s.init_from_map(map);
             }
+        }
+
+        [[nodiscard]] FLEXSER_AINLINE typename MapT::mapped_type* predict_bracket_key(
+            const char* bk0, const char* buf_end, size_t& out_klen,
+            core::OrderedReuseSlot*& out_slot, uint32_t& out_idx, const typename MapT::key_type** out_kp) noexcept {
+            if constexpr (kRefIter) {
+                if (auto* p = sc->template predict_bracket_pair<PairPtr>(wire_cursor, bk0, buf_end, out_klen, out_slot, out_idx)) {
+                    *out_kp = &p->first;
+                    return &p->second;
+                }
+            } else {
+                (void)bk0; (void)buf_end; (void)out_klen; (void)out_slot; (void)out_idx; (void)out_kp;
+            }
+            return nullptr;
         }
 
         [[nodiscard]] FLEXSER_AINLINE typename MapT::mapped_type* lookup_reused(
             const char* k0, size_t klen, bool in_safe_zone, bool& out_dup,
-            core::ReuseVal*& out_slot, const typename MapT::key_type** out_kp) {
+            core::OrderedReuseSlot*& out_slot, uint32_t& out_idx, const typename MapT::key_type** out_kp) {
             out_slot = nullptr;
             if constexpr (kRefIter) {
-                const uint64_t tag = in_safe_zone ? core::make_short_key_tag_unchecked(k0, klen) : core::make_short_key_tag(k0, klen);
-                if (tag == 0ULL) return nullptr;
-                auto it = sc->short_map.find(tag);
-                if (it == sc->short_map.end()) return nullptr;
-                out_slot = &it->second;
-                out_dup = (it->second.gen == sc->gen);
-                auto* pair_p = reinterpret_cast<PairPtr>(it->second.pair_ptr);
-                *out_kp = &pair_p->first;
-                return &pair_p->second;
+                if (auto* p = sc->template lookup_pair<PairPtr>(wire_cursor, k0, klen, in_safe_zone, out_dup, out_slot, out_idx)) {
+                    *out_kp = &p->first;
+                    return &p->second;
+                }
             } else {
-                (void)k0; (void)klen; (void)in_safe_zone; (void)out_dup; (void)out_kp;
-                return nullptr;
+                (void)k0; (void)klen; (void)in_safe_zone; (void)out_dup; (void)out_idx; (void)out_kp;
             }
+            return nullptr;
         }
 
-        FLEXSER_AINLINE void mark_reused_visited(core::ReuseVal* rv) noexcept {
-            if (rv->gen != sc->gen) { rv->gen = sc->gen; ++visited_unique; }
+        FLEXSER_AINLINE void mark_reused_visited(core::OrderedReuseSlot* rv, uint32_t slot_idx) noexcept {
+            sc->mark_slot_visited(rv, slot_idx, visited_unique, map.size());
         }
 
         FLEXSER_NOINLINE_COLD void flush_unvisited() {
             if (!reuse_active) return;
-            sc->cached_map = nullptr;
             reuse_active = false;
-            if (visited_unique == 0u) { map.clear(); return; }
-            if (visited_unique >= map.size()) return;
-            if constexpr (kRefIter && requires { map.erase(map.begin()); }) {
-                for (auto it = map.begin(); it != map.end();) {
-                    const std::string_view ksv(it->first);
-                    auto f = sc->short_map.find(core::make_short_key_tag(ksv.data(), ksv.size()));
-                    if (f == sc->short_map.end() || f->second.gen != sc->gen) {
-                        if constexpr (std::is_void_v<decltype(map.erase(it))>) map.erase(it++);
-                        else it = map.erase(it);
-                    } else ++it;
-                }
-            }
+            if constexpr (kRefIter) sc->erase_unvisited(map, visited_unique);
         }
 
         template <typename ValueFn>
@@ -616,10 +591,10 @@ private:
             const std::string_view ksv = key.bytes.empty() ? std::string_view{} : key.bytes;
             if constexpr (!Merge) {
                 if (reuse_active) [[likely]] {
-                    bool dup = false; core::ReuseVal* rv = nullptr; const KeyT* kp = nullptr;
-                    if (ValT* vp = lookup_reused(ksv.data(), ksv.size(), false, dup, rv, &kp)) [[likely]] {
+                    bool dup = false; core::OrderedReuseSlot* rv = nullptr; uint32_t sidx = 0; const KeyT* kp = nullptr;
+                    if (ValT* vp = lookup_reused(ksv.data(), ksv.size(), false, dup, rv, sidx, &kp)) [[likely]] {
                         if constexpr (std::same_as<KeyT, std::string_view>) *const_cast<KeyT*>(kp) = ksv;
-                        mark_reused_visited(rv);
+                        mark_reused_visited(rv, sidx);
                         DirectSink<ValT> val_sink(*vp, forbid_views);
                         return parse_val(val_sink, e);
                     }

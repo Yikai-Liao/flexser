@@ -105,6 +105,54 @@ inline constexpr std::array<bool, 256> kStrictLfStopLut = []() consteval {
     return t;
 }();
 
+inline constexpr std::array<bool, 256> kLfOrCrStopLut = []() consteval {
+    std::array<bool, 256> t{};
+    t[static_cast<uint8_t>('\n')] = true;
+    t[static_cast<uint8_t>('\r')] = true;
+    return t;
+}();
+
+[[nodiscard]] FLEXSER_AINLINE bool consume_toml_line_end(
+    const char*& q, const char* end, bool& saw_non_ascii) noexcept {
+    if (q < end && *q == '\n') [[likely]] { ++q; return true; }
+    while (q < end && (*q == ' ' || *q == '\t')) ++q;
+    if (q < end && *q == '#') {
+        ++q;
+        while (q < end && *q != '\n' && *q != '\r') {
+            const auto b = static_cast<uint8_t>(*q);
+            if ((b < 0x20u && b != '\t') || b == 0x7Fu) return false;
+            if (b >= 0x80u) saw_non_ascii = true;
+            ++q;
+        }
+    }
+    if (q < end && *q == '\r') {
+        if (q + 1 < end && q[1] == '\n') { q += 2; return true; }
+        return false;
+    }
+    if (q < end && *q == '\n') { ++q; return true; }
+    return q == end;
+}
+
+[[nodiscard]] FLEXSER_AINLINE const char* skip_toml_blank_and_comments(
+    const char* p, const char* end, bool& saw_non_ascii) noexcept {
+    while (p < end) {
+        const char c = *p;
+        if (c == '\n' || c == ' ' || c == '\t') { ++p; continue; }
+        if (c == '\r') {
+            if (p + 1 < end && p[1] == '\n') { p += 2; continue; }
+            return p;
+        }
+        if (c == '#') {
+            const char* q = p;
+            if (!consume_toml_line_end(q, end, saw_non_ascii)) return p;
+            p = q;
+            continue;
+        }
+        break;
+    }
+    return p;
+}
+
 inline constexpr std::array<bool, 256> kNewlineBraceStopLut = []() consteval {
     std::array<bool, 256> t{};
     t[static_cast<uint8_t>('\n')] = true;
@@ -534,7 +582,7 @@ inline constexpr auto kIdentByteLut = []() consteval {
     return t;
 }();
 
-template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = kStrictLfStopLut,
+template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = kLfOrCrStopLut,
           typename MapScopeT>
 [[nodiscard]] FLEXSER_AINLINE bool try_drain_keyed_struct_map(
     const char*& p, const char* safe_end, const char* end, bool& saw_non_ascii,
@@ -546,19 +594,25 @@ template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = k
         using ValT = typename MapT::mapped_type;
         if constexpr (can_stamp_flat_struct<ValT>()) {
             if (header_prefix.empty() || p >= end) return true;
+            if constexpr (std::same_as<KeyT, std::string_view>) {
+                if (map_scope.forbid_views) return true;
+            }
             const size_t hlen = header_prefix.size();
             if constexpr (requires { map_scope.map.reserve(size_t{}); }) {
                 if (map_scope.map.empty() && static_cast<size_t>(end - p) >= 256u) {
                     map_scope.map.reserve(std::min<size_t>(static_cast<size_t>(end - p) / 56u + 4u, 65536u));
                 }
             }
+            p = skip_toml_blank_and_comments(p, end, saw_non_ascii);
+            const char* nl_probe = p;
+            while (nl_probe < end && *nl_probe != '\n') ++nl_probe;
+            const bool use_crlf = (nl_probe > p && nl_probe < end && nl_probe[-1] == '\r');
             RuntimeStructShape<ValT, PlainSpec, StopLut> shape{};
-            shape.stamp("", kv_sep, "\n");
+            shape.stamp("", kv_sep, use_crlf ? "\r\n" : "\n");
             if (!shape.valid) return true;
             const uint64_t hdr_w = (hlen <= 8u) ? flexser::detail::pack_first8(header_prefix.data(), hlen) : 0ULL;
             const uint64_t hdr_m = (hlen == 8u) ? ~0ULL : ((hlen < 8u) ? ((1ULL << (hlen * 8u)) - 1ULL) : 0ULL);
             alignas(8) char tail_buf[256]{};
-            while (p < end && *p == '\n') ++p;
             while (p < end) {
                 const size_t rem_bytes = static_cast<size_t>(end - p);
                 if (rem_bytes <= hlen + 2u) break;
@@ -578,16 +632,6 @@ template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = k
                     : (std::memcmp(buf_p, header_prefix.data(), hlen) == 0);
                 if (!hdr_ok) break;
                 const char* const bk0 = buf_p + hlen;
-                const char* bkend = bk0;
-                while (bkend < buf_end && kIdentByteLut[static_cast<uint8_t>(*bkend)]) ++bkend;
-                if (bkend == bk0 || bkend + 1 >= buf_end || bkend[0] != ']' || bkend[1] != '\n') break;
-                if constexpr (std::same_as<KeyT, std::string_view>) {
-                    if (map_scope.forbid_views) break;
-                }
-                const auto klen = static_cast<size_t>(bkend - bk0);
-                const char* const real_k0 = p + hlen;
-                const std::string_view ksv(real_k0, klen);
-                const char* q = bkend + 2u;
 
                 auto fix_views_if_tail = [&](ValT& v) __attribute__((always_inline)) {
                     if (!use_tail) [[likely]] return;
@@ -601,45 +645,75 @@ template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = k
                     });
                 };
 
+                auto step_next_section = [&](const char* q_end) __attribute__((always_inline)) -> const char* {
+                    const char* const real_q = p + static_cast<size_t>(q_end - buf_p);
+                    if (real_q < end && *real_q == '[') [[likely]] return real_q;
+                    return skip_toml_blank_and_comments(real_q, end, saw_non_ascii);
+                };
+
+                const char* q = nullptr;
+                size_t klen = 0;
                 if constexpr (requires { map_scope.reuse_active; }) {
                     if (map_scope.reuse_active) [[likely]] {
-                        bool dup = false;
-                        ReuseVal* slot_p = nullptr;
+                        OrderedReuseSlot* slot_p = nullptr;
+                        uint32_t slot_idx = 0;
                         const KeyT* kp = nullptr;
-                        if (ValT* vp = map_scope.lookup_reused(bk0, klen, true, dup, slot_p, &kp)) [[likely]] {
-                            if (dup) [[unlikely]] {
+                        ValT* vp = map_scope.predict_bracket_key(bk0, buf_end, klen, slot_p, slot_idx, &kp);
+                        if (vp != nullptr) [[likely]] {
+                            q = bk0 + klen + 1u;
+                            if (q >= buf_end || !consume_toml_line_end(q, buf_end, saw_non_ascii)) [[unlikely]] break;
+                        } else {
+                            const char* bkend = bk0;
+                            while (bkend < buf_end && kIdentByteLut[static_cast<uint8_t>(*bkend)]) ++bkend;
+                            if (bkend == bk0 || bkend >= buf_end || *bkend != ']') break;
+                            q = bkend + 1u;
+                            if (q >= buf_end || !consume_toml_line_end(q, buf_end, saw_non_ascii)) break;
+                            klen = static_cast<size_t>(bkend - bk0);
+                            bool dup = false;
+                            vp = map_scope.lookup_reused(bk0, klen, true, dup, slot_p, slot_idx, &kp);
+                            if (vp != nullptr && dup) [[unlikely]] {
                                 err = Error{ErrorCode::InvalidSyntax, bom_base + static_cast<size_t>(p - src_base), "duplicate TOML table"};
                                 return false;
                             }
+                        }
+                        if (vp != nullptr) [[likely]] {
                             if (!shape.try_decode(q, buf_safe, map_scope.forbid_views, saw_non_ascii, *vp) ||
-                                q >= buf_end || *q != '\n') [[unlikely]] {
+                                !consume_toml_line_end(q, buf_end, saw_non_ascii)) [[unlikely]] {
                                 *vp = ValT{};
                                 break;
                             }
-                            const char* q_next = q + 1u;
-                            while (q_next < buf_end && *q_next == '\n') ++q_next;
-                            if (q_next < buf_end && *q_next != '[') [[unlikely]] {
+                            const char* const next_real = step_next_section(q);
+                            if (next_real < end && *next_real != '[') [[unlikely]] {
                                 *vp = ValT{};
                                 break;
                             }
                             fix_views_if_tail(*vp);
                             if constexpr (std::same_as<KeyT, std::string_view>) {
-                                *const_cast<KeyT*>(kp) = ksv;
+                                *const_cast<KeyT*>(kp) = std::string_view(p + hlen, klen);
                             }
-                            map_scope.mark_reused_visited(slot_p);
-                            p += static_cast<size_t>(q_next - buf_p);
+                            map_scope.mark_reused_visited(slot_p, slot_idx);
+                            p = next_real;
                             continue;
                         }
                         map_scope.flush_unvisited();
                     }
                 }
+                if (q == nullptr) {
+                    const char* bkend = bk0;
+                    while (bkend < buf_end && kIdentByteLut[static_cast<uint8_t>(*bkend)]) ++bkend;
+                    if (bkend == bk0 || bkend >= buf_end || *bkend != ']') break;
+                    q = bkend + 1u;
+                    if (q >= buf_end || !consume_toml_line_end(q, buf_end, saw_non_ascii)) break;
+                    klen = static_cast<size_t>(bkend - bk0);
+                }
+                const char* const real_k0 = p + hlen;
+                const std::string_view ksv(real_k0, klen);
 
                 ValT tmp{};
                 if (!shape.try_decode(q, buf_safe, map_scope.forbid_views, saw_non_ascii, tmp) ||
-                    q >= buf_end || *q != '\n') break;
-                const char* q_next = q + 1u;
-                while (q_next < buf_end && *q_next == '\n') ++q_next;
-                if (q_next < buf_end && *q_next != '[') break;
+                    !consume_toml_line_end(q, buf_end, saw_non_ascii)) break;
+                const char* const next_real = step_next_section(q);
+                if (next_real < end && *next_real != '[') break;
                 fix_views_if_tail(tmp);
                 bool inserted = false;
                 if constexpr (std::same_as<KeyT, std::string_view>) {
@@ -651,7 +725,7 @@ template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = k
                     err = Error{ErrorCode::InvalidSyntax, bom_base + static_cast<size_t>(p - src_base), "duplicate TOML table"};
                     return false;
                 }
-                p += static_cast<size_t>(q_next - buf_p);
+                p = next_real;
             }
         }
     }

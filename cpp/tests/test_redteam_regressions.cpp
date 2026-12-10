@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 struct WideConfig20 {
@@ -40,6 +41,16 @@ struct SwarInt64Row {
     int64_t a = 0;
     uint64_t b = 0;
     bool operator==(const SwarInt64Row&) const = default;
+};
+
+struct TomlAdvEndpoint {
+    std::string_view host;
+    int port = 0;
+    bool operator==(const TomlAdvEndpoint&) const = default;
+};
+
+struct TomlAdvCluster {
+    std::unordered_map<std::string_view, TomlAdvEndpoint> nodes;
 };
 
 int main() {
@@ -353,6 +364,97 @@ int main() {
         assert(!flexser::from_json<SwarInt64Row>(R"({"a":12345678:2,"b":3})" + pad).has_value());
     }
 
-    std::cout << "ALL 20 RED-TEAM REGRESSION SUITES PASSED!\n";
+    // 21. Adversarial generality: spaced/multiline/exponent GeoJSON tuples, >8B/>15B commented/CRLF TOML reuse,
+    //     >64B nested/escaped UTF-8 predicted objects, and multi-chunk XML quoted-interior exits!
+    {
+        std::string geo = "{\n  \"coordinates\": [\n";
+        for (int i = 0; i < 32; ++i) {
+            if (i > 0) geo += ",\n";
+            if (i == 11) {
+                geo += "    [ -1.25e2, 4.5E+1, 0.0 ]";
+            } else {
+                geo += "    [ -141.00" + std::to_string(i) + " , 41.67" + std::to_string(i) + " , " + std::to_string(i) + " ]";
+            }
+        }
+        geo += "\n  ]\n}";
+        flexser::Document gdoc;
+        assert(flexser::json::parse_into(gdoc, geo).has_value());
+        assert(gdoc["coordinates"].size() == 32u);
+        assert(gdoc["coordinates"][0].size() == 3u);
+        assert(gdoc["coordinates"][11][0].as<double>() == -125.0);
+        assert(gdoc["coordinates"][31][2].as<int>() == 31);
+        assert(flexser::json::validate(geo).has_value());
+
+        const std::string tail64(80, ' ');
+        assert(!flexser::json::parse("[[1.2.3, 4.0], [5.0, 6.0]]" + tail64).has_value());
+        assert(!flexser::json::parse("[[-01, 4.0], [5.0, 6.0]]" + tail64).has_value());
+        assert(!flexser::json::parse("[[1 2, 4.0], [5.0, 6.0]]" + tail64).has_value());
+        assert(!flexser::json::parse("[[1, 2] [3, 4]]" + tail64).has_value());
+        assert(!flexser::json::parse("[[1., 2], [3, 4]]" + tail64).has_value());
+        assert(!flexser::json::parse("[[.5, 2], [3, 4]]" + tail64).has_value());
+
+        std::string toml_a = "# Leading cluster header comment\r\n\r\n";
+        for (int i = 0; i < 16; ++i) {
+            toml_a += "# Section comment " + std::to_string(i) + "\r\n";
+            toml_a += "[nodes.service_endpoint_node_" + std::to_string(1000 + i) + "] # inline note\r\n";
+            toml_a += "host = \"10.24.0." + std::to_string(i) + "\"\r\n";
+            toml_a += "port = " + std::to_string(9000 + i) + "\r\n\r\n";
+        }
+        TomlAdvCluster cluster;
+        for (int pass = 0; pass < 4; ++pass) {
+            assert(flexser::from_toml_into(toml_a, cluster).has_value());
+            assert(cluster.nodes.size() == 16u);
+            assert((cluster.nodes["service_endpoint_node_1000"] == TomlAdvEndpoint{"10.24.0.0", 9000}));
+            assert((cluster.nodes["service_endpoint_node_1015"] == TomlAdvEndpoint{"10.24.0.15", 9015}));
+        }
+        std::string toml_b =
+            "# Subset in reverse order\n"
+            "[nodes.service_endpoint_node_1015]\nhost = \"10.99.0.15\"\nport = 7015\n\n"
+            "# Middle comment\n"
+            "[nodes.service_endpoint_node_1002]\nhost = \"10.99.0.2\"\nport = 7002\n";
+        for (int pass = 0; pass < 3; ++pass) {
+            assert(flexser::from_toml_into(toml_b, cluster).has_value());
+            assert(cluster.nodes.size() == 2u);
+            assert((cluster.nodes["service_endpoint_node_1015"] == TomlAdvEndpoint{"10.99.0.15", 7015}));
+            assert((cluster.nodes["service_endpoint_node_1002"] == TomlAdvEndpoint{"10.99.0.2", 7002}));
+        }
+
+        const std::string long_unesc = "stream-segment-prefix-" + std::string(60, 'a') + "-日本語";
+        const std::string long_esc = "前缀UTF8文本-" + std::string(52, 'x') + "\\n\\\"quoted\\\"-\\u65E5\\u672C";
+        std::string feed_json = "[";
+        for (int i = 0; i < 8; ++i) {
+            if (i > 0) feed_json += ',';
+            feed_json += "{\"id\":" + std::to_string(i) +
+                         ",\"body\":\"" + ((i & 1) ? long_esc : long_unesc) +
+                         "\",\"profile\":{\"id\":" + std::to_string(100 + i) +
+                         ",\"handle\":\"engineer_handle_24chars!\",\"bio\":\"" + long_unesc + "\\tverified\",\"active\":true}}";
+        }
+        feed_json += "]";
+        flexser::Document fdoc;
+        assert(flexser::json::parse_into(fdoc, feed_json).has_value());
+        assert(fdoc.root().size() == 8u);
+        assert(fdoc.root()[6]["body"].as_str() == long_unesc);
+        assert(fdoc.root()[7]["profile"]["handle"].as_str() == "engineer_handle_24chars!");
+
+        std::string bad_utf8_then_bad_esc = std::string("\"") + static_cast<char>(0xFF) + "abc\\q\"" + tail64;
+        auto uerr = flexser::json::parse(bad_utf8_then_bad_esc);
+        assert(!uerr.has_value() && uerr.error().code == flexser::ErrorCode::InvalidUtf8);
+
+        const std::string o = "<";
+        const std::string d_path = "M 10 20 " + std::string(140, 'L') + " Z";
+        std::string xml_adv =
+            o + "root kind=\"canvas\">\n"
+            "    " + o + "item id=\"p0\" d=\"" + d_path + "\"/>\n"
+            "    " + o + "item id=\"p1\" d=\"" + d_path + "\" tone=\"#112233\"/>\n"
+            "    " + o + "group route=\"" + d_path + "\">" + o + "box w=\"10\" h=\"20\"/>" + o + "/group>\n"
+            + o + "/root>\n";
+        auto xdoc = flexser::xml::parse(xml_adv, {.strict_xml = true}).value();
+        assert(xdoc.root().size() == 3u);
+        assert(xdoc.root()[0].attr("d").value() == d_path);
+        assert(xdoc.root()[1].attr("tone").value() == "#112233");
+        assert(xdoc.root()[2].attr("route").value() == d_path);
+    }
+
+    std::cout << "ALL 21 RED-TEAM REGRESSION SUITES PASSED!\n";
     return 0;
 }

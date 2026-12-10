@@ -251,24 +251,28 @@ bool is_valid_utf8_chunk(const char* s, size_t len) noexcept {
     if (len >= 2u && buf[len - 2u] >= 0xE0u) [[unlikely]] return false;
     if (len >= 3u && buf[len - 3u] >= 0xF0u) [[unlikely]] return false;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (len < 19u) return valid_up_to_scalar(buf, len) == len;
     const uint8x16_t t1_hi = vld1q_u8(kUtf8T1Hi), t1_lo = vld1q_u8(kUtf8T1Lo), t2_hi = vld1q_u8(kUtf8T2Hi);
-    uint8x16_t prev = vdupq_n_u8(0u), err = vdupq_n_u8(0u);
-    size_t i = 0u;
-    while (i + 16u <= len) {
-        const uint8x16_t cur = vld1q_u8(buf + i);
-        err = vorrq_u8(err, neon_utf8_err16(
-            vextq_u8(prev, cur, 13), vextq_u8(prev, cur, 14), vextq_u8(prev, cur, 15), cur, t1_hi, t1_lo, t2_hi));
-        prev = cur;
+    const uint8x16_t z = vdupq_n_u8(0u), c0 = vld1q_u8(buf);
+    uint8x16_t err0 = neon_utf8_err16(
+        vextq_u8(z, c0, 13), vextq_u8(z, c0, 14), vextq_u8(z, c0, 15), c0, t1_hi, t1_lo, t2_hi);
+    uint8x16_t err1 = z;
+    auto check16 = [&](const uint8_t* ptr) __attribute__((always_inline)) {
+        return neon_utf8_err16(vld1q_u8(ptr - 3), vld1q_u8(ptr - 2), vld1q_u8(ptr - 1), vld1q_u8(ptr), t1_hi, t1_lo, t2_hi);
+    };
+    size_t i = 16u;
+    for (; i + 32u <= len; i += 32u) {
+        err0 = vorrq_u8(err0, check16(buf + i));
+        err1 = vorrq_u8(err1, check16(buf + i + 16u));
+    }
+    if (i + 16u <= len) {
+        err0 = vorrq_u8(err0, check16(buf + i));
         i += 16u;
     }
-    if (len > i) {
-        alignas(16) uint8_t tail[16]{};
-        std::memcpy(tail, buf + i, len - i);
-        const uint8x16_t cur = vld1q_u8(tail);
-        err = vorrq_u8(err, neon_utf8_err16(
-            vextq_u8(prev, cur, 13), vextq_u8(prev, cur, 14), vextq_u8(prev, cur, 15), cur, t1_hi, t1_lo, t2_hi));
+    if (i < len) {
+        err1 = vorrq_u8(err1, check16(buf + len - 16u));
     }
-    return vmaxvq_u8(err) == 0u;
+    return vmaxvq_u8(vorrq_u8(err0, err1)) == 0u;
 #else
     return valid_up_to_scalar(buf, len) == len;
 #endif
