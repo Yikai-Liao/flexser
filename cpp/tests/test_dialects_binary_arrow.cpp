@@ -210,7 +210,7 @@ void test_arrow_zero_copy_c_data_interface() {
     assert(sliced_rows[1].node_id == 12 && !sliced_rows[1].err_code.has_value());
 }
 
-void test_zero_tree_toml_and_yaml_fast_paths() {
+void test_zero_tree_toml_and_yaml_direct_paths() {
     const std::string toml_src =
         "[nodes.alpha]\nhost = \"10.0.0.1\"\nport = 8080\n"
         "[nodes.beta]\nhost = \"10.0.0.2\"\nport = 8081\n";
@@ -369,7 +369,7 @@ int main() {
     test_bencode_dialect();
     test_msgpack_dialect_and_transcoding();
     test_arrow_zero_copy_c_data_interface();
-    test_zero_tree_toml_and_yaml_fast_paths();
+    test_zero_tree_toml_and_yaml_direct_paths();
     std::cout << "All dialect, binary (MessagePack), and columnar (Apache Arrow C ABI) tests passed!\n";
     return 0;
 }

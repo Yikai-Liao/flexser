@@ -61,7 +61,7 @@ struct PropertiesSpec {
         auto next_ln = [&](std::string_view& out_ln, size_t& loff) -> bool {
             if (pos >= n) return false;
             loff = bom + pos;
-            const size_t nl = simd::find_byte_fast(input.data() + pos, n - pos, '\n');
+            const size_t nl = simd::find_byte_inline(input.data() + pos, n - pos, '\n');
             std::string_view ln = input.substr(pos, nl);
             if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1u);
             pos = (pos + nl < n) ? (pos + nl + 1u) : n;

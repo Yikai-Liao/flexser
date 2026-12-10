@@ -73,7 +73,7 @@ template <uint8_t QuoteChar = uint8_t('"')>
 }
 
 [[nodiscard]] FLEXSER_AINLINE bool is_valid_utf8_l1(const char* s, size_t len) noexcept {
-    return utf8::is_valid_l1_fast(s, len);
+    return utf8::is_valid_utf8_chunk(s, len);
 }
 
 template <uint8_t CtrlLimit, uint8_t Stop0, uint8_t Stop1>
@@ -133,7 +133,7 @@ template <bool Copy, uint8_t CtrlLimit, uint8_t Stop0, uint8_t Stop1>
 [[nodiscard]] size_t find_forbidden_block_ctrl(const char* buf, size_t len) noexcept;
 
 // Inline 32-byte SWAR delimiter finder (`0` `<hwy/highway.h>` inclusion, ~2 cycles on `<32B` lines!)
-[[nodiscard]] FLEXSER_AINLINE size_t find_byte_fast(const char* buf, size_t len, char target) noexcept {
+[[nodiscard]] FLEXSER_AINLINE size_t find_byte_inline(const char* buf, size_t len, char target) noexcept {
     constexpr uint64_t kOne = 0x0101010101010101ULL;
     constexpr uint64_t kHi  = 0x8080808080808080ULL;
     const uint64_t bcast = kOne * static_cast<uint8_t>(target);
@@ -158,7 +158,7 @@ template <bool Copy, uint8_t CtrlLimit, uint8_t Stop0, uint8_t Stop1>
 }
 
 // Inline SWAR `<16B` fast path + compiled 64B Highway fallback (`0` `<hwy/highway.h>` inclusion!)
-[[nodiscard]] FLEXSER_AINLINE size_t copy_escaped_fast(const char* buf, size_t len, char* out) noexcept {
+[[nodiscard]] FLEXSER_AINLINE size_t copy_until_escape(const char* buf, size_t len, char* out) noexcept {
     if (len < 16u) [[likely]] {
         return scan_short_tail<true, 0x20u, uint8_t('"'), uint8_t('\\')>(buf, len, out);
     }
@@ -170,8 +170,8 @@ template <bool Copy, uint8_t CtrlLimit, uint8_t Stop0, uint8_t Stop1>
         | (static_cast<uint8_t>(c - '0') <= 9u) | (c == '_') | (c == '-');
 }
 
-[[nodiscard]] FLEXSER_AINLINE bool fast_eq(std::string_view a, std::string_view b) noexcept {
-    return flexser::detail::fast_eq(a, b);
+[[nodiscard]] FLEXSER_AINLINE bool bytes_eq(std::string_view a, std::string_view b) noexcept {
+    return flexser::detail::bytes_eq(a, b);
 }
 
 

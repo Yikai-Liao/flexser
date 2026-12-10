@@ -177,7 +177,7 @@ public:
             uint32_t off = raw_len_ + 4u;
             for (uint32_t i = 0; i < cnt; ++i) {
                 const auto rec = detail::step_arena_attr(raw_ptr_, off);
-                if (detail::fast_eq(rec.name, target_name)) {
+                if (detail::bytes_eq(rec.name, target_name)) {
                     return Attribute(rec.name, rec.value);
                 }
             }
@@ -187,7 +187,7 @@ public:
         const char* const e = raw_ptr_ + raw_len_;
         std::string_view nm, vl;
         while (detail::next_raw_quoted_attr(cur, e, nm, vl)) {
-            if (detail::fast_eq(nm, target_name)) {
+            if (detail::bytes_eq(nm, target_name)) {
                 return Attribute(nm, vl);
             }
         }

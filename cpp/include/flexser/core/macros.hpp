@@ -85,7 +85,7 @@ namespace detail {
     return w;
 }
 
-[[nodiscard]] FLEXSER_AINLINE uint64_t pack_first8_fast(
+[[nodiscard]] FLEXSER_AINLINE uint64_t pack_first8_bounded(
     const char* p, size_t n, const char* buf_end) noexcept {
     if (n >= 8u) return load_u64_le(p);
     if (static_cast<size_t>(buf_end - p) >= 8u) {
@@ -95,7 +95,7 @@ namespace detail {
     return pack_first8(p, n);
 }
 
-[[nodiscard]] FLEXSER_AINLINE bool fast_eq(std::string_view a, std::string_view b) noexcept {
+[[nodiscard]] FLEXSER_AINLINE bool bytes_eq(std::string_view a, std::string_view b) noexcept {
     const size_t n = a.size();
     if (n != b.size()) return false;
     if (n == 0) return true;

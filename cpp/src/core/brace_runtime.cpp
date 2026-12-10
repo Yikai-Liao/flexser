@@ -19,7 +19,7 @@ struct RawSpan {
     bool in_arena = false;
 };
 
-struct FastDomFrame {
+struct DomOpenFrame {
     uint32_t container_idx = 0u;
     char closer = '\0';
     uint8_t shape_slot = 0u;
@@ -37,15 +37,15 @@ FLEXSER_AINLINE void emit_leaf_node(
     NodeKind kind, uint32_t parent, const RawSpan& k,
     uint32_t voff, uint32_t vlen, bool varena, bool bflag) {
     if constexpr (BuildTape) {
-        if (k.len <= TapeNode::kMaxFastKey && vlen <= TapeNode::kMaxFastVal) [[likely]] {
-            *out++ = TapeNode::make_fast_leaf(kind, parent, k.off, k.len, voff, vlen, bflag, k.in_arena, varena);
+        if (k.len <= TapeNode::MAX_INLINE_KEY && vlen <= TapeNode::MAX_INLINE_VAL) [[likely]] {
+            *out++ = TapeNode::make_leaf(kind, parent, k.off, k.len, voff, vlen, bflag, k.in_arena, varena);
             return;
         }
         const auto idx = static_cast<uint32_t>(out - tape_base);
-        const uint32_t kp = (k.len > TapeNode::kMaxFastKey) ? TapeNode::kKeySentinel : k.len;
-        const uint32_t vp = (vlen > TapeNode::kMaxFastVal) ? TapeNode::kValSentinel : vlen;
+        const uint32_t kp = (k.len > TapeNode::MAX_INLINE_KEY) ? TapeNode::kKeySentinel : k.len;
+        const uint32_t vp = (vlen > TapeNode::MAX_INLINE_VAL) ? TapeNode::kValSentinel : vlen;
         overflows->push_back(OverflowSpan{idx, k.len, vlen});
-        *out++ = TapeNode::make_fast_leaf(kind, parent, k.off, kp, voff, vp, bflag, k.in_arena, varena);
+        *out++ = TapeNode::make_leaf(kind, parent, k.off, kp, voff, vp, bflag, k.in_arena, varena);
     }
 }
 
@@ -156,16 +156,16 @@ template <bool BuildTape>
 }
 
 template <bool BuildTape>
-[[nodiscard]] __attribute__((noinline)) bool unescape_quoted_to_arena_fast(
+[[nodiscard]] __attribute__((noinline)) bool unescape_quoted_inline(
     const char* s_start, const char* first_bs, const char* end_in, const char* base_in,
     size_t bom, bool validate_utf8, StringArena* __restrict arena,
     RawSpan& span, const char*& out_after_q, Error& err) {
     const size_t prefix_len = static_cast<size_t>(first_bs - s_start);
     if constexpr (BuildTape) {
-        if (prefix_len < BRACE_UNESCAPE_FAST_PREFIX_LIMIT) [[likely]] {
+        if (prefix_len < BRACE_UNESCAPE_INLINE_PREFIX_LIMIT) [[likely]] {
             uint64_t hi_post = 0ULL;
             uint32_t aoff = 0u;
-            char* const dst = arena->alloc_raw(BRACE_UNESCAPE_FAST_BUF_BYTES, aoff);
+            char* const dst = arena->alloc_raw(BRACE_UNESCAPE_INLINE_BUF_BYTES, aoff);
             if (prefix_len > 0u) std::memcpy(dst, s_start, prefix_len);
             size_t wpos = prefix_len;
             const char* q = first_bs;
@@ -179,7 +179,7 @@ template <bool BuildTape>
                 }
                 const uint8_t esc = static_cast<uint8_t>(q[1]);
                 q += 2;
-                if (wpos >= BRACE_UNESCAPE_FAST_ESC_LIMIT) [[unlikely]] break;
+                if (wpos >= BRACE_UNESCAPE_INLINE_ESC_LIMIT) [[unlikely]] break;
                 if (const char simple = escape::detail::kStandardBackslashLut[esc]; simple != 0) [[likely]] {
                     dst[wpos++] = simple;
                 } else if (esc == 'u') {
@@ -195,7 +195,7 @@ template <bool BuildTape>
                     err = Error{ErrorCode::InvalidEscape, bom + static_cast<size_t>(bs_ptr - base_in), "invalid escape"};
                     return false;
                 }
-                while (q <= safe16 && wpos <= BRACE_UNESCAPE_FAST_W16_MAX) {
+                while (q <= safe16 && wpos <= BRACE_UNESCAPE_INLINE_W16_MAX) {
                     const uint64_t w0 = flexser::detail::load_u64_le(q);
                     const uint64_t w1 = flexser::detail::load_u64_le(q + 8u);
                     std::memcpy(dst + wpos, &w0, 8u);
@@ -214,7 +214,7 @@ template <bool BuildTape>
                     if (validate_utf8) hi_post |= w1;
                     q += 16u; wpos += 16u;
                 }
-                while (q <= safe8 && wpos <= BRACE_UNESCAPE_FAST_W8_MAX) {
+                while (q <= safe8 && wpos <= BRACE_UNESCAPE_INLINE_W8_MAX) {
                     const uint64_t w = flexser::detail::load_u64_le(q);
                     std::memcpy(dst + wpos, &w, 8u);
                     const uint64_t m = simd::quote_bs_ctrl_mask_u64<'"'>(w);
@@ -224,14 +224,14 @@ template <bool BuildTape>
                     q += hit; wpos += hit;
                     goto a_hit;
                 }
-                while (q < end_in && wpos < BRACE_UNESCAPE_FAST_W1_LIMIT) {
+                while (q < end_in && wpos < BRACE_UNESCAPE_INLINE_W1_LIMIT) {
                     const uint8_t b = static_cast<uint8_t>(*q);
                     if (b == '"' || b == '\\' || b < 0x20u) goto a_hit;
                     if (validate_utf8) hi_post |= (static_cast<uint64_t>(b) << 56);
                     dst[wpos++] = static_cast<char>(b);
                     ++q;
                 }
-                if (wpos >= BRACE_UNESCAPE_FAST_W1_LIMIT) [[unlikely]] break;
+                if (wpos >= BRACE_UNESCAPE_INLINE_W1_LIMIT) [[unlikely]] break;
                 err = Error{ErrorCode::UnclosedQuote, bom + static_cast<size_t>(end_in - base_in), "unclosed string"};
                 return false;
             a_hit:
@@ -287,7 +287,7 @@ template <bool BuildTape, bool AllowEmpty>
         NodeKind nk = NodeKind::Float;
         if (!core::scan_num_span_swar(q, nlen, nk)) [[unlikely]] { out = saved_out; return false; }
         if constexpr (BuildTape) {
-            *out++ = TapeNode::make_fast_leaf(nk, arr_idx, 0u, 0u, voff, nlen, false, false, false);
+            *out++ = TapeNode::make_leaf(nk, arr_idx, 0u, 0u, voff, nlen, false, false, false);
         }
         ++cnt;
         if (*q == ',') [[likely]] { ++q; q += (*q == ' '); continue; }
@@ -308,7 +308,7 @@ template <bool BuildTape, bool AllowNested>
     uint32_t parent_idx, const RawSpan& obj_key,
     StringArena* __restrict arena, TapeNode*& __restrict out, TapeNode* const tape_base) {
     (void)bom;
-    if (p >= safe_end || obj_key.len > TapeNode::kMaxFastKey) [[unlikely]] return false;
+    if (p >= safe_end || obj_key.len > TapeNode::MAX_INLINE_KEY) [[unlikely]] return false;
     const char* q = p;
     TapeNode* const saved_out = out;
     const size_t saved_arena_sz = (BuildTape && arena) ? arena->size() : 0u;
@@ -331,7 +331,7 @@ template <bool BuildTape, bool AllowNested>
             NodeKind nk = fp.kind_hint;
             if (!core::scan_num_span_swar(q, nlen, nk)) [[unlikely]] return false;
             if constexpr (BuildTape) {
-                *out++ = TapeNode::make_fast_leaf(nk, obj_idx, koff, fp.key_len, voff, nlen, false, false, false);
+                *out++ = TapeNode::make_leaf(nk, obj_idx, koff, fp.key_len, voff, nlen, false, false, false);
             }
             return true;
         }
@@ -348,7 +348,7 @@ template <bool BuildTape, bool AllowNested>
                         : (simd::quote_bs_ctrl_mask_u64<'"'>(w0) | simd::quote_bs_ctrl_mask_u64<'"'>(wt));
                     if (mh == 0ULL) [[likely]] {
                         if constexpr (BuildTape) {
-                            *out++ = TapeNode::make_fast_leaf(
+                            *out++ = TapeNode::make_leaf(
                                 NodeKind::String, obj_idx, koff, fp.key_len, voff, fp.sub_slot_or_len, false, false, false);
                         }
                         q = s0 + fp.sub_slot_or_len + 1u;
@@ -369,7 +369,7 @@ template <bool BuildTape, bool AllowNested>
                     if (validate_utf8 && (hi_acc & 0x8080808080808080ULL) != 0ULL &&
                         !simd::is_valid_utf8_l1(s0, hit)) [[unlikely]] return false;
                     if constexpr (BuildTape) {
-                        *out++ = TapeNode::make_fast_leaf(
+                        *out++ = TapeNode::make_leaf(
                             NodeKind::String, obj_idx, koff, fp.key_len, hit == 0u ? 0u : voff,
                             static_cast<uint32_t>(hit), false, false, false);
                     }
@@ -383,12 +383,12 @@ template <bool BuildTape, bool AllowNested>
                         RawSpan esc_sp{};
                         const char* after_q = nullptr;
                         Error dummy_err{};
-                        if (!unescape_quoted_to_arena_fast<BuildTape>(
+                        if (!unescape_quoted_inline<BuildTape>(
                                 s0, s0 + hit, end_in, base_in, bom, validate_utf8, arena, esc_sp, after_q, dummy_err)) [[unlikely]]
                             return false;
-                        if (BuildTape && esc_sp.len > TapeNode::kMaxFastVal) [[unlikely]] return false;
+                        if (BuildTape && esc_sp.len > TapeNode::MAX_INLINE_VAL) [[unlikely]] return false;
                         if constexpr (BuildTape) {
-                            *out++ = TapeNode::make_fast_leaf(
+                            *out++ = TapeNode::make_leaf(
                                 NodeKind::String, obj_idx, koff, fp.key_len, esc_sp.off, esc_sp.len, false, false, true);
                         }
                         q = after_q;
@@ -429,7 +429,7 @@ template <bool BuildTape, bool AllowNested>
             return false;
         q += adv;
         if constexpr (BuildTape) {
-            *out++ = TapeNode::make_fast_leaf(NodeKind::Bool, obj_idx, koff, fp.key_len, 0u, 0u, is_t, false, false);
+            *out++ = TapeNode::make_leaf(NodeKind::Bool, obj_idx, koff, fp.key_len, 0u, 0u, is_t, false, false);
         }
         return true;
     };
@@ -529,7 +529,7 @@ template <bool BuildTape>
                         return false;
                     }
                     const char* after_q = nullptr;
-                    if (!unescape_quoted_to_arena_fast<BuildTape>(
+                    if (!unescape_quoted_inline<BuildTape>(
                             s_start, s_start + hit, end_in, base_in, bom, validate_utf8, arena, span, after_q, err))
                         return false;
                     p = after_q;
@@ -561,8 +561,8 @@ template <bool BuildTape>
     };
 
     core::DepthShape shapes[16]{};
-    flexser::detail::SmallStack<FastDomFrame, 64> stack;
-    FastDomFrame frame{};
+    flexser::detail::SmallStack<DomOpenFrame, 64> stack;
+    DomOpenFrame frame{};
     const char* member_wire_start = p;
 
     for (;;) {
@@ -584,7 +584,7 @@ template <bool BuildTape>
                 }
                 frame.predicting = false;
                 if (frame.field_idx > 0u) {
-                    if (++sh.miss_streak > 3u) [[unlikely]] { sh.sealed = false; sh.can_fast_exec = false; }
+                    if (++sh.miss_streak > 3u) [[unlikely]] { sh.sealed = false; sh.can_batch_exec = false; }
                     goto slow_after_val;
                 }
                 member_wire_start = p;
@@ -599,7 +599,7 @@ template <bool BuildTape>
                     goto after_val;
                 }
                 const uint8_t next_streak = static_cast<uint8_t>(sh.miss_streak + 1u);
-                sh.count = 0u; sh.close_len = 0u; sh.sealed = false; sh.all_scalars = false; sh.can_fast_exec = false;
+                sh.count = 0u; sh.close_len = 0u; sh.sealed = false; sh.all_scalars = false; sh.can_batch_exec = false;
                 sh.miss_streak = next_streak;
                 if (next_streak <= 4u) frame.recording = true;
             }
@@ -671,7 +671,7 @@ template <bool BuildTape>
             if (p < end_in && static_cast<uint8_t>(*p) <= 0x20u) skip_ws();
             if (depth_rem >= 2u) [[likely]] {
                 core::DepthShape& sh = shapes[frame.shape_slot];
-                if (sh.can_fast_exec) [[likely]] {
+                if (sh.can_batch_exec) [[likely]] {
                     while (p < safe_end && *p == '{') {
                         const char* q = p + 1u;
                         if (!try_exec_predicted_object<BuildTape, true>(
@@ -715,7 +715,7 @@ template <bool BuildTape>
                                 break;
                             }
                             if constexpr (BuildTape) {
-                                *dst++ = TapeNode::make_fast_leaf(kind_i, cur_idx, 0u, 0u, off_i, len_i, false, false, false);
+                                *dst++ = TapeNode::make_leaf(kind_i, cur_idx, 0u, 0u, off_i, len_i, false, false, false);
                             }
                             q += (*q == ' ');
                         }
@@ -725,7 +725,7 @@ template <bool BuildTape>
                             NodeKind kind_n = NodeKind::Float;
                             if (core::scan_num_delim_swar<']'>(q, len_n, kind_n)) [[likely]] {
                                 if constexpr (BuildTape) {
-                                    *dst++ = TapeNode::make_fast_leaf(kind_n, cur_idx, 0u, 0u, off_n, len_n, false, false, false);
+                                    *dst++ = TapeNode::make_leaf(kind_n, cur_idx, 0u, 0u, off_n, len_n, false, false, false);
                                     out = dst;
                                     cur_idx += pred_cnt + 1u;
                                 }
@@ -795,7 +795,7 @@ template <bool BuildTape>
                 if (is_obj && frame.closer != ']' && depth_rem >= 2u) {
                     const uint8_t slot_peek = static_cast<uint8_t>(((max_depth - depth_rem + 1u) * 3u + (key.len & 3u)) & 15u);
                     core::DepthShape& sh_peek = shapes[slot_peek];
-                    if (sh_peek.can_fast_exec) [[likely]] {
+                    if (sh_peek.can_batch_exec) [[likely]] {
                         const char* q = p + 1u;
                         if (try_exec_predicted_object<BuildTape, true>(
                                 q, base_in, safe_end, end_in, bom, validate_utf8, shapes, sh_peek,
@@ -805,7 +805,7 @@ template <bool BuildTape>
                             goto after_val;
                         }
                     }
-                } else if (!is_obj && p < safe_end && key.len <= TapeNode::kMaxFastKey &&
+                } else if (!is_obj && p < safe_end && key.len <= TapeNode::MAX_INLINE_KEY &&
                            (p[1] == '-' || static_cast<uint8_t>(p[1] - '0') <= 9u)) {
                     const char* q = p + 1u;
                     if (try_scan_num_array<BuildTape, false>(
@@ -824,7 +824,7 @@ template <bool BuildTape>
                 if constexpr (BuildTape) {
                     child_idx = static_cast<uint32_t>(out - tape_base);
                     uint32_t kp = key.len;
-                    if (kp > TapeNode::kMaxFastKey) [[unlikely]] {
+                    if (kp > TapeNode::MAX_INLINE_KEY) [[unlikely]] {
                         kp = TapeNode::kKeySentinel;
                         overflows->push_back(OverflowSpan{child_idx, key.len, 0u});
                     }
@@ -842,7 +842,7 @@ template <bool BuildTape>
                     const core::DepthShape& sh = shapes[slot];
                     if (sh.sealed) [[likely]] {
                         stack.push_unchecked_within_cap(frame);
-                        frame = FastDomFrame{child_idx, '}', slot, 0u, false, true, false, false};
+                        frame = DomOpenFrame{child_idx, '}', slot, 0u, false, true, false, false};
                         continue;
                     }
                     member_wire_start = p;
@@ -853,7 +853,7 @@ template <bool BuildTape>
                     } else {
                         if (sh.miss_streak <= 4u) { shapes[slot].count = 0u; shapes[slot].close_len = 0u; }
                         stack.push_unchecked_within_cap(frame);
-                        frame = FastDomFrame{child_idx, '}', slot, 0u, sh.miss_streak <= 4u, false, false, false};
+                        frame = DomOpenFrame{child_idx, '}', slot, 0u, sh.miss_streak <= 4u, false, false, false};
                         continue;
                     }
                 } else {
@@ -864,7 +864,7 @@ template <bool BuildTape>
                     } else {
                         const uint8_t arr_slot = static_cast<uint8_t>(((max_depth - depth_rem + 1u) * 3u + (key.len & 3u)) & 15u);
                         stack.push_unchecked_within_cap(frame);
-                        frame = FastDomFrame{child_idx, ']', arr_slot, 0u, false, false, false, false};
+                        frame = DomOpenFrame{child_idx, ']', arr_slot, 0u, false, false, false, false};
                         continue;
                     }
                 }
@@ -933,7 +933,7 @@ template <bool BuildTape>
                     sh.close_len = static_cast<uint8_t>(clen);
                     sh.sealed = true;
                     sh.all_scalars = !frame.has_nested;
-                    sh.can_fast_exec = !frame.has_complex_nested;
+                    sh.can_batch_exec = !frame.has_complex_nested;
                 }
             }
             ++p;

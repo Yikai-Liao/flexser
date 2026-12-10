@@ -78,15 +78,15 @@ template <typename Dialect, typename Sink>
     const bool ok = sink.enter_array(count, off, [&](auto& arr, Error& ae) -> bool {
         size_t i = 0;
         using ArrScopeT = std::remove_cvref_t<decltype(arr)>;
-        if constexpr (dialect::fast::can_decode_seq_scope<ArrScopeT>()) {
+        if constexpr (dialect::speculative::can_decode_seq_scope<ArrScopeT>()) {
             if (cur.remaining_depth() >= 2u) [[likely]] {
                 const uint8_t* p = cur.raw_ptr();
                 if (arr.idx == 0u && arr.seq.size() < count && count <= 65536u &&
                     static_cast<size_t>(cur.end_ptr() - p) >= count) arr.seq.resize(count);
-                (void)dialect::fast::decode_struct_seq<Dialect>(
+                (void)dialect::speculative::decode_struct_seq<Dialect>(
                     p, cur.safe_end_ptr(), cur.end_ptr(), false, arr, count, i,
                     [](const uint8_t*) noexcept { return true; },
-                    [](const uint8_t*&) noexcept { return dialect::fast::SeqSpecStep::Continue; });
+                    [](const uint8_t*&) noexcept { return dialect::speculative::SeqSpecStep::Continue; });
                 cur.set_raw_ptr(p);
             }
         }
@@ -412,7 +412,7 @@ struct BinaryTagEmitter {
     static constexpr bool kNeedsExactContainerCount = true;
     static constexpr bool kSortObjectKeys = false;
     static constexpr bool kOmitNullOptionalFields = false;
-    static constexpr bool kHasFastBatchEmit = true;
+    static constexpr bool HAS_BOUNDED_BATCH_EMIT = true;
     static constexpr bool kSkipLeadingCommaOnFirstKey = false;
     static constexpr KeyFrameSpec kWriteKeySpec{"", "", '\0', nullptr, Spec::kKeyLenMode};
 
@@ -472,7 +472,7 @@ struct BinaryTagEmitter {
     static void end_object(flexser::detail::ByteSink&) {}
 
     template <typename F>
-    static FLEXSER_AINLINE size_t fast_field_max_bytes(const F& v) noexcept {
+    static FLEXSER_AINLINE size_t field_max_wire_bytes(const F& v) noexcept {
         using Clean = std::remove_cvref_t<F>;
         if constexpr (std::is_arithmetic_v<Clean>) return 10u;
         else if constexpr (reflect::is_byte_span_v<Clean> || reflect::is_byte_vector_v<Clean>) return v.size() + 6u;
@@ -486,7 +486,7 @@ struct BinaryTagEmitter {
     static FLEXSER_AINLINE void write_elem_sep_unchecked(char*&) noexcept {}
 
     template <typename F>
-    static FLEXSER_AINLINE void write_fast_scalar_unchecked(flexser::detail::ByteSink&, char*& __restrict p, const F& v, size_t) {
+    static FLEXSER_AINLINE void write_bounded_scalar_unchecked(flexser::detail::ByteSink&, char*& __restrict p, const F& v, size_t) {
         using Clean = std::remove_cvref_t<F>;
         if constexpr (std::same_as<Clean, bool>) *p++ = char(v ? Spec::kTrueTag : Spec::kFalseTag);
         else if constexpr (std::is_integral_v<Clean> && std::is_signed_v<Clean>) write_i64_at(p, v);

@@ -57,7 +57,7 @@ struct DepthShape {
     uint8_t miss_streak = 0;
     bool sealed = false;
     bool all_scalars = false;
-    bool can_fast_exec = false;
+    bool can_batch_exec = false;
 };
 
 [[nodiscard]] FLEXSER_AINLINE bool match_wire_prefix(const char* p, const ShapeFieldPred& fp) noexcept {
@@ -443,34 +443,6 @@ struct LinePrefixCont {
         return false;
     }
 };
-
-template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = kStrictLfStopLut,
-          typename ObjScopeT, typename AfterStructFn>
-[[nodiscard]] FLEXSER_AINLINE bool try_decode_flat_struct_scope(
-    const char*& p, const char* safe_end, bool& saw_non_ascii,
-    std::string_view first_lead, std::string_view kv_sep, std::string_view next_lead,
-    ObjScopeT& obj_scope, AfterStructFn&& after_struct) {
-    using ScopeClean = std::remove_cvref_t<ObjScopeT>;
-    if constexpr (ScopeClean::kIsStructScope) {
-        using AggT = typename ScopeClean::struct_type;
-        if constexpr (can_stamp_flat_struct<AggT>()) {
-            if (p >= safe_end) return false;
-            RuntimeStructShape<AggT, PlainSpec, StopLut> shape{};
-            shape.stamp(first_lead, kv_sep, next_lead);
-            if (!shape.valid || !match_wire_prefix(p, shape.fields[0])) return false;
-            const char* q = p;
-            AggT tmp{};
-            if (!shape.try_decode(q, safe_end, obj_scope.forbid_views, saw_non_ascii, tmp) || !after_struct(q)) {
-                return false;
-            }
-            obj_scope.obj = std::move(tmp);
-            obj_scope.seen_mask = ScopeClean::kAllMask;
-            p = q;
-            return true;
-        }
-    }
-    return false;
-}
 
 template <PlainScalarSpec PlainSpec = kQuotedScalarOnly, const auto& StopLut = kStrictLfStopLut,
           typename ArrScopeT, typename AfterRecordFn>

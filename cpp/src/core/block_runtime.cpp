@@ -95,7 +95,7 @@ bool RawTapeEmitter::clone_subtree(
     const uint32_t delta = dst_start - src_idx;
 
     const TapeNode src_root = tape_base[src_idx];
-    const uint32_t kp = (klen > TapeNode::kMaxFastKey) ? TapeNode::kKeySentinel : klen;
+    const uint32_t kp = (klen > TapeNode::MAX_INLINE_KEY) ? TapeNode::kKeySentinel : klen;
     if (src_root.is_container()) {
         if (kp == TapeNode::kKeySentinel || src_root.raw_val_len() == TapeNode::kValSentinel) [[unlikely]] {
             tb.overflows().push_back(OverflowSpan{dst_start, klen, resolve_val_len(src_idx)});
@@ -108,7 +108,7 @@ bool RawTapeEmitter::clone_subtree(
         if (kp == TapeNode::kKeySentinel || vp == TapeNode::kValSentinel) [[unlikely]] {
             tb.overflows().push_back(OverflowSpan{dst_start, klen, resolve_val_len(src_idx)});
         }
-        *out++ = TapeNode::make_fast_leaf(
+        *out++ = TapeNode::make_leaf(
             src_root.kind(), new_parent_idx, koff, kp,
             src_root.val_or_end, vp, src_root.bool_val(), karena, src_root.has_val_in_arena());
     }
@@ -129,7 +129,7 @@ bool RawTapeEmitter::clone_subtree(
 
 bool RawTapeEmitter::merge_object_children(
     uint32_t src_obj_idx, uint32_t open_dst_obj_idx,
-    ScopeKeyGuard& dst_guard, FastKeyDedupTable& dedup, bool& dedup_init,
+    ScopeKeyGuard& dst_guard, ScopedKeyTable& dedup, bool& dedup_init,
     const char* input_base, const char* input_end,
     size_t hint_bytes, size_t& byte_budget) {
     if (tape_base[src_obj_idx].kind() != NodeKind::Object) return false;
@@ -141,8 +141,7 @@ bool RawTapeEmitter::merge_object_children(
         const uint32_t klen = resolve_key_len(cur);
         const bool karena = cn.has_key_in_arena();
         const uint32_t koff = cn.key_or_len;
-        if (!dst_guard.contains(koff, klen, karena, input_base, input_end, tb.arena(), dedup)) {
-            (void)dst_guard.insert_unique(koff, klen, karena, input_base, input_end, tb.arena(), dedup, dedup_init, hint_bytes);
+        if (dst_guard.insert_unique(koff, klen, karena, input_base, input_end, tb.arena(), dedup, dedup_init, hint_bytes)) {
             if (!clone_subtree(cur, open_dst_obj_idx, koff, klen, karena, byte_budget)) return false;
         }
         cur = next_cur;

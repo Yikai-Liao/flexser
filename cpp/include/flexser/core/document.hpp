@@ -389,7 +389,7 @@ public:
     [[nodiscard]] Node operator[](std::string_view key) const noexcept {
         const Node r = root();
         if (!r) return Node{};
-        if (format() == Format::Xml && detail::fast_eq(r.name(), key)) return r;
+        if (format() == Format::Xml && detail::bytes_eq(r.name(), key)) return r;
         return r.child(key);
     }
     template <std::integral Idx>
@@ -516,12 +516,12 @@ public:
         uint32_t k_pack = key_len;
         uint32_t a_pack = attr_span_len;
         if (arena_attrs) {
-            if (key_len > TapeNode::kMaxFastKey) k_pack = TapeNode::kKeySentinel;
+            if (key_len > TapeNode::MAX_INLINE_KEY) k_pack = TapeNode::kKeySentinel;
             doc_.overflow_.push_back(OverflowSpan{idx, key_len, arena_attrs_off});
             a_pack = 0u;
-        } else if (key_len > TapeNode::kMaxFastKey || attr_span_len > TapeNode::kMaxFastVal) [[unlikely]] {
-            if (key_len > TapeNode::kMaxFastKey) k_pack = TapeNode::kKeySentinel;
-            if (attr_span_len > TapeNode::kMaxFastVal) a_pack = TapeNode::kValSentinel;
+        } else if (key_len > TapeNode::MAX_INLINE_KEY || attr_span_len > TapeNode::MAX_INLINE_VAL) [[unlikely]] {
+            if (key_len > TapeNode::MAX_INLINE_KEY) k_pack = TapeNode::kKeySentinel;
+            if (attr_span_len > TapeNode::MAX_INLINE_VAL) a_pack = TapeNode::kValSentinel;
             doc_.overflow_.push_back(OverflowSpan{idx, key_len, attr_span_len});
         }
         doc_.nodes_.push_back(TapeNode::make_container(
@@ -541,12 +541,12 @@ public:
         const auto idx = static_cast<uint32_t>(doc_.nodes_.size());
         uint32_t k_pack = key_len;
         uint32_t v_pack = val_len;
-        if (key_len > TapeNode::kMaxFastKey || val_len > TapeNode::kMaxFastVal) [[unlikely]] {
-            if (key_len > TapeNode::kMaxFastKey) k_pack = TapeNode::kKeySentinel;
-            if (val_len > TapeNode::kMaxFastVal) v_pack = TapeNode::kValSentinel;
+        if (key_len > TapeNode::MAX_INLINE_KEY || val_len > TapeNode::MAX_INLINE_VAL) [[unlikely]] {
+            if (key_len > TapeNode::MAX_INLINE_KEY) k_pack = TapeNode::kKeySentinel;
+            if (val_len > TapeNode::MAX_INLINE_VAL) v_pack = TapeNode::kValSentinel;
             doc_.overflow_.push_back(OverflowSpan{idx, key_len, val_len});
         }
-        doc_.nodes_.push_back(TapeNode::make_fast_leaf(
+        doc_.nodes_.push_back(TapeNode::make_leaf(
             kind, parent_idx, key_off, k_pack, val_off, v_pack, bool_true_flag, key_arena, val_arena));
         return idx;
     }
@@ -682,7 +682,7 @@ inline Node Node::child(std::string_view target_name) const noexcept {
     const size_t tlen = target_name.size();
     for (uint32_t cur = idx_ + 1u; cur < end;) {
         const TapeNode& cn = doc_->nodes_[cur];
-        if (cn.might_match_key_len(tlen) && detail::fast_eq(doc_->node_key(cur), target_name)) {
+        if (cn.might_match_key_len(tlen) && detail::bytes_eq(doc_->node_key(cur), target_name)) {
             return Node(*doc_, cur);
         }
         cur = cn.is_container() ? cn.val_or_end : (cur + 1u);
@@ -698,7 +698,7 @@ inline Node Node::next_sibling(std::string_view target_name) const noexcept {
     const size_t tlen = target_name.size();
     for (uint32_t cur = self.is_container() ? self.val_or_end : (idx_ + 1u); cur < end;) {
         const TapeNode& cn = doc_->nodes_[cur];
-        if (cn.might_match_key_len(tlen) && detail::fast_eq(doc_->node_key(cur), target_name)) {
+        if (cn.might_match_key_len(tlen) && detail::bytes_eq(doc_->node_key(cur), target_name)) {
             return Node(*doc_, cur);
         }
         cur = cn.is_container() ? cn.val_or_end : (cur + 1u);
@@ -763,15 +763,15 @@ inline void Node::DescendantRange::Iter::skip_non_matching() noexcept {
         const TapeNode& cn = base[cur];
         if (cn.kind() == NodeKind::Element) {
             if (flen == 0) return;
-            if (cn.matches_fast_key_len(flen) && !cn.has_key_in_arena()) {
+            if (cn.matches_inline_key_len(flen) && !cn.has_key_in_arena()) {
                 const char* kp = in_base + cn.key_or_len;
                 if (flen <= 8u) {
-                    if (detail::pack_first8_fast(kp, flen, in_end) == filter_w0) return;
+                    if (detail::pack_first8_bounded(kp, flen, in_end) == filter_w0) return;
                 } else if (detail::load_u64_le(kp) == filter_w0 &&
                            std::memcmp(kp + 8u, filter.data() + 8u, flen - 8u) == 0) {
                     return;
                 }
-            } else if (detail::fast_eq(doc->node_key(cur), filter)) {
+            } else if (detail::bytes_eq(doc->node_key(cur), filter)) {
                 return;
             }
         }

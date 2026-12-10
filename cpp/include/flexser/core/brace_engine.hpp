@@ -39,12 +39,12 @@ namespace brace_detail {
 // up to `d <= min(len, max_depth)` unclosed containers (1B/node) + `(len - d)/2` closed nodes + root/slack.
 inline constexpr size_t BRACE_DOM_SAFE_MARGIN = 72u;
 inline constexpr size_t BRACE_SWAR_QUOTED_SCAN_BYTES = 64u;
-inline constexpr size_t BRACE_UNESCAPE_FAST_BUF_BYTES = 2048u;
-inline constexpr size_t BRACE_UNESCAPE_FAST_PREFIX_LIMIT = 1500u;
-inline constexpr size_t BRACE_UNESCAPE_FAST_ESC_LIMIT = 1980u;
-inline constexpr size_t BRACE_UNESCAPE_FAST_W16_MAX = 2016u;
-inline constexpr size_t BRACE_UNESCAPE_FAST_W8_MAX = 2032u;
-inline constexpr size_t BRACE_UNESCAPE_FAST_W1_LIMIT = 2040u;
+inline constexpr size_t BRACE_UNESCAPE_INLINE_BUF_BYTES = 2048u;
+inline constexpr size_t BRACE_UNESCAPE_INLINE_PREFIX_LIMIT = 1500u;
+inline constexpr size_t BRACE_UNESCAPE_INLINE_ESC_LIMIT = 1980u;
+inline constexpr size_t BRACE_UNESCAPE_INLINE_W16_MAX = 2016u;
+inline constexpr size_t BRACE_UNESCAPE_INLINE_W8_MAX = 2032u;
+inline constexpr size_t BRACE_UNESCAPE_INLINE_W1_LIMIT = 2040u;
 
 [[nodiscard]] constexpr size_t max_brace_tape_nodes(size_t len, uint32_t max_depth) noexcept {
     const size_t unclosed = (len < max_depth) ? len : static_cast<size_t>(max_depth);
@@ -660,18 +660,18 @@ private:
                     }
                     cur.set_ptr(p);
                 }
-            } else if constexpr (dialect::fast::can_decode_seq_scope<ArrScopeT>() && !Spec::kAllowNewlineSep) {
+            } else if constexpr (dialect::speculative::can_decode_seq_scope<ArrScopeT>() && !Spec::kAllowNewlineSep) {
                 if (cur.remaining_depth() >= 2u) [[likely]] {
                     const char* p = cur.ptr();
                     size_t dummy_i = 0u;
-                    const bool finished = dialect::fast::decode_struct_seq<BraceDialect<Spec>>(
+                    const bool finished = dialect::speculative::decode_struct_seq<BraceDialect<Spec>>(
                         p, cur.safe_end_ptr(), cur.end_ptr(), cur.validate_utf8(),
                         arr, std::numeric_limits<size_t>::max(), dummy_i,
                         [](const char* xp) noexcept { return *xp == '{'; },
-                        [](const char*& xp) noexcept -> dialect::fast::SeqSpecStep {
-                            if (*xp == ',') [[likely]] { ++xp; xp += (*xp == ' '); return dialect::fast::SeqSpecStep::Continue; }
-                            if (*xp == ']') [[likely]] { ++xp; return dialect::fast::SeqSpecStep::Done; }
-                            return dialect::fast::SeqSpecStep::Fallback;
+                        [](const char*& xp) noexcept -> dialect::speculative::SeqSpecStep {
+                            if (*xp == ',') [[likely]] { ++xp; xp += (*xp == ' '); return dialect::speculative::SeqSpecStep::Continue; }
+                            if (*xp == ']') [[likely]] { ++xp; return dialect::speculative::SeqSpecStep::Done; }
+                            return dialect::speculative::SeqSpecStep::Fallback;
                         });
                     cur.set_ptr(p);
                     if (finished) [[likely]] return true;
@@ -964,7 +964,7 @@ struct BraceEmitterBase {
     static constexpr bool kSortObjectKeys = false;
     static constexpr bool kOmitNullOptionalFields = true;
     static constexpr bool kPreservesDecimalText = true;
-    static constexpr bool kHasFastBatchEmit = true;
+    static constexpr bool HAS_BOUNDED_BATCH_EMIT = true;
     static constexpr bool kSkipLeadingCommaOnFirstKey = true;
     static constexpr bool kLinearBraceDomWrite = LinearDomWrite;
     static constexpr KeyFrameSpec kWriteKeySpec{",", ":", '"', nullptr, KeyLenMode::None};
@@ -1007,7 +1007,7 @@ struct BraceEmitterBase {
     static FLEXSER_AINLINE void end_object(flexser::detail::ByteSink& sink) { sink.put_char('}'); }
 
     template <typename F>
-    static FLEXSER_AINLINE size_t fast_field_max_bytes(const F& v) noexcept {
+    static FLEXSER_AINLINE size_t field_max_wire_bytes(const F& v) noexcept {
         using Clean = std::remove_cvref_t<F>;
         if constexpr (std::same_as<Clean, bool>) return 5u;
         else if constexpr (std::is_integral_v<Clean>) return 24u;
@@ -1021,7 +1021,7 @@ struct BraceEmitterBase {
     static FLEXSER_AINLINE void write_elem_sep_unchecked(char*& __restrict p) noexcept { *p++ = ','; }
 
     template <typename F>
-    static FLEXSER_AINLINE void write_fast_scalar_unchecked(
+    static FLEXSER_AINLINE void write_bounded_scalar_unchecked(
         flexser::detail::ByteSink& sink, char*& __restrict p, const F& v, size_t remaining_bound) {
         using Clean = std::remove_cvref_t<F>;
         if constexpr (std::same_as<Clean, bool>) {
@@ -1051,7 +1051,7 @@ struct BraceEmitterBase {
         } else {
             const std::string_view sv(v);
             *p++ = '"';
-            const size_t hit = simd::copy_escaped_fast(sv.data(), sv.size(), p);
+            const size_t hit = simd::copy_until_escape(sv.data(), sv.size(), p);
             p += hit;
             if (hit == sv.size()) [[likely]] {
                 *p++ = '"';

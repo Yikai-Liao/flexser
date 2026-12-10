@@ -23,6 +23,8 @@
 
 namespace flexser::core {
 
+struct RawTapeEmitter;
+
 [[nodiscard]] FLEXSER_AINLINE uint64_t make_short_key_tag(const char* p, size_t len) noexcept {
     if (len == 0u || len > 8u) return 0ULL;
     if (len < 8u) return flexser::detail::pack_first8(p, len) | ((0x80ULL | len) << 56);
@@ -30,7 +32,7 @@ namespace flexser::core {
     return (w & (1ULL << 63)) == 0ULL ? w : 0ULL;
 }
 
-[[nodiscard]] FLEXSER_AINLINE uint64_t make_short_key_tag_fast(const char* p, size_t len) noexcept {
+[[nodiscard]] FLEXSER_AINLINE uint64_t make_short_key_tag_unchecked(const char* p, size_t len) noexcept {
     if (len == 0u || len > 8u) return 0ULL;
     const uint64_t w = flexser::detail::load_u64_le(p);
     if (len == 8u) return (w & (1ULL << 63)) == 0ULL ? w : 0ULL;
@@ -54,7 +56,7 @@ struct MapReuseScratch {
     static MapReuseScratch& tls() noexcept;
 };
 
-class FastKeyDedupTable {
+class ScopedKeyTable {
 public:
     struct ScopedKey {
         uint64_t w = 0;
@@ -98,31 +100,16 @@ public:
         if (klen <= 8u) [[likely]] {
             const char* kptr = (karena ? arena.base() : src_base) + koff;
             const char* end_guard = karena ? (arena.base() + arena.size()) : src_end;
-            const uint64_t w = flexser::detail::pack_first8_fast(kptr, klen, end_guard);
+            const uint64_t w = flexser::detail::pack_first8_bounded(kptr, klen, end_guard);
             return short_set_.insert(ScopedKey{w, scope_id, klen}).second;
         }
         return insert_long_cold(scope_id, koff, klen, karena, src_base, arena);
-    }
-
-    [[nodiscard]] FLEXSER_AINLINE bool contains_key(
-        uint32_t scope_id, uint32_t koff, uint32_t klen, bool karena,
-        const char* src_base, const char* src_end, const StringArena& arena) const noexcept {
-        if (klen <= 8u) [[likely]] {
-            const char* kptr = (karena ? arena.base() : src_base) + koff;
-            const char* end_guard = karena ? (arena.base() + arena.size()) : src_end;
-            const uint64_t w = flexser::detail::pack_first8_fast(kptr, klen, end_guard);
-            return short_set_.contains(ScopedKey{w, scope_id, klen});
-        }
-        return contains_long_cold(scope_id, koff, klen, karena, src_base, arena);
     }
 
 private:
     [[nodiscard]] bool insert_long_cold(
         uint32_t scope_id, uint32_t koff, uint32_t klen, bool karena,
         const char* src_base, const StringArena& arena);
-    [[nodiscard]] bool contains_long_cold(
-        uint32_t scope_id, uint32_t koff, uint32_t klen, bool karena,
-        const char* src_base, const StringArena& arena) const noexcept;
 
     using ShortSet = stria::flat_set<ScopedKey, ScopedKeyHash>;
     using LongMap = stria::flat_map<uint64_t, LongSpan>;
@@ -152,7 +139,7 @@ public:
             if (it == map_.end()) return 0u;
             const uint64_t packed = it->second;
             const auto cid = static_cast<uint32_t>(packed);
-            if (static_cast<uint32_t>(packed >> 32) == table && flexser::detail::fast_eq(key_at(cid), key)) return cid;
+            if (static_cast<uint32_t>(packed >> 32) == table && flexser::detail::bytes_eq(key_at(cid), key)) return cid;
         }
     }
 
@@ -200,12 +187,12 @@ public:
     struct Scratch {
         PodBuffer<StagingNode> nodes;
         GenerationKeyTable keys;
-        FastKeyDedupTable fast_dedup;
+        ScopedKeyTable key_dedup;
 
         void trim_if_huge() noexcept {
             nodes.shrink_if_huge(131072u);
             keys.release_if_huge(262144u);
-            fast_dedup.release_if_huge(262144u);
+            key_dedup.release_if_huge(262144u);
         }
     };
 
@@ -250,7 +237,7 @@ public:
         }
         const StagingNode* base = nodes_.data();
         for (uint32_t c = parent.first; c != 0u; c = base[c].next) {
-            if (base[c].key_size == text.size() && flexser::detail::fast_eq(key_at(c), text)) {
+            if (base[c].key_size == text.size() && flexser::detail::bytes_eq(key_at(c), text)) {
                 return ProbeResult{c, kUnprobed, 0};
             }
         }
@@ -286,8 +273,7 @@ public:
     void emit_tape(TapeBuilder& tape, uint32_t root_id = 0u) const;
 
 private:
-    void emit_node_raw(TapeBuilder& tape, TapeNode* __restrict tape_base,
-                       TapeNode*& __restrict out, uint32_t id, uint32_t parent_tape_idx) const;
+    void emit_node_raw(RawTapeEmitter& emit, uint32_t id, uint32_t parent_tape_idx) const;
 
     std::string_view src_;
     StringArena& arena_;

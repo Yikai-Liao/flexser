@@ -191,12 +191,12 @@ bool CompiledXPath::matches_tag(const Document& doc, uint32_t idx, const TapeNod
     if (tn.kind() != NodeKind::Element) return false;
     if (st.tag == "*" || st.tag.empty()) return true;
     const size_t tlen = st.tag.size();
-    if (tn.matches_fast_key_len(tlen) && !tn.has_key_in_arena()) [[likely]] {
+    if (tn.matches_inline_key_len(tlen) && !tn.has_key_in_arena()) [[likely]] {
         const char* kp = core::TapeView{doc}.input_base() + tn.key_or_len;
-        if (tlen <= 8u) return flexser::detail::pack_first8_fast(kp, tlen, core::TapeView{doc}.input_end()) == st.tag_w0;
+        if (tlen <= 8u) return flexser::detail::pack_first8_bounded(kp, tlen, core::TapeView{doc}.input_end()) == st.tag_w0;
         return flexser::detail::load_u64_le(kp) == st.tag_w0 && std::memcmp(kp + 8u, st.tag.data() + 8u, tlen - 8u) == 0;
     }
-    return flexser::detail::fast_eq(core::TapeView{doc}.node_key(idx), st.tag);
+    return flexser::detail::bytes_eq(core::TapeView{doc}.node_key(idx), st.tag);
 }
 
 bool CompiledXPath::matches_non_positional_preds(const Document& doc, uint32_t idx, const XPathStep& st) noexcept {
@@ -210,7 +210,7 @@ bool CompiledXPath::matches_non_positional_preds(const Document& doc, uint32_t i
                 break;
             case PredicateKind::AttrEquals: {
                 const Attribute a = nd.attr(p.key);
-                if (!a || !flexser::detail::fast_eq(a.value(), p.val)) return false;
+                if (!a || !flexser::detail::bytes_eq(a.value(), p.val)) return false;
                 break;
             }
             case PredicateKind::AttrContains: {
@@ -219,14 +219,14 @@ bool CompiledXPath::matches_non_positional_preds(const Document& doc, uint32_t i
                 break;
             }
             case PredicateKind::TextEquals:
-                if (!flexser::detail::fast_eq(nd.text(), p.val)) return false;
+                if (!flexser::detail::bytes_eq(nd.text(), p.val)) return false;
                 break;
             case PredicateKind::TextContains:
                 if (nd.text().find(p.val) == std::string_view::npos) return false;
                 break;
             case PredicateKind::ChildTextEquals: {
                 const Node ch = nd.child(p.key);
-                if (!ch || !flexser::detail::fast_eq(ch.text(), p.val)) return false;
+                if (!ch || !flexser::detail::bytes_eq(ch.text(), p.val)) return false;
                 break;
             }
         }
