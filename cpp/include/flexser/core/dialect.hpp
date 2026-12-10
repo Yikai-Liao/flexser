@@ -6,6 +6,7 @@
 // ============================================================================
 
 #include "arena.hpp"
+#include "block_engine.hpp"
 #include "byte_sink.hpp"
 #include "document.hpp"
 #include "dsl.hpp"
@@ -82,11 +83,6 @@ struct ValidateSink {
 
     struct ObjectScope {
         static constexpr bool kIsStructScope = false;
-        template <typename ValueFn>
-        [[nodiscard]] FLEXSER_AINLINE bool field(const StringToken&, ValueFn&& fn, Error& err) {
-            ValidateSink f{};
-            return fn(f, err);
-        }
         template <typename ValueFn, typename SkipFn>
         [[nodiscard]] FLEXSER_AINLINE bool on_key(
             const StringToken&, ValueFn&& parse_val, SkipFn&&, Error& err) noexcept {
@@ -118,59 +114,14 @@ struct ValidateSink {
 };
 
 struct TapeBatchState {
-    TapeBuilder& tb;
-    TapeNode* out = nullptr;
-    TapeNode* cap_end = nullptr;
+    core::RawTapeEmitter emit;
     const char* in_base = nullptr;
     size_t in_len = 0;
 
     TapeBatchState(TapeBuilder& builder, const char* base, size_t len, size_t initial_extra)
-        : tb(builder), in_base(base), in_len(len) {
-        out = tb.reserve_raw_batch(initial_extra);
-        cap_end = tb.nodes().data() + tb.nodes().capacity();
-    }
+        : emit(builder, initial_extra), in_base(base), in_len(len) {}
 
-    FLEXSER_NOINLINE_COLD void grow_batch() {
-        tb.commit_raw_batch(out);
-        out = tb.reserve_raw_batch(std::max<size_t>(256u, tb.nodes().size()));
-        cap_end = tb.nodes().data() + tb.nodes().capacity();
-    }
-
-    [[nodiscard]] FLEXSER_AINLINE uint32_t current_idx() const noexcept {
-        return static_cast<uint32_t>(out - tb.nodes().data());
-    }
-
-    FLEXSER_AINLINE void emit_leaf_raw(
-        NodeKind kind, uint32_t parent, uint32_t koff, uint32_t klen, bool karena,
-        uint32_t voff, uint32_t vlen, bool varena, bool bflag) {
-        if (out == cap_end) [[unlikely]] grow_batch();
-        const uint32_t idx = current_idx();
-        uint32_t kp = klen, vp = vlen;
-        if (kp > TapeNode::MAX_INLINE_KEY || vp > TapeNode::MAX_INLINE_VAL) [[unlikely]] {
-            if (kp > TapeNode::MAX_INLINE_KEY) kp = TapeNode::kKeySentinel;
-            if (vp > TapeNode::MAX_INLINE_VAL) vp = TapeNode::kValSentinel;
-            tb.overflows().push_back(OverflowSpan{idx, klen, vlen});
-        }
-        *out++ = TapeNode::make_leaf(kind, parent, koff, kp, voff, vp, bflag, karena, varena);
-    }
-
-    [[nodiscard]] FLEXSER_AINLINE uint32_t open_container_raw(
-        NodeKind kind, uint32_t parent, uint32_t koff, uint32_t klen, bool karena) {
-        if (out == cap_end) [[unlikely]] grow_batch();
-        const uint32_t idx = current_idx();
-        uint32_t kp = klen;
-        if (kp > TapeNode::MAX_INLINE_KEY) [[unlikely]] {
-            kp = TapeNode::kKeySentinel;
-            tb.overflows().push_back(OverflowSpan{idx, klen, 0u});
-        }
-        *out++ = TapeNode::make_container(kind, parent, koff, kp, idx + 1u, karena);
-        return idx;
-    }
-
-    FLEXSER_AINLINE void close_container_raw(uint32_t idx) noexcept {
-        tb.nodes().data()[idx].val_or_end = current_idx();
-    }
-    FLEXSER_AINLINE void finish() noexcept { tb.commit_raw_batch(out); tb.finish(); }
+    FLEXSER_AINLINE void finish() noexcept { emit.finish(); }
 };
 
 class TapeValueSink {
@@ -198,10 +149,6 @@ public:
         static constexpr bool kIsStructScope = false;
         TapeBatchState& st;
         uint32_t obj_idx;
-        template <typename ValueFn>
-        [[nodiscard]] FLEXSER_AINLINE bool field(const StringToken& key, ValueFn&& fn, Error& err) {
-            return on_key(key, fn, nullptr, err);
-        }
         template <typename ValueFn, typename SkipFn>
         [[nodiscard]] FLEXSER_AINLINE bool on_key(const StringToken& key, ValueFn&& parse_val, SkipFn&&, Error& err) {
             uint32_t koff = 0; bool karena = false;
@@ -212,11 +159,11 @@ public:
     };
 
     [[nodiscard]] FLEXSER_AINLINE bool on_null(size_t, Error&) {
-        st_.emit_leaf_raw(NodeKind::Null, parent_, koff_, klen_, karena_, 0u, 0u, false, false);
+        (void)st_.emit.emit_leaf(NodeKind::Null, parent_, koff_, klen_, karena_, 0u, 0u, false, false);
         return true;
     }
     [[nodiscard]] FLEXSER_AINLINE bool on_bool(bool v, size_t, Error&) {
-        st_.emit_leaf_raw(NodeKind::Bool, parent_, koff_, klen_, karena_, 0u, 0u, false, v);
+        (void)st_.emit.emit_leaf(NodeKind::Bool, parent_, koff_, klen_, karena_, 0u, 0u, false, v);
         return true;
     }
     [[nodiscard]] FLEXSER_AINLINE bool on_number(const NumberToken& tok, Error&) {
@@ -224,27 +171,27 @@ public:
     }
     [[nodiscard]] FLEXSER_AINLINE bool on_i64(int64_t v, size_t, Error&) {
         uint32_t aoff = 0;
-        char* dst = st_.tb.arena().alloc_raw(24u, aoff);
+        char* dst = st_.emit.tb.arena().alloc_raw(24u, aoff);
         const auto len = static_cast<uint32_t>(num::write_i64_radix100(dst, v) - dst);
-        st_.tb.arena().commit_used(aoff, len);
-        st_.emit_leaf_raw(NodeKind::Int, parent_, koff_, klen_, karena_, aoff, len, true, false);
+        st_.emit.tb.arena().commit_used(aoff, len);
+        (void)st_.emit.emit_leaf(NodeKind::Int, parent_, koff_, klen_, karena_, aoff, len, true, false);
         return true;
     }
     [[nodiscard]] FLEXSER_AINLINE bool on_u64(uint64_t v, size_t, Error&) {
         uint32_t aoff = 0;
-        char* dst = st_.tb.arena().alloc_raw(24u, aoff);
+        char* dst = st_.emit.tb.arena().alloc_raw(24u, aoff);
         const auto len = static_cast<uint32_t>(num::write_u64_radix100(dst, v) - dst);
-        st_.tb.arena().commit_used(aoff, len);
-        st_.emit_leaf_raw(NodeKind::Int, parent_, koff_, klen_, karena_, aoff, len, true, false);
+        st_.emit.tb.arena().commit_used(aoff, len);
+        (void)st_.emit.emit_leaf(NodeKind::Int, parent_, koff_, klen_, karena_, aoff, len, true, false);
         return true;
     }
     [[nodiscard]] FLEXSER_AINLINE bool on_f64(double v, size_t, Error&) {
         uint32_t aoff = 0;
-        char* dst = st_.tb.arena().alloc_raw(40u, aoff);
+        char* dst = st_.emit.tb.arena().alloc_raw(40u, aoff);
         const auto len = static_cast<uint32_t>(
             num::format_f64_into<num::FloatStyle::Shortest, num::NonFiniteStyle::LowerInfNan>(dst, dst + 40, v) - dst);
-        st_.tb.arena().commit_used(aoff, len);
-        st_.emit_leaf_raw(NodeKind::Float, parent_, koff_, klen_, karena_, aoff, len, true, false);
+        st_.emit.tb.arena().commit_used(aoff, len);
+        (void)st_.emit.emit_leaf(NodeKind::Float, parent_, koff_, klen_, karena_, aoff, len, true, false);
         return true;
     }
     [[nodiscard]] FLEXSER_AINLINE bool on_string(const StringToken& tok, Error&) {
@@ -256,19 +203,19 @@ public:
 
     template <bool Append = false, typename BodyFn>
     [[nodiscard]] FLEXSER_AINLINE bool enter_array(size_t, size_t, BodyFn&& body, Error& err) {
-        const uint32_t idx = st_.open_container_raw(NodeKind::Array, parent_, koff_, klen_, karena_);
+        const uint32_t idx = st_.emit.emit_container(NodeKind::Array, parent_, koff_, klen_, karena_);
         ArrayScope scope{st_, idx};
         if (!body(scope, err)) return false;
-        st_.close_container_raw(idx);
+        st_.emit.close_container(idx);
         return true;
     }
 
     template <bool Merge = false, typename BodyFn>
     [[nodiscard]] FLEXSER_AINLINE bool enter_object(size_t, size_t, BodyFn&& body, Error& err) {
-        const uint32_t idx = st_.open_container_raw(NodeKind::Object, parent_, koff_, klen_, karena_);
+        const uint32_t idx = st_.emit.emit_container(NodeKind::Object, parent_, koff_, klen_, karena_);
         ObjectScope scope{st_, idx};
         if (!body(scope, err)) return false;
-        st_.close_container_raw(idx);
+        st_.emit.close_container(idx);
         return true;
     }
 
@@ -284,7 +231,7 @@ public:
                 return;
             }
         }
-        out_off = st.tb.arena().append(bytes);
+        out_off = st.emit.tb.arena().append(bytes);
         out_arena = true;
     }
 
@@ -292,7 +239,7 @@ private:
     [[nodiscard]] FLEXSER_AINLINE bool emit_sv_leaf(NodeKind kind, std::string_view sv, StringOrigin orig) {
         uint32_t voff = 0; bool varena = false;
         resolve_span(st_, sv, orig, voff, varena);
-        st_.emit_leaf_raw(kind, parent_, koff_, klen_, karena_, voff, static_cast<uint32_t>(sv.size()), varena, false);
+        (void)st_.emit.emit_leaf(kind, parent_, koff_, klen_, karena_, voff, static_cast<uint32_t>(sv.size()), varena, false);
         return true;
     }
 

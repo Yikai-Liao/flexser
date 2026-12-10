@@ -64,16 +64,7 @@ inline constexpr size_t BRACE_UNESCAPE_INLINE_W1_LIMIT = 2040u;
 }
 
 [[nodiscard]] inline bool is_unicode_ws_at(const dsl::TextCursor& cur) noexcept {
-    const uint8_t b = static_cast<uint8_t>(cur.peek_unchecked());
-    if (b == 0xC2u) return cur.remaining() >= 2u && static_cast<uint8_t>(cur.ptr()[1]) == 0xA0u;
-    if (cur.remaining() < 3u) return false;
-    const uint8_t b1 = static_cast<uint8_t>(cur.ptr()[1]);
-    const uint8_t b2 = static_cast<uint8_t>(cur.ptr()[2]);
-    if (b == 0xE2u) {
-        return (b1 == 0x80u && ((b2 >= 0x80u && b2 <= 0x8Au) || b2 == 0xA8u || b2 == 0xA9u || b2 == 0xAFu)) ||
-               (b1 == 0x81u && b2 == 0x9Fu);
-    }
-    return (b == 0xE3u && b1 == 0x80u && b2 == 0x80u) || (b == 0xEFu && b1 == 0xBBu && b2 == 0xBFu);
+    return dsl::detail::unicode_ws_len(cur.ptr(), cur.remaining()) != 0u;
 }
 
 [[nodiscard]] inline bool scan_ecma_ident_key(

@@ -36,6 +36,8 @@ runtime_simd = [
   "cpp/src/core/simd_hwy_internal.hpp",
 ]
 xpath_and_markup = [
+  "cpp/src/core/markup/**/*.cpp",
+  "cpp/src/core/markup/**/*.hpp",
   "cpp/src/core/markup_runtime.cpp",
   "cpp/src/core/xpath.cpp",
 ]
@@ -57,6 +59,8 @@ runtime_simd = [
   "cpp/src/core/simd_hwy_internal.hpp",
 ]
 xpath_and_markup = [
+  "cpp/src/core/markup/**/*.cpp",
+  "cpp/src/core/markup/**/*.hpp",
   "cpp/src/core/markup_runtime.cpp",
   "cpp/src/core/xpath.cpp",
 ]
@@ -116,3 +120,9 @@ files = [
 ]
 max_lines = 260
 reason = "Streaming format bindings must stay thin declarative specifications (~25-250 production SLOC); push shared mechanics into core/."
+
+[[max_loc]]
+name = "core-public-headers-bounded"
+files = ["cpp/include/flexser/core/*.hpp"]
+max_lines = 1360
+reason = "Prevent dumping monolithic format runtimes into public C++20 headers; keep out-of-line mechanics in cpp/src/core/."
