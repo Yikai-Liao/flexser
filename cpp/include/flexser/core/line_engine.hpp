@@ -488,7 +488,7 @@ struct StanzaKvDialect {
             };
             auto peek_ln = [&](size_t at, std::string_view& out_ln, size_t& next_pos) noexcept -> bool {
                 if (at >= n) return false;
-                const size_t nl = simd::find_byte_fast(input.data() + at, n - at, '\n');
+                const size_t nl = simd::find_byte_inline(input.data() + at, n - at, '\n');
                 std::string_view ln = input.substr(at, nl);
                 if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1u);
                 next_pos = (at + nl < n) ? (at + nl + 1u) : n;

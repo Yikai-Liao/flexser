@@ -7,7 +7,7 @@
 // Interface Contract:
 //   - Hidden decisions:
 //       1. ScopeKeyGuard: 4-slot 64-bit SWAR inline key deduplication with
-//          automatic promotion to FastKeyDedupTable for O(1) duplicate checks.
+//          automatic promotion to ScopedKeyTable for O(1) duplicate checks.
 //       2. RawTapeEmitter: bounds-checked pre-reserved TapeNode* writer with
 //          zero-recursion flat subtree cloning (clone_subtree) and priority-aware
 //          mapping inheritance (merge_object_children).
@@ -43,30 +43,10 @@ struct ScopeKeyGuard {
         inline_cnt = force_hashed ? kPromoted : 0u;
     }
 
-    [[nodiscard]] FLEXSER_AINLINE bool contains(
-        uint32_t koff, uint32_t klen, bool karena,
-        const char* src_base, const char* src_end, const StringArena& arena,
-        const FastKeyDedupTable& table) const noexcept {
-        if (inline_cnt == kPromoted) {
-            return table.contains_key(scope_id, koff, klen, karena, src_base, src_end, arena);
-        }
-        if (klen > 7u || inline_cnt == 0u) return false;
-        const char* kptr = (karena ? arena.base() : src_base) + koff;
-        const char* end_guard = karena ? (arena.base() + arena.size()) : src_end;
-        const uint64_t raw = (static_cast<size_t>(end_guard - kptr) >= 8u)
-            ? (flexser::detail::load_u64_le(kptr) & ((uint64_t{1} << (klen * 8u)) - 1ULL))
-            : flexser::detail::pack_first8(kptr, klen);
-        const uint64_t kw = (raw << 8) | static_cast<uint64_t>(klen);
-        for (uint8_t i = 0; i < inline_cnt; ++i) {
-            if (inline_kw[i] == kw) return true;
-        }
-        return false;
-    }
-
     [[nodiscard]] FLEXSER_AINLINE bool insert_unique(
         uint32_t koff, uint32_t klen, bool karena,
         const char* src_base, const char* src_end, const StringArena& arena,
-        FastKeyDedupTable& table, bool& table_initialized, size_t hint_input_bytes) {
+        ScopedKeyTable& table, bool& table_initialized, size_t hint_input_bytes) {
         if (inline_cnt == kPromoted) {
             return table.insert_unique(scope_id, koff, klen, karena, src_base, src_end, arena);
         }
@@ -89,7 +69,7 @@ struct ScopeKeyGuard {
     [[nodiscard]] FLEXSER_NOINLINE_COLD bool insert_unique_cold(
         uint32_t koff, uint32_t klen, bool karena,
         const char* src_base, const char* src_end, const StringArena& arena,
-        FastKeyDedupTable& table, bool& table_initialized, size_t hint_input_bytes) {
+        ScopedKeyTable& table, bool& table_initialized, size_t hint_input_bytes) {
         if (!table_initialized) {
             table_initialized = true;
             table.reset(std::max<size_t>(256u, std::bit_ceil((hint_input_bytes / 16u) + 64u)));
@@ -141,7 +121,7 @@ struct RawTapeEmitter {
         ensure_extra(1u);
         const auto idx = static_cast<uint32_t>(out - tape_base);
         uint32_t kp = klen;
-        if (kp > TapeNode::kMaxFastKey) [[unlikely]] {
+        if (kp > TapeNode::MAX_INLINE_KEY) [[unlikely]] {
             kp = TapeNode::kKeySentinel;
             tb.overflows().push_back(OverflowSpan{idx, klen, 0u});
         }
@@ -157,12 +137,12 @@ struct RawTapeEmitter {
         const auto idx = static_cast<uint32_t>(out - tape_base);
         uint32_t kp = klen;
         uint32_t vp = vlen;
-        if (kp > TapeNode::kMaxFastKey || vp > TapeNode::kMaxFastVal) [[unlikely]] {
-            if (kp > TapeNode::kMaxFastKey) kp = TapeNode::kKeySentinel;
-            if (vp > TapeNode::kMaxFastVal) vp = TapeNode::kValSentinel;
+        if (kp > TapeNode::MAX_INLINE_KEY || vp > TapeNode::MAX_INLINE_VAL) [[unlikely]] {
+            if (kp > TapeNode::MAX_INLINE_KEY) kp = TapeNode::kKeySentinel;
+            if (vp > TapeNode::MAX_INLINE_VAL) vp = TapeNode::kValSentinel;
             tb.overflows().push_back(OverflowSpan{idx, klen, vlen});
         }
-        *out++ = TapeNode::make_fast_leaf(kind, parent_idx, koff, kp, voff, vp, btrue, karena, varena);
+        *out++ = TapeNode::make_leaf(kind, parent_idx, koff, kp, voff, vp, btrue, karena, varena);
         return idx;
     }
 
@@ -185,7 +165,7 @@ struct RawTapeEmitter {
 
     [[nodiscard]] bool merge_object_children(
         uint32_t src_obj_idx, uint32_t open_dst_obj_idx,
-        ScopeKeyGuard& dst_guard, FastKeyDedupTable& dedup, bool& dedup_init,
+        ScopeKeyGuard& dst_guard, ScopedKeyTable& dedup, bool& dedup_init,
         const char* input_base, const char* input_end,
         size_t hint_bytes, size_t& byte_budget);
 };

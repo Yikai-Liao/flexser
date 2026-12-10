@@ -275,10 +275,10 @@ HWY_BEFORE_NAMESPACE();
 }
 
 // ============================================================================
-// Breakthrough Algebraic 64B Bitmask Start/Empty-Tag Lexer (`try_lex_fast_start_tag`)
+// Breakthrough Algebraic 64B Bitmask Start/Empty-Tag Lexer (`try_lex_simple_start_tag`)
 // ============================================================================
 
-[[nodiscard]] HWY_ATTR FLEXSER_AINLINE bool try_lex_fast_start_tag(
+[[nodiscard]] HWY_ATTR FLEXSER_AINLINE bool try_lex_simple_start_tag(
     const char* buf, size_t len, size_t lt, LexedMarkup& tok) noexcept {
 #if HWY_TARGET == HWY_SCALAR
     (void)buf; (void)len; (void)lt; (void)tok;
@@ -737,7 +737,7 @@ HWY_AFTER_NAMESPACE();
             cur = read_xml_name(key, end, non_ascii);
             if (cur == key) break;
             const size_t ksz = static_cast<size_t>(cur - key);
-            uint64_t fp = flexser::detail::pack_first8_fast(key, ksz, end);
+            uint64_t fp = flexser::detail::pack_first8_bounded(key, ksz, end);
             if (ksz > 8u) fp ^= flexser::detail::load_u64_le(cur - 8);
             const uint64_t bit = uint64_t{1} << ((static_cast<uint8_t>(cur[-1]) + ksz) & 63u);
             const size_t cands = (seen & bit) != 0 ? names.size() : 0;
@@ -926,7 +926,7 @@ HWY_AFTER_NAMESPACE();
     if (c1 == '?') [[unlikely]] return lex_pi_construct(buf, len, lt, begins_document && lt == 0, opts, out, err);
 
     if (opts.strict_xml) {
-        if (try_lex_fast_start_tag(buf, len, lt, out)) [[likely]] return true;
+        if (try_lex_simple_start_tag(buf, len, lt, out)) [[likely]] return true;
         return lex_strict_start_tag_general(buf, len, lt, out, err);
     }
 
@@ -1019,12 +1019,12 @@ struct OpenElemFrame {
                              uint32_t voff, uint32_t vlen, bool varena) {
         const auto idx = static_cast<uint32_t>(out - tape_base);
         uint32_t kp = klen, vp = vlen;
-        if (kp > TapeNode::kMaxFastKey || vp > TapeNode::kMaxFastVal) [[unlikely]] {
-            if (kp > TapeNode::kMaxFastKey) kp = TapeNode::kKeySentinel;
-            if (vp > TapeNode::kMaxFastVal) vp = TapeNode::kValSentinel;
+        if (kp > TapeNode::MAX_INLINE_KEY || vp > TapeNode::MAX_INLINE_VAL) [[unlikely]] {
+            if (kp > TapeNode::MAX_INLINE_KEY) kp = TapeNode::kKeySentinel;
+            if (vp > TapeNode::MAX_INLINE_VAL) vp = TapeNode::kValSentinel;
             tb.overflows().push_back(OverflowSpan{idx, klen, vlen});
         }
-        *out++ = TapeNode::make_fast_leaf(k, parent, koff, kp, voff, vp, false, karena, varena);
+        *out++ = TapeNode::make_leaf(k, parent, koff, kp, voff, vp, false, karena, varena);
     };
 
     while (pos < len) {
@@ -1106,12 +1106,12 @@ struct OpenElemFrame {
                 uint32_t a_off = 0;
                 if (!pack_escaped_attrs_to_arena(tb.arena(), buf + tok.span_off, tok.span_len, opts.strict_xml, a_off))
                     return Error{ErrorCode::InvalidSyntax, bom_off + tok.span_off, "invalidly escaped XML attribute"};
-                if (klen > TapeNode::kMaxFastKey) k_pack = TapeNode::kKeySentinel;
+                if (klen > TapeNode::MAX_INLINE_KEY) k_pack = TapeNode::kKeySentinel;
                 tb.overflows().push_back(OverflowSpan{idx, klen, a_off});
                 a_pack = 0u;
-            } else if (klen > TapeNode::kMaxFastKey || alen > TapeNode::kMaxFastVal) [[unlikely]] {
-                if (klen > TapeNode::kMaxFastKey) k_pack = TapeNode::kKeySentinel;
-                if (alen > TapeNode::kMaxFastVal) a_pack = TapeNode::kValSentinel;
+            } else if (klen > TapeNode::MAX_INLINE_KEY || alen > TapeNode::MAX_INLINE_VAL) [[unlikely]] {
+                if (klen > TapeNode::MAX_INLINE_KEY) k_pack = TapeNode::kKeySentinel;
+                if (alen > TapeNode::MAX_INLINE_VAL) a_pack = TapeNode::kValSentinel;
                 tb.overflows().push_back(OverflowSpan{idx, klen, alen});
             }
 
@@ -1121,7 +1121,7 @@ struct OpenElemFrame {
                 k_pack, idx + 1u, false, tok.has_attrs, a_pack, arena_attrs);
 
             if (tok.kind == EventKind::StartElement) {
-                const uint64_t w0 = flexser::detail::pack_first8_fast(buf + tok.name_off, tok.name_len, buf_end);
+                const uint64_t w0 = flexser::detail::pack_first8_bounded(buf + tok.name_off, tok.name_len, buf_end);
                 (void)stack.push_checked(OpenElemFrame{idx, static_cast<uint32_t>(tok.name_off), klen, w0},
                                          opts.max_depth + 1u);
                 parent = idx;
@@ -1130,7 +1130,7 @@ struct OpenElemFrame {
             if (stack.empty()) [[unlikely]]
                 return Error{ErrorCode::MismatchedTag, bom_off + lt, "closing tag without matching open element"};
             const OpenElemFrame top = stack.pop();
-            const uint64_t cw0 = flexser::detail::pack_first8_fast(buf + tok.name_off, tok.name_len, buf_end);
+            const uint64_t cw0 = flexser::detail::pack_first8_bounded(buf + tok.name_off, tok.name_len, buf_end);
             if (tok.name_len != top.name_len || cw0 != top.name_w0 ||
                 (tok.name_len > 8u && std::memcmp(buf + tok.name_off + 8u, buf + top.name_off + 8u, tok.name_len - 8u) != 0)) [[unlikely]] {
                 return Error{ErrorCode::MismatchedTag, bom_off + lt, "closing tag name does not match open element"};
@@ -1431,7 +1431,7 @@ PullEvent PullParser::materialize_markup_event(size_t lt, const detail::LexedMar
         const std::string_view nm(buf_ + tok.name_off, tok.name_len);
         if (tok.kind == EventKind::EndElement) {
             if (opts_.check_tag_balance) {
-                if (stack_.empty() || !flexser::detail::fast_eq(stack_.pop(), nm))
+                if (stack_.empty() || !flexser::detail::bytes_eq(stack_.pop(), nm))
                     return fail_ev(ErrorCode::MismatchedClosingTag, lt, "mismatched closing tag");
             }
             return PullEvent{EventKind::EndElement, nm, {}, AttributeRange{}, &scratch_, false, false, false, {}};

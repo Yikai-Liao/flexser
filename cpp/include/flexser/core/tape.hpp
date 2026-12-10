@@ -72,8 +72,8 @@ struct alignas(16) TapeNode {
     uint32_t parent;
 
     static constexpr uint32_t kNullIdx     = 0xFFFFFFFFu;
-    static constexpr uint32_t kMaxFastKey  = 0x3FEu;
-    static constexpr uint32_t kMaxFastVal  = 0x3FFEu;
+    static constexpr uint32_t MAX_INLINE_KEY  = 0x3FEu;
+    static constexpr uint32_t MAX_INLINE_VAL  = 0x3FFEu;
     static constexpr uint32_t kKeySentinel = 0x3FFu;
     static constexpr uint32_t kValSentinel = 0x3FFFu;
 
@@ -102,10 +102,10 @@ struct alignas(16) TapeNode {
     }
     [[nodiscard]] FLEXSER_AINLINE bool might_match_key_len(size_t expected_len) const noexcept {
         const uint32_t kl = raw_key_len();
-        return kl == expected_len || (kl == kKeySentinel && expected_len > kMaxFastKey);
+        return kl == expected_len || (kl == kKeySentinel && expected_len > MAX_INLINE_KEY);
     }
-    [[nodiscard]] FLEXSER_AINLINE bool matches_fast_key_len(size_t expected_len) const noexcept {
-        return expected_len <= kMaxFastKey && raw_key_len() == static_cast<uint32_t>(expected_len);
+    [[nodiscard]] FLEXSER_AINLINE bool matches_inline_key_len(size_t expected_len) const noexcept {
+        return expected_len <= MAX_INLINE_KEY && raw_key_len() == static_cast<uint32_t>(expected_len);
     }
 
     [[nodiscard]] FLEXSER_AINLINE static TapeNode make_container(
@@ -122,18 +122,18 @@ struct alignas(16) TapeNode {
         return TapeNode{key_off, flags, provisional_end, parent_idx};
     }
 
-    [[nodiscard]] FLEXSER_AINLINE static TapeNode make_fast_leaf(
+    [[nodiscard]] FLEXSER_AINLINE static TapeNode make_leaf(
         NodeKind k, uint32_t parent_idx,
-        uint32_t key_off, uint32_t fast_kl,
-        uint32_t val_off, uint32_t fast_vl,
+        uint32_t key_off, uint32_t inline_kl,
+        uint32_t val_off, uint32_t inline_vl,
         bool bool_true_flag = false, bool key_arena = false, bool val_arena = false) noexcept {
         const uint32_t flags =
             static_cast<uint32_t>(k) |
             (bool_true_flag ? kAttrsOrBoolFlag : 0u) |
             (key_arena ? kKeyArenaFlag : 0u) |
             (val_arena ? kValArenaFlag : 0u) |
-            (fast_kl << kKeyLenShift) |
-            (fast_vl << kValLenShift);
+            (inline_kl << kKeyLenShift) |
+            (inline_vl << kValLenShift);
         return TapeNode{key_off, flags, val_off, parent_idx};
     }
 

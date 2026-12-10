@@ -146,12 +146,12 @@ struct TapeBatchState {
         if (out == cap_end) [[unlikely]] grow_batch();
         const uint32_t idx = current_idx();
         uint32_t kp = klen, vp = vlen;
-        if (kp > TapeNode::kMaxFastKey || vp > TapeNode::kMaxFastVal) [[unlikely]] {
-            if (kp > TapeNode::kMaxFastKey) kp = TapeNode::kKeySentinel;
-            if (vp > TapeNode::kMaxFastVal) vp = TapeNode::kValSentinel;
+        if (kp > TapeNode::MAX_INLINE_KEY || vp > TapeNode::MAX_INLINE_VAL) [[unlikely]] {
+            if (kp > TapeNode::MAX_INLINE_KEY) kp = TapeNode::kKeySentinel;
+            if (vp > TapeNode::MAX_INLINE_VAL) vp = TapeNode::kValSentinel;
             tb.overflows().push_back(OverflowSpan{idx, klen, vlen});
         }
-        *out++ = TapeNode::make_fast_leaf(kind, parent, koff, kp, voff, vp, bflag, karena, varena);
+        *out++ = TapeNode::make_leaf(kind, parent, koff, kp, voff, vp, bflag, karena, varena);
     }
 
     [[nodiscard]] FLEXSER_AINLINE uint32_t open_container_raw(
@@ -159,7 +159,7 @@ struct TapeBatchState {
         if (out == cap_end) [[unlikely]] grow_batch();
         const uint32_t idx = current_idx();
         uint32_t kp = klen;
-        if (kp > TapeNode::kMaxFastKey) [[unlikely]] {
+        if (kp > TapeNode::MAX_INLINE_KEY) [[unlikely]] {
             kp = TapeNode::kKeySentinel;
             tb.overflows().push_back(OverflowSpan{idx, klen, 0u});
         }
@@ -614,7 +614,7 @@ private:
             core::ReuseVal*& out_slot, const typename MapT::key_type** out_kp) {
             out_slot = nullptr;
             if constexpr (kRefIter) {
-                const uint64_t tag = in_safe_zone ? core::make_short_key_tag_fast(k0, klen) : core::make_short_key_tag(k0, klen);
+                const uint64_t tag = in_safe_zone ? core::make_short_key_tag_unchecked(k0, klen) : core::make_short_key_tag(k0, klen);
                 if (tag == 0ULL) return nullptr;
                 auto it = sc->short_map.find(tag);
                 if (it == sc->short_map.end()) return nullptr;
@@ -758,7 +758,7 @@ private:
             const StringToken& key, ValueFn&& parse_val, SkipFn&& skip_val, Error& e) {
             int fidx = -1;
             if (ordered && expected_idx < KeyMap::kFields &&
-                flexser::detail::fast_eq(key.bytes, KeyMap::kNames[expected_idx])) [[likely]] {
+                flexser::detail::bytes_eq(key.bytes, KeyMap::kNames[expected_idx])) [[likely]] {
                 fidx = static_cast<int>(expected_idx++);
             } else {
                 ordered = false;
@@ -810,7 +810,7 @@ private:
     bool forbid_views_ = false;
 };
 
-namespace fast {
+namespace speculative {
 
 inline constexpr uint32_t kMaxSpeculationMisses = 3u;
 
@@ -936,7 +936,7 @@ template <typename Codec, typename PtrT, typename ArrScopeT, typename ReadyFn, t
     return false;
 }
 
-} // namespace fast
+} // namespace speculative
 
 namespace detail {
 
@@ -950,39 +950,39 @@ FLEXSER_AINLINE void copy_framed_literal(char*& __restrict p, const char* lit) n
 }
 
 template <typename Emitter, typename F>
-consteval bool is_fast_batch_field_for() noexcept;
+consteval bool is_bounded_batch_field_for() noexcept;
 
 template <typename Emitter>
-consteval bool emitter_has_fast_batch() noexcept {
-    if constexpr (requires { Emitter::kHasFastBatchEmit; }) return Emitter::kHasFastBatchEmit;
+consteval bool emitter_has_bounded_batch() noexcept {
+    if constexpr (requires { Emitter::HAS_BOUNDED_BATCH_EMIT; }) return Emitter::HAS_BOUNDED_BATCH_EMIT;
     else return false;
 }
 
 template <typename Emitter, typename StructT>
-consteval bool is_fast_batch_struct() noexcept {
-    if constexpr (!reflect::ReflectableAggregate<StructT> || !emitter_has_fast_batch<Emitter>()) return false;
+consteval bool is_bounded_batch_struct() noexcept {
+    if constexpr (!reflect::ReflectableAggregate<StructT> || !emitter_has_bounded_batch<Emitter>()) return false;
     else {
         constexpr size_t N = reflect::field_count_v<StructT>;
         if constexpr (N == 0u || N > 24u || !core::PreFormattedKeys<StructT, Emitter::kWriteKeySpec>::kAllBounded) return false;
         using Tup = typename reflect::CompileTimeKeyMap<StructT>::TupleT;
         return []<size_t... Is>(std::index_sequence<Is...>) consteval {
-            return (is_fast_batch_field_for<Emitter, std::tuple_element_t<Is, Tup>>() && ...);
+            return (is_bounded_batch_field_for<Emitter, std::tuple_element_t<Is, Tup>>() && ...);
         }(std::make_index_sequence<N>{});
     }
 }
 
 template <typename Emitter, typename F>
-consteval bool is_fast_batch_field_for() noexcept {
+consteval bool is_bounded_batch_field_for() noexcept {
     using Clean = std::remove_cvref_t<decltype(serde::detail::unwrap_all(std::declval<const F&>()))>;
     if constexpr (std::same_as<Clean, bool> || std::is_integral_v<Clean> || std::is_floating_point_v<Clean> ||
                   std::is_convertible_v<Clean, std::string_view> ||
                   reflect::is_byte_span_v<Clean> || reflect::is_byte_vector_v<Clean>) return true;
-    else if constexpr (reflect::ReflectableAggregate<Clean>) return is_fast_batch_struct<Emitter, Clean>();
+    else if constexpr (reflect::ReflectableAggregate<Clean>) return is_bounded_batch_struct<Emitter, Clean>();
     else return false;
 }
 
 template <typename Emitter, typename F>
-FLEXSER_AINLINE size_t compute_fast_max_bytes(const F& raw_f) noexcept {
+FLEXSER_AINLINE size_t compute_max_wire_bytes(const F& raw_f) noexcept {
     const auto& uf = serde::detail::unwrap_all(raw_f);
     using Clean = std::remove_cvref_t<decltype(uf)>;
     if constexpr (reflect::ReflectableAggregate<Clean>) {
@@ -990,13 +990,13 @@ FLEXSER_AINLINE size_t compute_fast_max_bytes(const F& raw_f) noexcept {
         using Keys = core::PreFormattedKeys<Clean, Emitter::kWriteKeySpec>;
         const auto refs = reflect::detail::tie_fields<N>(uf);
         return [&]<size_t... Is>(std::index_sequence<Is...>) __attribute__((always_inline)) {
-            return Keys::kTotalLiteralBytes + 16u + (compute_fast_max_bytes<Emitter>(std::get<Is>(refs)) + ...);
+            return Keys::kTotalLiteralBytes + 16u + (compute_max_wire_bytes<Emitter>(std::get<Is>(refs)) + ...);
         }(std::make_index_sequence<N>{});
-    } else return Emitter::fast_field_max_bytes(uf);
+    } else return Emitter::field_max_wire_bytes(uf);
 }
 
 template <typename Emitter, typename F>
-FLEXSER_AINLINE void write_fast_field_unchecked(
+FLEXSER_AINLINE void write_bounded_field_unchecked(
     flexser::detail::ByteSink& sink, char*& __restrict p, const F& raw_f, size_t remaining_bound) {
     const auto& uf = serde::detail::unwrap_all(raw_f);
     using Clean = std::remove_cvref_t<decltype(uf)>;
@@ -1014,15 +1014,15 @@ FLEXSER_AINLINE void write_fast_field_unchecked(
                     copy_framed_literal<ent.len - 1u>(p, ent.bytes.data() + 1);
                 else
                     copy_framed_literal<ent.len>(p, ent.bytes.data());
-                write_fast_field_unchecked<Emitter>(sink, p, std::get<I>(refs), remaining_bound);
+                write_bounded_field_unchecked<Emitter>(sink, p, std::get<I>(refs), remaining_bound);
             };
             (emit_one.template operator()<Ks>(), ...);
         }(std::make_index_sequence<N>{});
         Emitter::write_end_object_unchecked(p);
-    } else Emitter::write_fast_scalar_unchecked(sink, p, uf, remaining_bound);
+    } else Emitter::write_bounded_scalar_unchecked(sink, p, uf, remaining_bound);
 }
 
-FLEXSER_AINLINE void copy_tape_slice_fast(
+FLEXSER_AINLINE void copy_tape_slice_bounded(
     char*& __restrict dst, const char* __restrict src, size_t n, const char* in_safe_end) noexcept {
     if (n <= 16u && src <= in_safe_end) [[likely]] { std::memcpy(dst, src, 16u); dst += n; return; }
     if (n <= 32u && src + 16u <= in_safe_end) [[likely]] {
@@ -1074,9 +1074,9 @@ inline void write_brace_tape_linear(flexser::detail::ByteSink& sink, const Docum
             const char* qsrc = in_base + off - 1u;
             if (qsrc[0] == '"' && qsrc[len + 1u] == '"') [[likely]] {
                 if (with_colon && qsrc + len + 2u < in_end && qsrc[len + 2u] == ':') [[likely]] {
-                    copy_tape_slice_fast(p, qsrc, len + 3u, in_safe_end);
+                    copy_tape_slice_bounded(p, qsrc, len + 3u, in_safe_end);
                 } else {
-                    copy_tape_slice_fast(p, qsrc, len + 2u, in_safe_end);
+                    copy_tape_slice_bounded(p, qsrc, len + 2u, in_safe_end);
                     if (with_colon) *p++ = ':';
                 }
                 return;
@@ -1118,7 +1118,7 @@ inline void write_brace_tape_linear(flexser::detail::ByteSink& sink, const Docum
             case NodeKind::Float: {
                 const uint32_t vlen = tv.val_len(idx, n);
                 ensure_room(vlen + 8u);
-                if (!n.has_val_in_arena()) [[likely]] copy_tape_slice_fast(p, in_base + n.val_or_end, vlen, in_safe_end);
+                if (!n.has_val_in_arena()) [[likely]] copy_tape_slice_bounded(p, in_base + n.val_or_end, vlen, in_safe_end);
                 else { std::memcpy(p, arena_base + n.val_or_end, vlen); p += vlen; }
                 first_in_container = false;
                 break;
@@ -1165,25 +1165,25 @@ void emit_reflected(flexser::detail::ByteSink& sink, const T& raw_val) {
         using ElemClean = std::remove_cvref_t<decltype(serde::detail::unwrap_all(*val.begin()))>;
         const size_t n = val.size();
         Emitter::begin_array(sink, n);
-        if constexpr (detail::emitter_has_fast_batch<Emitter>() && std::is_arithmetic_v<ElemClean>) {
+        if constexpr (detail::emitter_has_bounded_batch<Emitter>() && std::is_arithmetic_v<ElemClean>) {
             if (n > 0u) {
                 sink.ensure(n * 42u + 8u);
                 char* p = sink.raw_cursor();
                 size_t idx = 0;
                 for (const auto& item : val) {
                     if (idx++ > 0u) Emitter::write_elem_sep_unchecked(p);
-                    Emitter::write_fast_scalar_unchecked(sink, p, serde::detail::unwrap_all(item), 0u);
+                    Emitter::write_bounded_scalar_unchecked(sink, p, serde::detail::unwrap_all(item), 0u);
                 }
                 sink.set_raw_cursor(p);
             }
-        } else if constexpr (detail::is_fast_batch_struct<Emitter, ElemClean>()) {
+        } else if constexpr (detail::is_bounded_batch_struct<Emitter, ElemClean>()) {
             if (n > 0u) {
                 char* p = sink.raw_cursor();
                 char* __restrict pend = sink.raw_end();
                 size_t idx = 0;
                 for (const auto& item : val) {
                     const auto& uitem = serde::detail::unwrap_all(item);
-                    const size_t bound = detail::compute_fast_max_bytes<Emitter>(uitem) + 8u;
+                    const size_t bound = detail::compute_max_wire_bytes<Emitter>(uitem) + 8u;
                     if (static_cast<size_t>(pend - p) < bound) [[unlikely]] {
                         sink.set_raw_cursor(p);
                         sink.ensure(bound + 4096u);
@@ -1191,7 +1191,7 @@ void emit_reflected(flexser::detail::ByteSink& sink, const T& raw_val) {
                         pend = sink.raw_end();
                     }
                     if (idx++ > 0u) Emitter::write_elem_sep_unchecked(p);
-                    detail::write_fast_field_unchecked<Emitter>(sink, p, uitem, 0u);
+                    detail::write_bounded_field_unchecked<Emitter>(sink, p, uitem, 0u);
                 }
                 sink.set_raw_cursor(p);
             }
@@ -1216,11 +1216,11 @@ void emit_reflected(flexser::detail::ByteSink& sink, const T& raw_val) {
         Emitter::end_object(sink);
     } else if constexpr (reflect::ReflectableAggregate<Clean>) {
         constexpr size_t N = reflect::field_count_v<Clean>;
-        if constexpr (detail::is_fast_batch_struct<Emitter, Clean>()) {
-            const size_t bound = detail::compute_fast_max_bytes<Emitter>(val);
+        if constexpr (detail::is_bounded_batch_struct<Emitter, Clean>()) {
+            const size_t bound = detail::compute_max_wire_bytes<Emitter>(val);
             sink.ensure(bound);
             char* p = sink.raw_cursor();
-            detail::write_fast_field_unchecked<Emitter>(sink, p, val, bound);
+            detail::write_bounded_field_unchecked<Emitter>(sink, p, val, bound);
             sink.set_raw_cursor(p);
         } else {
             size_t active_fields = 0;

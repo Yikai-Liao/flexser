@@ -13,7 +13,7 @@ namespace flexser::utf8 {
 
 [[nodiscard]] size_t valid_up_to_scalar(const uint8_t* buf, size_t len) noexcept;
 [[nodiscard]] size_t valid_up_to(std::string_view sv) noexcept;
-[[nodiscard]] bool is_valid_l1_fast(const char* s, size_t len) noexcept;
+[[nodiscard]] bool is_valid_utf8_chunk(const char* s, size_t len) noexcept;
 
 [[nodiscard]] inline bool validate(std::string_view sv, size_t* err_offset = nullptr) noexcept {
     const size_t ok = valid_up_to(sv);

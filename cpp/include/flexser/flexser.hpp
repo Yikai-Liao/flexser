@@ -38,6 +38,15 @@
 
 namespace flexser {
 
+template <typename T>
+using result = Result<T>;
+using error = Error;
+using error_code = ErrorCode;
+using document = Document;
+using node = Node;
+using format = Format;
+using node_kind = NodeKind;
+
 [[nodiscard]] inline const char* simd_target() noexcept { return simd::target_name(); }
 
 [[nodiscard]] inline Format detect_format(std::string_view src) noexcept {

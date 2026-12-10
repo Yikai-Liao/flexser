@@ -23,18 +23,18 @@ void emit_formal_contract(std::ostream& os) {
        << "    \"BRACE_SAFE_FIELD_MARGIN\": " << JsonDialectT::kSafeFieldMargin << ",\n"
        << "    \"BRACE_DOM_SAFE_MARGIN\": " << bd::BRACE_DOM_SAFE_MARGIN << ",\n"
        << "    \"BRACE_SWAR_QUOTED_SCAN_BYTES\": " << bd::BRACE_SWAR_QUOTED_SCAN_BYTES << ",\n"
-       << "    \"BRACE_UNESCAPE_FAST_BUF_BYTES\": " << bd::BRACE_UNESCAPE_FAST_BUF_BYTES << ",\n"
-       << "    \"BRACE_UNESCAPE_FAST_PREFIX_LIMIT\": " << bd::BRACE_UNESCAPE_FAST_PREFIX_LIMIT << ",\n"
-       << "    \"BRACE_UNESCAPE_FAST_ESC_LIMIT\": " << bd::BRACE_UNESCAPE_FAST_ESC_LIMIT << ",\n"
-       << "    \"BRACE_UNESCAPE_FAST_W16_MAX\": " << bd::BRACE_UNESCAPE_FAST_W16_MAX << ",\n"
-       << "    \"BRACE_UNESCAPE_FAST_W8_MAX\": " << bd::BRACE_UNESCAPE_FAST_W8_MAX << ",\n"
-       << "    \"BRACE_UNESCAPE_FAST_W1_LIMIT\": " << bd::BRACE_UNESCAPE_FAST_W1_LIMIT << ",\n"
+       << "    \"BRACE_UNESCAPE_FAST_BUF_BYTES\": " << bd::BRACE_UNESCAPE_INLINE_BUF_BYTES << ",\n"
+       << "    \"BRACE_UNESCAPE_FAST_PREFIX_LIMIT\": " << bd::BRACE_UNESCAPE_INLINE_PREFIX_LIMIT << ",\n"
+       << "    \"BRACE_UNESCAPE_FAST_ESC_LIMIT\": " << bd::BRACE_UNESCAPE_INLINE_ESC_LIMIT << ",\n"
+       << "    \"BRACE_UNESCAPE_FAST_W16_MAX\": " << bd::BRACE_UNESCAPE_INLINE_W16_MAX << ",\n"
+       << "    \"BRACE_UNESCAPE_FAST_W8_MAX\": " << bd::BRACE_UNESCAPE_INLINE_W8_MAX << ",\n"
+       << "    \"BRACE_UNESCAPE_FAST_W1_LIMIT\": " << bd::BRACE_UNESCAPE_INLINE_W1_LIMIT << ",\n"
        << "    \"SWAR_DIGIT_ZERO_U64\": \"" << nd::SWAR_DIGIT_ZERO_U64 << "\",\n"
        << "    \"SWAR_DIGIT_GT9_U64\": \"" << nd::SWAR_DIGIT_GT9_U64 << "\",\n"
        << "    \"SWAR_MSB_MASK_U64\": \"" << nd::SWAR_MSB_MASK_U64 << "\",\n"
        << "    \"TAPE_NODE_BYTES\": " << sizeof(flexser::TapeNode) << ",\n"
-       << "    \"TAPE_MAX_FAST_KEY\": " << flexser::TapeNode::kMaxFastKey << ",\n"
-       << "    \"TAPE_MAX_FAST_VAL\": " << flexser::TapeNode::kMaxFastVal << ",\n"
+       << "    \"TAPE_MAX_FAST_KEY\": " << flexser::TapeNode::MAX_INLINE_KEY << ",\n"
+       << "    \"TAPE_MAX_FAST_VAL\": " << flexser::TapeNode::MAX_INLINE_VAL << ",\n"
        << "    \"TAPE_KEY_SENTINEL\": " << flexser::TapeNode::kKeySentinel << ",\n"
        << "    \"TAPE_VAL_SENTINEL\": " << flexser::TapeNode::kValSentinel << "\n"
        << "  },\n";
@@ -108,8 +108,8 @@ void emit_formal_contract(std::ostream& os) {
     os << "  ],\n";
 
     constexpr size_t kInitialArenaCap = 16384u;
-    const size_t fast_buf = bd::BRACE_UNESCAPE_FAST_BUF_BYTES;
-    auto measure_fast_unescape_arena_cap = [&](size_t prefill_bytes) -> size_t {
+    const size_t inline_buf = bd::BRACE_UNESCAPE_INLINE_BUF_BYTES;
+    auto measure_inline_unescape_arena_cap = [&](size_t prefill_bytes) -> size_t {
         std::string js = "[";
         size_t rem = prefill_bytes;
         while (rem > 0u) {
@@ -129,9 +129,9 @@ void emit_formal_contract(std::ostream& os) {
         return doc.memory_bytes_reserved() - plain_doc.memory_bytes_reserved();
     };
     const size_t arena_cap_exact =
-        (fast_buf > 0u && fast_buf < kInitialArenaCap) ? measure_fast_unescape_arena_cap(kInitialArenaCap - fast_buf) : 0u;
+        (inline_buf > 0u && inline_buf < kInitialArenaCap) ? measure_inline_unescape_arena_cap(kInitialArenaCap - inline_buf) : 0u;
     const size_t arena_cap_plus1 =
-        (fast_buf > 0u && fast_buf < kInitialArenaCap) ? measure_fast_unescape_arena_cap(kInitialArenaCap - fast_buf + 1u) : 0u;
+        (inline_buf > 0u && inline_buf < kInitialArenaCap) ? measure_inline_unescape_arena_cap(kInitialArenaCap - inline_buf + 1u) : 0u;
 
     os << "  \"unescape_fast_probe\": {\n"
        << "    \"initial_arena_cap\": " << kInitialArenaCap << ",\n"

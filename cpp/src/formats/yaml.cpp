@@ -131,7 +131,7 @@ public:
     struct TapeMergeItem { uint32_t closed_tape_idx = 0; size_t inline_pos = 0; };
 
     YamlParser(std::string_view raw_input, std::string_view body_sv, size_t bom,
-               bool validate_utf8, TapeBuilder& tb, core::FastKeyDedupTable& dedup)
+               bool validate_utf8, TapeBuilder& tb, core::ScopedKeyTable& dedup)
         : raw_input_(raw_input), src_(body_sv), bom_(bom),
           budget_(body_sv.size() + std::min<size_t>(body_sv.size(), 131072u) * 64u + 1048576u),
           validate_utf8_(validate_utf8), tb_(tb), emit_(tb, (body_sv.size() / 3u) + 32u), dedup_(dedup) {
@@ -671,7 +671,7 @@ private:
         return true;
     }
 
-    [[nodiscard]] FLEXSER_AINLINE bool try_lex_fast_bare_key(bool in_flow, YamlScalarTok& out) noexcept {
+    [[nodiscard]] FLEXSER_AINLINE bool try_lex_ascii_bare_key(bool in_flow, YamlScalarTok& out) noexcept {
         const size_t n = src_.size();
         if (pos_ + 2u >= n) return false;
         const char* const b = src_.data();
@@ -765,7 +765,7 @@ private:
     }
 
     [[nodiscard]] bool parse_tape_key_scalar(int map_indent, bool in_flow, YamlScalarTok& ktok, Error& err) {
-        if (try_lex_fast_bare_key(in_flow, ktok)) [[likely]] return true;
+        if (try_lex_ascii_bare_key(in_flow, ktok)) [[likely]] return true;
         if (peek() == '*') {
             std::string_view aname{}; size_t aoff = 0;
             if (!parse_alias_name(aname, aoff, err)) return false;
@@ -981,11 +981,16 @@ private:
                 } else {
                     uint32_t mk_off = 0, mk_len = 0; bool mk_arena = false;
                     resolve_tok_span(ktok, mk_off, mk_len, mk_arena);
-                    if (is_merge_replay && guard.contains(mk_off, mk_len, mk_arena, src_.data(),
-                                                          src_.data() + src_.size(), tb_.arena(), dedup_)) {
+                    const bool inserted = guard.insert_unique(
+                        mk_off, mk_len, mk_arena, src_.data(), src_.data() + src_.size(),
+                        tb_.arena(), dedup_, dedup_init_, src_.size());
+                    if (!inserted) {
+                        if (!is_merge_replay) {
+                            err = Error{ErrorCode::InvalidSyntax, ktok.src_off, "duplicate YAML mapping key"};
+                            return false;
+                        }
                         if (has_colon && peek() != ',' && peek() != '}' && !skip_one_flow_val(err)) return false;
                     } else {
-                        if (!check_and_insert_map_key(map_idx, guard, mk_off, mk_len, mk_arena, ktok.src_off, err)) return false;
                         if (!has_colon || peek() == ',' || peek() == '}')
                             emit_null(map_idx, mk_off, mk_len, mk_arena, pos_);
                         else if (!parse_flow_node(map_idx, mk_off, mk_len, mk_arena, depth + 1u, false, err)) return false;
@@ -1286,7 +1291,7 @@ private:
     bool validate_utf8_ = true, saw_non_ascii_ = false, dedup_init_ = false;
     TapeBuilder& tb_;
     core::RawTapeEmitter emit_;
-    core::FastKeyDedupTable& dedup_;
+    core::ScopedKeyTable& dedup_;
     uint32_t next_scope_id_ = 0;
     std::string scratch_str_{};
     PodBuffer<BLine> blines_{};
@@ -1367,7 +1372,7 @@ bool check_yaml_utf8(std::string_view sv, size_t bom, Error& err) noexcept {
 }
 
 Result<void> parse_into_scratch(
-    Document& doc, std::string_view raw_input, bool validate_utf8, core::FastKeyDedupTable& dedup) {
+    Document& doc, std::string_view raw_input, bool validate_utf8, core::ScopedKeyTable& dedup) {
     Error err{};
     if (!TapeBuilder::check_input_size(raw_input.size(), err)) return err;
     std::string_view body_sv = raw_input;

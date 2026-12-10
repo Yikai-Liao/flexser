@@ -21,7 +21,7 @@ namespace detail {
 
 [[nodiscard]] NodeKind classify_yaml_core_scalar(std::string_view s) noexcept;
 [[nodiscard]] Result<void> parse_into_scratch(
-    Document& doc, std::string_view raw_input, bool validate_utf8, core::FastKeyDedupTable& dedup);
+    Document& doc, std::string_view raw_input, bool validate_utf8, core::ScopedKeyTable& dedup);
 [[nodiscard]] Document& tls_yaml_doc() noexcept;
 [[nodiscard]] bool check_yaml_utf8(std::string_view sv, size_t bom, Error& err) noexcept;
 
@@ -203,7 +203,7 @@ struct YamlDialect {
     }
     [[nodiscard]] static Result<void> parse_dom_compiled(Document& doc, std::string_view raw_input, bool validate_utf8 = true) {
         auto& scratch = core::CoreStagingTree::tls_scratch();
-        auto res = detail::parse_into_scratch(doc, raw_input, validate_utf8, scratch.fast_dedup);
+        auto res = detail::parse_into_scratch(doc, raw_input, validate_utf8, scratch.key_dedup);
         scratch.trim_if_huge();
         return res;
     }

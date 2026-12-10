@@ -43,7 +43,7 @@ struct TabularDialect {
         const size_t cell_off = bom + static_cast<size_t>(p - base);
         if (p < end && *p == Q) {
             const char* const s0 = ++p;
-            const size_t qhit = simd::find_byte_fast(p, static_cast<size_t>(end - p), Q);
+            const size_t qhit = simd::find_byte_inline(p, static_cast<size_t>(end - p), Q);
             if (p + qhit >= end) { err = Error{ErrorCode::UnclosedQuote, cell_off, "unclosed quoted cell"}; return false; }
             p += qhit;
             if (p + 1 >= end || p[1] != Q) {

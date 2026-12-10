@@ -423,14 +423,14 @@ struct CompileTimeKeyMap {
                 return -1;
             }
             const int idx = static_cast<int>(s.field_plus_1) - 1;
-            if (!allow_singular && !flexser::detail::fast_eq(key, kNames[static_cast<size_t>(idx)])) {
+            if (!allow_singular && !flexser::detail::bytes_eq(key, kNames[static_cast<size_t>(idx)])) {
                 return -1;
             }
             return idx;
         } else {
             for (size_t i = 0; i < kFields; ++i) {
-                if (flexser::detail::fast_eq(key, kNames[i]) ||
-                    (allow_singular && flexser::detail::fast_eq(key, kSingularNames[i]))) {
+                if (flexser::detail::bytes_eq(key, kNames[i]) ||
+                    (allow_singular && flexser::detail::bytes_eq(key, kSingularNames[i]))) {
                     return static_cast<int>(i);
                 }
             }

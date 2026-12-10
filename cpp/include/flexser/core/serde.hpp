@@ -397,10 +397,10 @@ public:
         if (!node_.is_element()) return for_each_element(err, on_item);
         const std::string_view cname = node_.name();
         const std::string_view sing = reflect::singularize_plural(wire_name);
-        if (flexser::detail::fast_eq(cname, wire_name) && sing != wire_name) {
+        if (flexser::detail::bytes_eq(cname, wire_name) && sing != wire_name) {
             Node fc = node_.first_child();
             while (fc && fc.kind() != NodeKind::Element) fc = fc.next_sibling();
-            if (fc && flexser::detail::fast_eq(fc.name(), sing)) {
+            if (fc && flexser::detail::bytes_eq(fc.name(), sing)) {
                 for (Node it = node_.first_child(); it; it = it.next_sibling()) {
                     if (it.kind() != NodeKind::Element) continue;
                     NodeValueCursor sub(it);

@@ -265,7 +265,7 @@ public:
     }
 
     [[nodiscard]] FLEXSER_AINLINE size_t find_delim(char target) const noexcept {
-        return simd::find_byte_fast(cur_, remaining(), target);
+        return simd::find_byte_inline(cur_, remaining(), target);
     }
 
     template <char EndChar>
