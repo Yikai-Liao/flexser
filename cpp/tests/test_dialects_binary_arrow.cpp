@@ -362,6 +362,24 @@ static void test_unified_brace_and_config_dialects() {
     auto deb_rt = flexser::from_deb822<std::vector<DebPkg>>(deb_out);
     assert(deb_rt.has_value() && deb_rt->size() == 2 && (*deb_rt)[1].Package == "highway");
     assert(!flexser::deb822::validate(" orphaned_continuation\n").has_value());
+
+    constexpr std::string_view kNdjson =
+        "{\"length\":1024,\"path\":\"alpha.bin\"}\r\n"
+        "\n"
+        "{\"length\":2048,\"path\":\"beta.bin\"}\n";
+    assert(flexser::ndjson::validate(kNdjson).has_value());
+    auto nd_doc = flexser::parse(kNdjson, flexser::Format::Ndjson).value();
+    assert(nd_doc.root().is_array() && nd_doc.root().size() == 2u);
+    assert(nd_doc.root()[1]["path"].as_str() == "beta.bin");
+    auto nd_rows = flexser::from_ndjson<std::vector<TorrentFile>>(kNdjson).value();
+    assert(nd_rows.size() == 2u && nd_rows[0].path.data() >= kNdjson.data() &&
+           nd_rows[0].path.data() < kNdjson.data() + kNdjson.size());
+    const std::string nd_serialized = flexser::to_ndjson(nd_rows);
+    auto nd_rt = flexser::from_ndjson<std::vector<TorrentFile>>(std::string_view(nd_serialized)).value();
+    assert(nd_rt == nd_rows);
+    assert(!flexser::from_ndjson<std::vector<TorrentFile>>(std::string(nd_serialized)).has_value());
+    auto nd_bad = flexser::ndjson::validate("{\"length\":1}\n{\"length\":}\n");
+    assert(!nd_bad.has_value() && nd_bad.error().offset >= 13u);
 }
 
 int main() {

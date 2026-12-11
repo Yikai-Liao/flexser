@@ -29,6 +29,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
       - name: Install Google Highway (macOS)
         if: runner.os == 'macOS'
         run: brew install highway yyjson pugixml
@@ -47,6 +51,13 @@ jobs:
           ctest --test-dir build --output-on-failure
           ./build/flexser_bench_worker
           python3 conformance/check_against_oracles.py build/cpp/flexser_conformance
+      - name: Rust Format, Clippy, Tests & Differential Oracles
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo build --release --bin flexser_conformance
+          python3 conformance/check_against_oracles.py target/release/flexser_conformance
       - name: Z3 Formal Invariant Proofs (Linux)
         if: runner.os == 'Linux'
         run: python3 conformance/formal/verify_invariants.py build/cpp/flexser_conformance
