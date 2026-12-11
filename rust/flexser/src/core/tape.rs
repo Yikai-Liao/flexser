@@ -470,6 +470,11 @@ impl<'a> Document<'a> {
     }
 
     #[inline]
+    pub(crate) fn node_at(&self, idx: u32) -> Node<'_, 'a> {
+        Node { doc: self, idx }
+    }
+
+    #[inline]
     pub(crate) fn check_input_size(len: usize) -> Result<()> {
         if len > (u32::MAX as usize) - 16 {
             Err(Error::new(
@@ -492,6 +497,11 @@ impl<'a> Document<'a> {
         self.arena.clear();
         self.overflows.clear();
         self.format = fmt;
+    }
+
+    #[inline]
+    pub(crate) fn arena_slice(&self) -> &[u8] {
+        &self.arena
     }
 
     #[inline]

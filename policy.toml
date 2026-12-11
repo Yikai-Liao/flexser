@@ -81,8 +81,11 @@ tape_and_columnar = [
 simd_and_engines = [
   "rust/flexser/src/core/simd_scan.rs",
   "rust/flexser/src/core/brace_engine.rs",
+  "rust/flexser/src/core/line_engine.rs",
   "rust/flexser/src/core/markup_engine.rs",
+  "rust/flexser/src/core/tabular_engine.rs",
   "rust/flexser/src/core/tlv_engine.rs",
+  "rust/flexser/src/core/xpath.rs",
 ]
 
 [[boundaries]]

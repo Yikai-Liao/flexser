@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 //! Unified Safe Rust polyglot multi-format serialization, zero-copy 16-byte DOM tape,
-//! and Apache Arrow C Data Interface bridge synchronized 1-to-1 with C++20 `flexser`.
+//! read-only compiled XPath, and Apache Arrow C Data Interface bridge synchronized 1-to-1
+//! with C++20 `flexser`.
 
 #![warn(missing_docs)]
 
@@ -15,7 +16,10 @@ pub use crate::core::tape::{
     AttributeIter, ChildIter, Document, Format, Node, NodeKind, OverflowSpan, ScopedKeyTable,
     TapeNode, detect_format,
 };
-pub use crate::formats::{arrow, bencode, json, msgpack, ndjson, xml};
+pub use crate::core::xpath::{CompiledXPath, XPathAxis, XPathHit, xpath, xpath_count};
+pub use crate::formats::{
+    arrow, bencode, csv, deb822, env, gitconfig, ini, json, msgpack, ndjson, properties, xml,
+};
 
 /// Validates `raw` in `fmt` (or auto-detected format when [`Format::Auto`]) without building a DOM.
 pub fn validate(raw: &[u8], fmt: Format) -> Result<()> {
@@ -28,6 +32,12 @@ pub fn validate(raw: &[u8], fmt: Format) -> Result<()> {
         Format::Json => json::validate(raw),
         Format::Ndjson => ndjson::validate(raw),
         Format::Xml => xml::validate(raw),
+        Format::Ini => ini::validate(raw),
+        Format::Env => env::validate(raw),
+        Format::Properties => properties::validate(raw),
+        Format::GitConfig => gitconfig::validate(raw),
+        Format::Deb822 => deb822::validate(raw),
+        Format::Csv => csv::validate(raw),
         Format::Bencode => bencode::validate(raw),
         Format::MsgPack => msgpack::validate(raw),
         _ => Err(Error::new(
@@ -49,6 +59,12 @@ pub fn parse_into<'a>(doc: &mut Document<'a>, raw: &'a [u8], fmt: Format) -> Res
         Format::Json => json::parse_into(doc, raw, json::ParseOptions::default()),
         Format::Ndjson => ndjson::parse_into(doc, raw, ndjson::ParseOptions::default()),
         Format::Xml => xml::parse_into(doc, raw, xml::ParseOptions::default()),
+        Format::Ini => ini::parse_into(doc, raw),
+        Format::Env => env::parse_into(doc, raw),
+        Format::Properties => properties::parse_into(doc, raw),
+        Format::GitConfig => gitconfig::parse_into(doc, raw),
+        Format::Deb822 => deb822::parse_into(doc, raw),
+        Format::Csv => csv::parse_into(doc, raw, csv::ParseOptions::default()),
         Format::Bencode => bencode::parse_into(doc, raw),
         Format::MsgPack => msgpack::parse_into(doc, raw),
         _ => Err(Error::new(

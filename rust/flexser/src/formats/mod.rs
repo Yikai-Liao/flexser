@@ -4,7 +4,13 @@
 
 pub mod arrow;
 pub mod bencode;
+pub mod csv;
+pub mod deb822;
+pub mod env;
+pub mod gitconfig;
+pub mod ini;
 pub mod json;
 pub mod msgpack;
 pub mod ndjson;
+pub mod properties;
 pub mod xml;
