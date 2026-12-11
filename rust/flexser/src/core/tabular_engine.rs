@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! Shared RFC 4180 tabular engine (`CSV` / custom-delimiter tables) with zero-copy borrowed
-//! cells and header keys over the 16-byte [`Document`] tape.
+//! Shared single-pass RFC 4180 tabular engine (`CSV` / custom ASCII-delimiter tables) with
+//! zero-allocation validation and zero-copy borrowed cells over the 16-byte [`Document`] tape.
 
 use fearless_simd::Level;
 
@@ -9,10 +9,10 @@ use crate::core::error::{Error, ErrorCode, Result};
 use crate::core::simd_scan::{find_byte, strip_utf8_bom, validate_utf8_at};
 use crate::core::tape::{Document, Format, NodeKind, RawSpan, TapeNode};
 
-/// Configurable delimiter and header semantics for RFC 4180 tabular parsing.
+/// Configurable ASCII delimiter and header semantics for RFC 4180 tabular parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TabularParseOptions {
-    /// Field delimiter byte (default `b','`).
+    /// Single-byte ASCII field delimiter other than `'"'`, `'\r'`, or `'\n'` (default `b','`).
     pub delimiter: u8,
     /// Interpret the first row as object field names (`true`) or parse as array-of-arrays (`false`).
     pub has_header: bool,
@@ -25,6 +25,20 @@ impl Default for TabularParseOptions {
             delimiter: b',',
             has_header: true,
         }
+    }
+}
+
+/// Validates that `delimiter` is a single-byte ASCII character distinct from quote and line breaks.
+#[inline]
+pub const fn check_tabular_delimiter(delimiter: u8) -> Result<()> {
+    if delimiter < 0x80 && !matches!(delimiter, b'"' | b'\r' | b'\n') {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorCode::InvalidSyntax,
+            0,
+            "CSV delimiter must be an ASCII byte other than '\"', '\\r', or '\\n'",
+        ))
     }
 }
 
@@ -66,6 +80,7 @@ fn scan_csv_cell(
     if pos < end && raw[pos] == b'"' {
         let s0 = pos + 1;
         let Some(qrel) = find_byte(level, &raw[s0..end], b'"') else {
+            let _ = validate_utf8_at(&raw[s0..end], s0)?;
             return Err(Error::new(
                 ErrorCode::UnclosedQuote,
                 pos,
@@ -73,6 +88,7 @@ fn scan_csv_cell(
             ));
         };
         let mut p = s0 + qrel;
+        let _ = validate_utf8_at(&raw[s0..p], s0)?;
         if p + 1 >= end || raw[p + 1] != b'"' {
             let span = RawSpan {
                 off: s0 as u32,
@@ -113,6 +129,7 @@ fn scan_csv_cell(
             while p < end && raw[p] != b'"' {
                 p += 1;
             }
+            let _ = validate_utf8_at(&raw[seg..p], seg)?;
             if let Some(buf) = arena.as_deref_mut() {
                 buf.extend_from_slice(&raw[seg..p]);
             }
@@ -137,6 +154,7 @@ fn scan_csv_cell(
             break;
         }
         if b == b'"' {
+            let _ = validate_utf8_at(&raw[pos..p], pos)?;
             return Err(Error::new(
                 ErrorCode::InvalidSyntax,
                 p,
@@ -145,6 +163,7 @@ fn scan_csv_cell(
         }
         p += 1;
     }
+    let _ = validate_utf8_at(&raw[pos..p], pos)?;
     let span = RawSpan {
         off: pos as u32,
         len: (p - pos) as u32,
@@ -159,9 +178,9 @@ fn run_csv<'a>(
     mut doc: Option<&mut Document<'a>>,
     opts: TabularParseOptions,
 ) -> Result<()> {
+    check_tabular_delimiter(opts.delimiter)?;
     Document::check_input_size(raw.len())?;
-    let (stripped, bom) = strip_utf8_bom(raw);
-    let _ = validate_utf8_at(stripped, bom)?;
+    let (_, bom) = strip_utf8_bom(raw);
 
     if let Some(d) = doc.as_deref_mut() {
         d.reset_for_input(raw, Format::Csv, (raw.len() / 4) + 16);
@@ -233,7 +252,9 @@ fn run_csv<'a>(
         return Ok(());
     }
 
+    let build_dom = doc.is_some();
     let mut headers: Vec<RawSpan> = Vec::new();
+    let mut header_cols = 0usize;
     if pos < end {
         let mut row_done = false;
         while !row_done {
@@ -246,13 +267,19 @@ fn run_csv<'a>(
             )?;
             pos = next_p;
             row_done = done;
-            headers.push(hspan);
+            header_cols += 1;
+            if build_dom {
+                headers.push(hspan);
+            }
             if !row_done && pos == end {
-                headers.push(RawSpan {
-                    off: end as u32,
-                    len: 0,
-                    in_arena: false,
-                });
+                header_cols += 1;
+                if build_dom {
+                    headers.push(RawSpan {
+                        off: end as u32,
+                        len: 0,
+                        in_arena: false,
+                    });
+                }
                 break;
             }
         }
@@ -283,6 +310,7 @@ fn run_csv<'a>(
         let mut col = 0usize;
         let mut row_done = false;
         while !row_done {
+            let cell_off = pos;
             let (cspan, next_p, done) = scan_csv_cell(
                 level,
                 raw,
@@ -292,16 +320,30 @@ fn run_csv<'a>(
             )?;
             pos = next_p;
             row_done = done;
-            if let (Some(d), Some(&hkey)) = (doc.as_deref_mut(), headers.get(col)) {
-                d.push_leaf(NodeKind::String, obj_idx, hkey, cspan, false);
+            if col >= header_cols {
+                return Err(Error::new(
+                    ErrorCode::InvalidSyntax,
+                    cell_off,
+                    "CSV data row has more columns than header",
+                ));
+            }
+            if let Some(d) = doc.as_deref_mut() {
+                d.push_leaf(NodeKind::String, obj_idx, headers[col], cspan, false);
             }
             col += 1;
             if !row_done && pos == end {
-                if let (Some(d), Some(&hkey)) = (doc.as_deref_mut(), headers.get(col)) {
+                if col >= header_cols {
+                    return Err(Error::new(
+                        ErrorCode::InvalidSyntax,
+                        end,
+                        "CSV data row trailing delimiter exceeds header column count",
+                    ));
+                }
+                if let Some(d) = doc.as_deref_mut() {
                     d.push_leaf(
                         NodeKind::String,
                         obj_idx,
-                        hkey,
+                        headers[col],
                         RawSpan {
                             off: end as u32,
                             len: 0,
@@ -324,7 +366,7 @@ fn run_csv<'a>(
     Ok(())
 }
 
-/// Validates RFC 4180 CSV syntax and UTF-8 without constructing a DOM tape.
+/// Validates RFC 4180 CSV syntax and UTF-8 in a single pass with zero heap allocations.
 pub fn validate_csv(raw: &[u8], opts: TabularParseOptions) -> Result<()> {
     run_csv(raw, None, opts)
 }
@@ -357,21 +399,27 @@ fn push_csv_cell(s: &str, delim: char, out: &mut String) {
     out.push('"');
 }
 
-/// Serializes a tabular [`Document`] (`Array` of `Object`s or `Array` of `Array`s) to RFC 4180 CSV.
-pub fn write_doc_csv(doc: &Document<'_>, delimiter: u8, out: &mut String) {
+/// Serializes a tabular [`Document`] (`Array` of `Object`s or `Array` of `Array`s) to delimited text.
+pub fn write_doc_csv(doc: &Document<'_>, delimiter: u8, out: &mut String) -> Result<()> {
+    check_tabular_delimiter(delimiter)?;
     let Some(root) = doc.root() else {
-        return;
+        return Ok(());
     };
     if !root.is_array() {
-        return;
+        return Ok(());
     }
     let delim = delimiter as char;
     let Some(first_row) = root.at(0) else {
-        return;
+        return Ok(());
     };
     if first_row.is_object() {
         let headers: Vec<&str> = first_row.children().map(|ch| ch.key()).collect();
-        for (i, h) in headers.iter().enumerate() {
+        let mut header_occ = Vec::with_capacity(headers.len());
+        for (i, &h) in headers.iter().enumerate() {
+            let occ = headers[..i].iter().filter(|&&prev| prev == h).count();
+            header_occ.push(occ);
+        }
+        for (i, &h) in headers.iter().enumerate() {
             if i > 0 {
                 out.push(delim);
             }
@@ -379,11 +427,15 @@ pub fn write_doc_csv(doc: &Document<'_>, delimiter: u8, out: &mut String) {
         }
         out.push('\n');
         for row in root.children() {
-            for (i, h) in headers.iter().enumerate() {
+            for (i, &h) in headers.iter().enumerate() {
                 if i > 0 {
                     out.push(delim);
                 }
-                let val = row.get(h).map_or("", |n| n.text());
+                let val = row
+                    .children()
+                    .filter(|ch| ch.key() == h)
+                    .nth(header_occ[i])
+                    .map_or("", |n| n.text());
                 push_csv_cell(val, delim, out);
             }
             out.push('\n');
@@ -399,4 +451,5 @@ pub fn write_doc_csv(doc: &Document<'_>, delimiter: u8, out: &mut String) {
             out.push('\n');
         }
     }
+    Ok(())
 }

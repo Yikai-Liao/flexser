@@ -75,6 +75,7 @@ core = ["rust/flexser/src/core/**/*.rs"]
 tape_and_columnar = [
   "rust/flexser/src/core/mod.rs",
   "rust/flexser/src/core/error.rs",
+  "rust/flexser/src/core/escape.rs",
   "rust/flexser/src/core/tape.rs",
   "rust/flexser/src/core/columnar.rs",
 ]

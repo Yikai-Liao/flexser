@@ -6,6 +6,7 @@
 use fearless_simd::Level;
 
 use crate::core::error::{Error, ErrorCode, Result};
+use crate::core::escape::decode_utf16_escape;
 use crate::core::simd_scan::{
     find_byte, find_quoted_stop, skip_json_ws, strip_utf8_bom, validate_utf8_at,
 };
@@ -117,34 +118,6 @@ enum StackFrame {
     Array { node_idx: u32 },
 }
 
-#[inline(always)]
-fn decode_hex4(bytes: &[u8], err_off: usize) -> Result<u16> {
-    if bytes.len() < 4 {
-        return Err(Error::new(
-            ErrorCode::InvalidEscape,
-            err_off,
-            "truncated \\uXXXX hex escape",
-        ));
-    }
-    let mut acc = 0u16;
-    for (i, &b) in bytes[..4].iter().enumerate() {
-        let nib = match b {
-            b'0'..=b'9' => b - b'0',
-            b'a'..=b'f' => b - b'a' + 10,
-            b'A'..=b'F' => b - b'A' + 10,
-            _ => {
-                return Err(Error::new(
-                    ErrorCode::InvalidEscape,
-                    err_off + i,
-                    "invalid hex digit in \\uXXXX escape",
-                ));
-            }
-        };
-        acc = (acc << 4) | (nib as u16);
-    }
-    Ok(acc)
-}
-
 fn scan_json_string<S: BraceSink>(
     level: Level,
     src: &[u8],
@@ -226,43 +199,14 @@ fn scan_json_string<S: BraceSink>(
             b'r' => b"\r",
             b't' => b"\t",
             b'u' => {
-                let u1 = decode_hex4(&src[cur..], base_off + cur)?;
-                cur += 4;
-                let cp: u32 = if (0xD800..=0xDBFF).contains(&u1) {
-                    if cur + 6 > src.len() || src[cur] != b'\\' || src[cur + 1] != b'u' {
-                        return Err(Error::new(
-                            ErrorCode::InvalidEscape,
-                            base_off + esc_pos,
-                            "unpaired high UTF-16 surrogate in JSON string",
-                        ));
-                    }
-                    let u2 = decode_hex4(&src[cur + 2..], base_off + cur + 2)?;
-                    if !(0xDC00..=0xDFFF).contains(&u2) {
-                        return Err(Error::new(
-                            ErrorCode::InvalidEscape,
-                            base_off + cur,
-                            "invalid low UTF-16 surrogate in JSON string",
-                        ));
-                    }
-                    cur += 6;
-                    0x1_0000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00))
-                } else if (0xDC00..=0xDFFF).contains(&u1) {
-                    return Err(Error::new(
-                        ErrorCode::InvalidEscape,
-                        base_off + esc_pos,
-                        "lone low UTF-16 surrogate in JSON string",
-                    ));
-                } else {
-                    u1 as u32
-                };
-                let ch = char::from_u32(cp).ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::InvalidEscape,
-                        base_off + esc_pos,
-                        "invalid Unicode scalar value",
-                    )
-                })?;
-                ch.encode_utf8(&mut utf8_buf).as_bytes()
+                let (encoded, consumed) = decode_utf16_escape(
+                    &src[cur..],
+                    base_off + cur,
+                    base_off + esc_pos,
+                    &mut utf8_buf,
+                )?;
+                cur += consumed;
+                encoded
             }
             _ => {
                 return Err(Error::new(

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Read-only compiled XPath 1.0 query engine over the 16-byte [`Document`] tape,
-//! synchronized with C++ `core/xpath.{hpp,cpp}` (`zero` arena mutation).
+//! applying predicates strictly in written left-to-right order with zero arena mutation.
 
 use std::borrow::Cow;
 
@@ -25,7 +25,7 @@ pub enum XPathAxis {
     FollowingSibling,
 }
 
-/// Kind of filter predicate attached to an [`XPathStep`].
+/// Filter predicate attached to an [`XPathStep`], applied in written left-to-right order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Predicate {
     /// 1-based positional filter (`[1]`, `[2]`, ...).
@@ -36,9 +36,9 @@ enum Predicate {
     AttrEquals { key: String, val: String },
     /// Substring attribute value match (`[contains(@id, 'b')]`).
     AttrContains { key: String, val: String },
-    /// Exact element text match (`[.='Rust']`, `[text()='Rust']`).
+    /// Exact text/value match (`[.='Rust']`, `[text()='Rust']`).
     TextEquals(String),
-    /// Substring element text match (`[contains(., 'Rust')]`).
+    /// Substring text/value match (`[contains(., 'Rust')]`).
     TextContains(String),
     /// Direct child element text match (`[author='Tolkien']`).
     ChildTextEquals { key: String, val: String },
@@ -98,9 +98,17 @@ impl CompiledXPath {
         let bytes = expr.as_bytes();
         let n = bytes.len();
         let mut pos = 0usize;
-        let mut steps = Vec::new();
+        let mut steps: Vec<XPathStep> = Vec::new();
 
         while pos < n {
+            if steps.last().is_some_and(|prev| prev.select_attr) {
+                return Err(Error::new(
+                    ErrorCode::InvalidXPath,
+                    pos,
+                    "XPath steps after '@attribute' selector are invalid",
+                ));
+            }
+
             let mut axis = XPathAxis::Child;
             if expr[pos..].starts_with("//") {
                 axis = XPathAxis::Descendant;
@@ -144,6 +152,13 @@ impl CompiledXPath {
                         }
                     };
                     pos = cc + 2;
+                    if pos >= n {
+                        return Err(Error::new(
+                            ErrorCode::InvalidXPath,
+                            pos,
+                            "missing node test after XPath axis",
+                        ));
+                    }
                 }
             }
 
@@ -151,21 +166,29 @@ impl CompiledXPath {
             let mut attr_name = String::new();
             let mut tag = String::new();
 
-            if pos < n && bytes[pos] == b'@' {
+            if bytes[pos] == b'@' {
+                if !matches!(axis, XPathAxis::Child | XPathAxis::Descendant) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidXPath,
+                        pos,
+                        "unsupported axis before '@attribute' selector",
+                    ));
+                }
                 select_attr = true;
                 pos += 1;
                 let ns = pos;
                 while pos < n && bytes[pos] != b'/' && bytes[pos] != b'[' {
                     pos += 1;
                 }
-                if pos == ns {
+                let raw_attr = expr[ns..pos].trim();
+                if raw_attr.is_empty() {
                     return Err(Error::new(
                         ErrorCode::InvalidXPath,
                         ns,
                         "empty '@attribute' selector in XPath",
                     ));
                 }
-                attr_name.push_str(expr[ns..pos].trim());
+                attr_name.push_str(raw_attr);
             } else if expr[pos..].starts_with("..") {
                 axis = XPathAxis::Parent;
                 tag.push('*');
@@ -179,19 +202,12 @@ impl CompiledXPath {
                 while pos < n && bytes[pos] != b'/' && bytes[pos] != b'[' {
                     pos += 1;
                 }
-                if pos == ts {
-                    return Err(Error::new(
-                        ErrorCode::InvalidXPath,
-                        ts,
-                        "missing XPath step node test",
-                    ));
-                }
                 let raw_t = expr[ts..pos].trim();
                 if raw_t.is_empty() {
                     return Err(Error::new(
                         ErrorCode::InvalidXPath,
                         ts,
-                        "empty XPath step node test",
+                        "missing XPath step node test",
                     ));
                 }
                 if raw_t == "text()" || raw_t == "node()" {
@@ -203,8 +219,23 @@ impl CompiledXPath {
 
             let mut predicates = Vec::new();
             while pos < n && bytes[pos] == b'[' {
+                let pred_off = pos;
                 pos += 1;
                 let (pred, after_close) = parse_predicate(expr, pos)?;
+                if select_attr
+                    && !matches!(
+                        pred,
+                        Predicate::Position(_)
+                            | Predicate::TextEquals(_)
+                            | Predicate::TextContains(_)
+                    )
+                {
+                    return Err(Error::new(
+                        ErrorCode::InvalidXPath,
+                        pred_off,
+                        "element-only predicate cannot be applied to an '@attribute' selector",
+                    ));
+                }
                 predicates.push(pred);
                 pos = after_close;
             }
@@ -263,26 +294,52 @@ impl CompiledXPath {
                     next_nodes.dedup();
                     std::mem::swap(&mut current, &mut next_nodes);
                 }
+
+                let mut local_attrs: Vec<XPathHit<'doc, 'a>> = Vec::new();
                 for &idx in &current {
                     if idx == TapeNode::NULL_IDX {
                         continue;
                     }
-                    let nd = node_at(doc, idx);
+                    let nd = doc.node_at(idx);
+                    local_attrs.clear();
                     if st.attr_name == "*" {
                         for (_, v) in nd.attributes() {
-                            hits.push(XPathHit {
+                            local_attrs.push(XPathHit {
                                 node: nd,
                                 attr_value: v,
                                 is_attribute: true,
                             });
                         }
                     } else if let Some(v) = nd.attr(&st.attr_name) {
-                        hits.push(XPathHit {
+                        local_attrs.push(XPathHit {
                             node: nd,
                             attr_value: v,
                             is_attribute: true,
                         });
                     }
+                    for pred in &st.predicates {
+                        match pred {
+                            Predicate::Position(k) => {
+                                if let Some(&picked) = local_attrs.get(k - 1) {
+                                    local_attrs.clear();
+                                    local_attrs.push(picked);
+                                } else {
+                                    local_attrs.clear();
+                                }
+                            }
+                            Predicate::TextEquals(val) => {
+                                local_attrs.retain(|h| h.attr_value == val.as_str());
+                            }
+                            Predicate::TextContains(val) => {
+                                local_attrs.retain(|h| h.attr_value.contains(val.as_str()));
+                            }
+                            _ => {}
+                        }
+                        if local_attrs.is_empty() {
+                            break;
+                        }
+                    }
+                    hits.extend_from_slice(&local_attrs);
                 }
                 return hits;
             }
@@ -305,7 +362,7 @@ impl CompiledXPath {
         for idx in current {
             if idx != TapeNode::NULL_IDX {
                 hits.push(XPathHit {
-                    node: node_at(doc, idx),
+                    node: doc.node_at(idx),
                     attr_value: "",
                     is_attribute: false,
                 });
@@ -477,11 +534,6 @@ fn parse_predicate(expr: &str, pos: usize) -> Result<(Predicate, usize)> {
     ))
 }
 
-#[inline]
-fn node_at<'doc, 'a>(doc: &'doc Document<'a>, idx: u32) -> Node<'doc, 'a> {
-    doc.node_at(idx)
-}
-
 fn element_text<'doc>(node: Node<'doc, '_>) -> Cow<'doc, str> {
     if !node.is_element() {
         return Cow::Borrowed(node.text());
@@ -520,97 +572,54 @@ fn element_text<'doc>(node: Node<'doc, '_>) -> Cow<'doc, str> {
     }
 }
 
-fn matches_step_filters(doc: &Document<'_>, idx: u32, st: &XPathStep) -> bool {
+#[inline]
+fn matches_tag(doc: &Document<'_>, idx: u32, tag: &str) -> bool {
     let tn = doc.nodes()[idx as usize];
     if tn.kind() != NodeKind::Element {
         return false;
     }
-    let nd = node_at(doc, idx);
-    if st.tag != "*" && !st.tag.is_empty() && nd.name() != st.tag {
-        return false;
-    }
-    for pred in &st.predicates {
-        match pred {
-            Predicate::Position(_) => {}
-            Predicate::AttrExists(k) => {
-                if k == "*" {
-                    if !tn.has_attrs() {
-                        return false;
-                    }
-                } else if nd.attr(k).is_none() {
-                    return false;
-                }
-            }
-            Predicate::AttrEquals { key, val } => {
-                if nd.attr(key) != Some(val.as_str()) {
-                    return false;
-                }
-            }
-            Predicate::AttrContains { key, val } => {
-                let Some(av) = nd.attr(key) else {
-                    return false;
-                };
-                if !av.contains(val.as_str()) {
-                    return false;
-                }
-            }
-            Predicate::TextEquals(val) => {
-                if element_text(nd).as_ref() != val.as_str() {
-                    return false;
-                }
-            }
-            Predicate::TextContains(val) => {
-                if !element_text(nd).contains(val.as_str()) {
-                    return false;
-                }
-            }
-            Predicate::ChildTextEquals { key, val } => {
-                let Some(ch) = nd.get(key) else {
-                    return false;
-                };
-                if element_text(ch).as_ref() != val.as_str() {
-                    return false;
-                }
+    tag == "*" || tag.is_empty() || doc.node_at(idx).name() == tag
+}
+
+fn matches_predicate(doc: &Document<'_>, idx: u32, pred: &Predicate) -> bool {
+    let tn = doc.nodes()[idx as usize];
+    let nd = doc.node_at(idx);
+    match pred {
+        Predicate::Position(_) => true,
+        Predicate::AttrExists(k) => {
+            if k == "*" {
+                tn.has_attrs()
+            } else {
+                nd.attr(k).is_some()
             }
         }
+        Predicate::AttrEquals { key, val } => nd.attr(key) == Some(val.as_str()),
+        Predicate::AttrContains { key, val } => {
+            nd.attr(key).is_some_and(|av| av.contains(val.as_str()))
+        }
+        Predicate::TextEquals(val) => element_text(nd).as_ref() == val.as_str(),
+        Predicate::TextContains(val) => element_text(nd).contains(val.as_str()),
+        Predicate::ChildTextEquals { key, val } => nd
+            .get(key)
+            .is_some_and(|ch| element_text(ch).as_ref() == val.as_str()),
     }
-    true
 }
 
 fn step_from_node(doc: &Document<'_>, ctx_idx: u32, st: &XPathStep, out: &mut Vec<u32>) {
     let nodes = doc.nodes();
-    let mut pos_target = 0usize;
-    for p in &st.predicates {
-        if let Predicate::Position(k) = *p {
-            pos_target = k;
-        }
-    }
-    let mut seen = 0usize;
-    let mut consider = |cand: u32| -> bool {
-        if !matches_step_filters(doc, cand, st) {
-            return true;
-        }
-        seen += 1;
-        if pos_target == 0 || seen == pos_target {
-            out.push(cand);
-            if pos_target != 0 {
-                return false;
-            }
-        }
-        true
-    };
+    let mut cands: Vec<u32> = Vec::new();
 
     match st.axis {
         XPathAxis::SelfAxis => {
-            if ctx_idx != TapeNode::NULL_IDX {
-                let _ = consider(ctx_idx);
+            if ctx_idx != TapeNode::NULL_IDX && matches_tag(doc, ctx_idx, &st.tag) {
+                cands.push(ctx_idx);
             }
         }
         XPathAxis::Parent => {
             if ctx_idx != TapeNode::NULL_IDX {
                 let p = nodes[ctx_idx as usize].parent_idx();
-                if p != TapeNode::NULL_IDX {
-                    let _ = consider(p);
+                if p != TapeNode::NULL_IDX && matches_tag(doc, p, &st.tag) {
+                    cands.push(p);
                 }
             }
         }
@@ -618,8 +627,8 @@ fn step_from_node(doc: &Document<'_>, ctx_idx: u32, st: &XPathStep, out: &mut Ve
             if ctx_idx != TapeNode::NULL_IDX {
                 let mut p = nodes[ctx_idx as usize].parent_idx();
                 while p != TapeNode::NULL_IDX {
-                    if !consider(p) {
-                        break;
+                    if matches_tag(doc, p, &st.tag) {
+                        cands.push(p);
                     }
                     p = nodes[p as usize].parent_idx();
                 }
@@ -627,13 +636,16 @@ fn step_from_node(doc: &Document<'_>, ctx_idx: u32, st: &XPathStep, out: &mut Ve
         }
         XPathAxis::Child => {
             if ctx_idx == TapeNode::NULL_IDX {
-                if !nodes.is_empty() {
-                    let _ = consider(0);
+                if !nodes.is_empty() && matches_tag(doc, 0, &st.tag) {
+                    cands.push(0);
                 }
             } else if nodes[ctx_idx as usize].is_container() {
                 let end = nodes[ctx_idx as usize].val_or_end();
                 let mut cur = ctx_idx + 1;
-                while cur < end && consider(cur) {
+                while cur < end {
+                    if matches_tag(doc, cur, &st.tag) {
+                        cands.push(cur);
+                    }
                     let cn = nodes[cur as usize];
                     cur = if cn.is_container() {
                         cn.val_or_end()
@@ -654,7 +666,10 @@ fn step_from_node(doc: &Document<'_>, ctx_idx: u32, st: &XPathStep, out: &mut Ve
                     } else {
                         ctx_idx + 1
                     };
-                    while cur < end && consider(cur) {
+                    while cur < end {
+                        if matches_tag(doc, cur, &st.tag) {
+                            cands.push(cur);
+                        }
                         let cn = nodes[cur as usize];
                         cur = if cn.is_container() {
                             cn.val_or_end()
@@ -673,12 +688,32 @@ fn step_from_node(doc: &Document<'_>, ctx_idx: u32, st: &XPathStep, out: &mut Ve
             } else {
                 (0, 0)
             };
-            let mut cur = start;
-            while cur < end && consider(cur) {
-                cur += 1;
+            for cur in start..end {
+                if matches_tag(doc, cur, &st.tag) {
+                    cands.push(cur);
+                }
             }
         }
     }
+
+    for pred in &st.predicates {
+        if cands.is_empty() {
+            break;
+        }
+        match pred {
+            Predicate::Position(k) => {
+                if let Some(&picked) = cands.get(k - 1) {
+                    cands.clear();
+                    cands.push(picked);
+                } else {
+                    cands.clear();
+                }
+            }
+            _ => cands.retain(|&cand| matches_predicate(doc, cand, pred)),
+        }
+    }
+
+    out.extend_from_slice(&cands);
 }
 
 /// Compiles and evaluates an XPath expression read-only over `doc`.

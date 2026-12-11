@@ -4,12 +4,18 @@
 
 use crate::core::error::Result;
 use crate::core::tabular_engine::{
-    TabularParseOptions, parse_csv_into, validate_csv, write_doc_csv,
+    TabularParseOptions, check_tabular_delimiter, parse_csv_into, validate_csv, write_doc_csv,
 };
 use crate::core::tape::Document;
 
-/// Options controlling CSV delimiter and header-row interpretation.
+/// Options controlling CSV ASCII delimiter and header-row interpretation.
 pub type ParseOptions = TabularParseOptions;
+
+/// Validates that `delimiter` is a supported single-byte ASCII tabular delimiter.
+#[inline]
+pub const fn check_delimiter(delimiter: u8) -> Result<()> {
+    check_tabular_delimiter(delimiter)
+}
 
 /// Validates RFC 4180 CSV with default comma delimiter and header row.
 #[inline]
@@ -45,12 +51,14 @@ pub fn parse_with(raw: &[u8], opts: ParseOptions) -> Result<Document<'_>> {
 
 /// Serializes a tabular [`Document`] into RFC 4180 CSV using `,` as delimiter.
 pub fn write_string(doc: &Document<'_>) -> String {
-    write_string_with(doc, b',')
+    let mut out = String::with_capacity(doc.raw_input().len() + 32);
+    write_doc_csv(doc, b',', &mut out).expect("',' is a valid ASCII CSV delimiter");
+    out
 }
 
-/// Serializes a tabular [`Document`] into delimited text using `delimiter`.
-pub fn write_string_with(doc: &Document<'_>, delimiter: u8) -> String {
+/// Serializes a tabular [`Document`] into delimited text using a validated ASCII `delimiter`.
+pub fn write_string_with(doc: &Document<'_>, delimiter: u8) -> Result<String> {
     let mut out = String::with_capacity(doc.raw_input().len() + 32);
-    write_doc_csv(doc, delimiter, &mut out);
-    out
+    write_doc_csv(doc, delimiter, &mut out)?;
+    Ok(out)
 }

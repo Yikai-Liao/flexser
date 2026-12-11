@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: MIT
 
-//! Shared line, section, and stanza configuration engine powering `INI`, `.env`,
+//! Shared single-pass line, section, and stanza configuration engine powering `INI`, `.env`,
 //! Java `.properties`, `gitconfig`, and Debian `deb822` over the 16-byte [`Document`] tape.
 
 use fearless_simd::Level;
 
 use crate::core::error::{Error, ErrorCode, Result};
+use crate::core::escape::decode_utf16_escape;
 use crate::core::simd_scan::{find_byte, strip_utf8_bom, validate_utf8_at};
-use crate::core::tape::{Document, Format, Node, NodeKind, RawSpan, TapeNode};
+use crate::core::tape::{Document, Format, Node, NodeKind, RawSpan, TapeNode, pack_first8};
+
+/// Maximum dotted `[a.b.c...]` section nesting depth in INI documents, synchronized with C++.
+pub const MAX_INI_SECTION_DEPTH: usize = 256;
+
+const INDEX_THRESHOLD: usize = 8;
 
 #[inline]
 fn trim_horiz_ws(mut s: &[u8], mut off: usize) -> (&[u8], usize) {
@@ -58,81 +64,27 @@ fn classify_bare_scalar(bytes: &[u8]) -> (NodeKind, bool) {
 }
 
 #[inline]
-fn decode_hex4_u32(bytes: &[u8], err_off: usize) -> Result<u32> {
-    if bytes.len() < 4 {
-        return Err(Error::new(
-            ErrorCode::InvalidEscape,
-            err_off,
-            "truncated \\uXXXX escape",
-        ));
-    }
-    let mut acc = 0u32;
-    for (i, &b) in bytes[..4].iter().enumerate() {
-        let nib = match b {
-            b'0'..=b'9' => (b - b'0') as u32,
-            b'a'..=b'f' => (b - b'a' + 10) as u32,
-            b'A'..=b'F' => (b - b'A' + 10) as u32,
-            _ => {
-                return Err(Error::new(
-                    ErrorCode::InvalidEscape,
-                    err_off + i,
-                    "invalid hex digit in \\uXXXX escape",
-                ));
+fn hash_staging_key(key: &[u8]) -> u64 {
+    let first8 = pack_first8(key);
+    let mut h = first8 ^ ((key.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    if key.len() > 8 {
+        let tail = u64::from_le_bytes(key[key.len() - 8..].try_into().unwrap_or([0; 8]));
+        h ^= tail.rotate_left(29);
+        if key.len() > 16 {
+            for chunk in key[8..key.len() - 8].chunks(8) {
+                h = (h ^ pack_first8(chunk)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             }
-        };
-        acc = (acc << 4) | nib;
+        }
     }
-    Ok(acc)
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
 }
 
-fn push_utf16_escape(
-    bytes: &[u8],
-    cur: &mut usize,
-    base_off: usize,
-    out: Option<&mut Vec<u8>>,
-) -> Result<()> {
-    let esc_off = base_off + *cur;
-    let u1 = decode_hex4_u32(&bytes[*cur..], esc_off)? as u16;
-    *cur += 4;
-    let cp: u32 = if (0xD800..=0xDBFF).contains(&u1) {
-        if *cur + 6 > bytes.len() || bytes[*cur] != b'\\' || bytes[*cur + 1] != b'u' {
-            return Err(Error::new(
-                ErrorCode::InvalidEscape,
-                esc_off,
-                "unpaired high surrogate in \\uXXXX escape",
-            ));
-        }
-        let u2 = decode_hex4_u32(&bytes[*cur + 2..], base_off + *cur + 2)? as u16;
-        if !(0xDC00..=0xDFFF).contains(&u2) {
-            return Err(Error::new(
-                ErrorCode::InvalidEscape,
-                base_off + *cur,
-                "invalid low surrogate in \\uXXXX escape",
-            ));
-        }
-        *cur += 6;
-        0x1_0000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00))
-    } else if (0xDC00..=0xDFFF).contains(&u1) {
-        return Err(Error::new(
-            ErrorCode::InvalidEscape,
-            esc_off,
-            "lone low surrogate in \\uXXXX escape",
-        ));
-    } else {
-        u1 as u32
-    };
-    let ch = char::from_u32(cp).ok_or_else(|| {
-        Error::new(
-            ErrorCode::InvalidEscape,
-            esc_off,
-            "invalid Unicode scalar in \\uXXXX escape",
-        )
-    })?;
-    if let Some(buf) = out {
-        let mut tmp = [0u8; 4];
-        buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
-    }
-    Ok(())
+#[derive(Clone, Copy, Default)]
+struct ChildSlot {
+    hash: u64,
+    child_plus_one: usize,
 }
 
 struct StagingNode {
@@ -141,6 +93,7 @@ struct StagingNode {
     val: RawSpan,
     bool_val: bool,
     children: Vec<usize>,
+    index: Vec<ChildSlot>,
 }
 
 struct StagingTree {
@@ -156,10 +109,12 @@ impl StagingTree {
                 val: RawSpan::default(),
                 bool_val: false,
                 children: Vec::new(),
+                index: Vec::new(),
             }],
         }
     }
 
+    #[inline]
     fn resolve_bytes<'a>(raw: &'a [u8], arena: &'a [u8], span: RawSpan) -> &'a [u8] {
         let s = span.off as usize;
         let e = s + (span.len as usize);
@@ -167,6 +122,83 @@ impl StagingTree {
             &arena[s..e]
         } else {
             &raw[s..e]
+        }
+    }
+
+    fn lookup_child(
+        &self,
+        parent: usize,
+        target: &[u8],
+        h: u64,
+        raw: &[u8],
+        arena: &[u8],
+    ) -> Option<usize> {
+        let pnode = &self.nodes[parent];
+        if pnode.index.is_empty() {
+            for &cid in &pnode.children {
+                if Self::resolve_bytes(raw, arena, self.nodes[cid].key) == target {
+                    return Some(cid);
+                }
+            }
+            return None;
+        }
+        let mask = pnode.index.len() - 1;
+        let mut slot = (h as usize) & mask;
+        loop {
+            let ent = pnode.index[slot];
+            if ent.child_plus_one == 0 {
+                return None;
+            }
+            let cid = ent.child_plus_one - 1;
+            if ent.hash == h && Self::resolve_bytes(raw, arena, self.nodes[cid].key) == target {
+                return Some(cid);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn insert_child_indexed(
+        &mut self,
+        parent: usize,
+        cid: usize,
+        h: u64,
+        raw: &[u8],
+        arena: &[u8],
+    ) {
+        self.nodes[parent].children.push(cid);
+        let count = self.nodes[parent].children.len();
+        if count < INDEX_THRESHOLD {
+            return;
+        }
+        let cur_cap = self.nodes[parent].index.len();
+        if cur_cap == 0 || count * 2 > cur_cap {
+            let new_cap = (cur_cap * 2).max(16);
+            let mut new_idx = vec![ChildSlot::default(); new_cap];
+            let mask = new_cap - 1;
+            let children_snapshot = self.nodes[parent].children.clone();
+            for existing_cid in children_snapshot {
+                let kbytes = Self::resolve_bytes(raw, arena, self.nodes[existing_cid].key);
+                let eh = hash_staging_key(kbytes);
+                let mut s = (eh as usize) & mask;
+                while new_idx[s].child_plus_one != 0 {
+                    s = (s + 1) & mask;
+                }
+                new_idx[s] = ChildSlot {
+                    hash: eh,
+                    child_plus_one: existing_cid + 1,
+                };
+            }
+            self.nodes[parent].index = new_idx;
+        } else {
+            let mask = cur_cap - 1;
+            let mut s = (h as usize) & mask;
+            while self.nodes[parent].index[s].child_plus_one != 0 {
+                s = (s + 1) & mask;
+            }
+            self.nodes[parent].index[s] = ChildSlot {
+                hash: h,
+                child_plus_one: cid + 1,
+            };
         }
     }
 
@@ -178,18 +210,16 @@ impl StagingTree {
         arena: &[u8],
     ) -> Result<usize> {
         let target = Self::resolve_bytes(raw, arena, key);
-        for &cid in &self.nodes[parent].children {
-            let existing = Self::resolve_bytes(raw, arena, self.nodes[cid].key);
-            if existing == target {
-                if self.nodes[cid].kind != NodeKind::Object {
-                    return Err(Error::new(
-                        ErrorCode::InvalidSyntax,
-                        key.off as usize,
-                        "section collides with existing scalar key",
-                    ));
-                }
-                return Ok(cid);
+        let h = hash_staging_key(target);
+        if let Some(cid) = self.lookup_child(parent, target, h, raw, arena) {
+            if self.nodes[cid].kind != NodeKind::Object {
+                return Err(Error::new(
+                    ErrorCode::InvalidSyntax,
+                    key.off as usize,
+                    "section collides with existing scalar key",
+                ));
             }
+            return Ok(cid);
         }
         let nid = self.nodes.len();
         self.nodes.push(StagingNode {
@@ -198,8 +228,9 @@ impl StagingTree {
             val: RawSpan::default(),
             bool_val: false,
             children: Vec::new(),
+            index: Vec::new(),
         });
-        self.nodes[parent].children.push(nid);
+        self.insert_child_indexed(parent, nid, h, raw, arena);
         Ok(nid)
     }
 
@@ -214,21 +245,19 @@ impl StagingTree {
     ) -> Result<()> {
         let (raw, arena) = backing;
         let target = Self::resolve_bytes(raw, arena, key);
-        for &cid in &self.nodes[parent].children {
-            let existing = Self::resolve_bytes(raw, arena, self.nodes[cid].key);
-            if existing == target {
-                if self.nodes[cid].kind == NodeKind::Object {
-                    return Err(Error::new(
-                        ErrorCode::InvalidSyntax,
-                        key.off as usize,
-                        "scalar key collides with existing section object",
-                    ));
-                }
-                self.nodes[cid].kind = kind;
-                self.nodes[cid].val = val;
-                self.nodes[cid].bool_val = bool_val;
-                return Ok(());
+        let h = hash_staging_key(target);
+        if let Some(cid) = self.lookup_child(parent, target, h, raw, arena) {
+            if self.nodes[cid].kind == NodeKind::Object {
+                return Err(Error::new(
+                    ErrorCode::InvalidSyntax,
+                    key.off as usize,
+                    "scalar key collides with existing section object",
+                ));
             }
+            self.nodes[cid].kind = kind;
+            self.nodes[cid].val = val;
+            self.nodes[cid].bool_val = bool_val;
+            return Ok(());
         }
         let nid = self.nodes.len();
         self.nodes.push(StagingNode {
@@ -237,13 +266,13 @@ impl StagingTree {
             val,
             bool_val,
             children: Vec::new(),
+            index: Vec::new(),
         });
-        self.nodes[parent].children.push(nid);
+        self.insert_child_indexed(parent, nid, h, raw, arena);
         Ok(())
     }
 
     fn emit_into(self, doc: &mut Document<'_>) {
-        // Iterative explicit-stack preorder emission
         enum Action {
             Enter {
                 staging_idx: usize,
@@ -305,6 +334,7 @@ fn unescape_ini_quoted(
     }
     let a_off = arena.as_deref().map_or(0u32, |a| a.len() as u32);
     let mut i = 0usize;
+    let mut utf8_buf = [0u8; 4];
     while i < slice.len() {
         if slice[i] != b'\\' {
             if let Some(buf) = arena.as_deref_mut() {
@@ -350,7 +380,14 @@ fn unescape_ini_quoted(
                     buf.push(e);
                 }
             }
-            b'u' => push_utf16_escape(slice, &mut i, base_off, arena.as_deref_mut())?,
+            b'u' => {
+                let (encoded, consumed) =
+                    decode_utf16_escape(&slice[i..], base_off + i, esc_pos, &mut utf8_buf)?;
+                i += consumed;
+                if let Some(buf) = arena.as_deref_mut() {
+                    buf.extend_from_slice(encoded);
+                }
+            }
             _ => {
                 return Err(Error::new(
                     ErrorCode::InvalidEscape,
@@ -370,8 +407,7 @@ fn unescape_ini_quoted(
 
 fn run_ini<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> {
     Document::check_input_size(raw.len())?;
-    let (stripped, bom) = strip_utf8_bom(raw);
-    let _ = validate_utf8_at(stripped, bom)?;
+    let (_, bom) = strip_utf8_bom(raw);
     if let Some(d) = doc.as_deref_mut() {
         d.reset_for_input(raw, Format::Ini, (raw.len() / 16) + 16);
     }
@@ -386,6 +422,7 @@ fn run_ini<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
         let rel_nl = find_byte(level, &raw[pos..], b'\n').unwrap_or(raw.len() - pos);
         let line_raw = &raw[pos..pos + rel_nl];
         let line_off = pos;
+        let _ = validate_utf8_at(line_raw, line_off)?;
         pos += if pos + rel_nl < raw.len() {
             rel_nl + 1
         } else {
@@ -423,8 +460,17 @@ fn run_ini<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
             }
             let mut parent = 0usize;
             let mut seg_start = 0usize;
+            let mut depth = 0usize;
             for i in 0..=sec_body.len() {
                 if i == sec_body.len() || sec_body[i] == b'.' {
+                    depth += 1;
+                    if depth > MAX_INI_SECTION_DEPTH {
+                        return Err(Error::new(
+                            ErrorCode::DepthLimitExceeded,
+                            sec_off + seg_start,
+                            "INI dotted section nesting exceeds MAX_INI_SECTION_DEPTH",
+                        ));
+                    }
                     let (seg, seg_off) =
                         trim_horiz_ws(&sec_body[seg_start..i], sec_off + seg_start);
                     if seg.is_empty() {
@@ -451,15 +497,14 @@ fn run_ini<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
             continue;
         }
 
-        // Key = Value (or Key : Value)
         let (kspan, after_key_rel) = if line[0] == b'"' {
             let mut p = 1usize;
             while p < line.len() && line[p] != b'"' {
-                if line[p] == b'\\' && p + 1 < line.len() {
-                    p += 2;
+                p += if line[p] == b'\\' && p + 1 < line.len() {
+                    2
                 } else {
-                    p += 1;
-                }
+                    1
+                };
             }
             if p >= line.len() {
                 return Err(Error::new(
@@ -514,11 +559,11 @@ fn run_ini<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
         let (vkind, vspan, vbool) = if val_raw.first() == Some(&b'"') {
             let mut p = 1usize;
             while p < val_raw.len() && val_raw[p] != b'"' {
-                if val_raw[p] == b'\\' && p + 1 < val_raw.len() {
-                    p += 2;
+                p += if val_raw[p] == b'\\' && p + 1 < val_raw.len() {
+                    2
                 } else {
-                    p += 1;
-                }
+                    1
+                };
             }
             if p >= val_raw.len() {
                 return Err(Error::new(
@@ -601,7 +646,7 @@ fn run_ini<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
     Ok(())
 }
 
-/// Validates sectioned INI configuration text without retaining a DOM.
+/// Validates sectioned INI configuration text in a single pass without retaining a DOM.
 pub fn validate_ini(raw: &[u8]) -> Result<()> {
     run_ini(raw, None)
 }
@@ -611,55 +656,78 @@ pub fn parse_ini_into<'a>(doc: &mut Document<'a>, raw: &'a [u8]) -> Result<()> {
     run_ini(raw, Some(doc))
 }
 
-fn write_ini_subtree(obj: Node<'_, '_>, prefix: &str, out: &mut String) {
-    if !prefix.is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push('[');
-        out.push_str(prefix);
-        out.push_str("]\n");
+#[inline]
+fn needs_ini_token_quotes(s: &str, is_key: bool) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes[0] <= 0x20 || bytes[bytes.len() - 1] <= 0x20 {
+        return true;
     }
-    for ch in obj.children() {
-        if ch.is_container() || ch.is_null() {
-            continue;
-        }
-        out.push_str(ch.key());
-        out.push_str(" = ");
-        if ch.kind() == NodeKind::Bool {
-            out.push_str(if ch.as_bool() == Some(true) {
-                "true"
-            } else {
-                "false"
-            });
-        } else if ch.kind() == NodeKind::String
-            && (ch.text().is_empty()
-                || ch.text().contains([';', '#', '=', '"', '\'', '\n', '\r'])
-                || ch.text().starts_with(' ')
-                || ch.text().ends_with(' '))
+    for &b in bytes {
+        if b < 0x20
+            || b == 0x7F
+            || matches!(b, b';' | b'#' | b'=' | b'"' | b'\'' | b'\\' | b'\n' | b'\r')
+            || (is_key && matches!(b, b':' | b'[' | b']'))
         {
-            crate::core::brace_engine::write_escaped_json_str(ch.text(), out);
-        } else {
-            out.push_str(ch.text());
-        }
-        out.push('\n');
-    }
-    for ch in obj.children() {
-        if ch.is_object() {
-            let sub = if prefix.is_empty() {
-                String::from(ch.key())
-            } else {
-                format!("{prefix}.{}", ch.key())
-            };
-            write_ini_subtree(ch, &sub, out);
+            return true;
         }
     }
+    !is_key && classify_bare_scalar(bytes).0 != NodeKind::String
 }
 
-/// Serializes a [`Document`] into canonical INI text.
+/// Serializes a [`Document`] into canonical INI text using an explicit iterative stack.
 pub fn write_doc_ini(doc: &Document<'_>, out: &mut String) {
-    if let Some(root) = doc.root() {
-        write_ini_subtree(root, "", out);
+    let Some(root) = doc.root() else {
+        return;
+    };
+    let mut stack: Vec<(Node<'_, '_>, String)> = vec![(root, String::new())];
+    while let Some((obj, prefix)) = stack.pop() {
+        if !prefix.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push('[');
+            out.push_str(&prefix);
+            out.push_str("]\n");
+        }
+        for ch in obj.children() {
+            if ch.is_container() || ch.is_null() {
+                continue;
+            }
+            let k = ch.key();
+            if needs_ini_token_quotes(k, true) {
+                crate::core::brace_engine::write_escaped_json_str(k, out);
+            } else {
+                out.push_str(k);
+            }
+            out.push_str(" = ");
+            if ch.kind() == NodeKind::Bool {
+                out.push_str(if ch.as_bool() == Some(true) {
+                    "true"
+                } else {
+                    "false"
+                });
+            } else if ch.kind() == NodeKind::String && needs_ini_token_quotes(ch.text(), false) {
+                crate::core::brace_engine::write_escaped_json_str(ch.text(), out);
+            } else {
+                out.push_str(ch.text());
+            }
+            out.push('\n');
+        }
+        let sub_objects: Vec<(Node<'_, '_>, String)> = obj
+            .children()
+            .filter(|ch| ch.is_object())
+            .map(|ch| {
+                let sub = if prefix.is_empty() {
+                    String::from(ch.key())
+                } else {
+                    format!("{prefix}.{}", ch.key())
+                };
+                (ch, sub)
+            })
+            .collect();
+        for item in sub_objects.into_iter().rev() {
+            stack.push(item);
+        }
     }
 }
 
@@ -670,17 +738,22 @@ const fn is_env_key_char(b: u8, first: bool) -> bool {
         || (!first && (b.is_ascii_digit() || b == b'.' || b == b'-'))
 }
 
-fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> {
-    Document::check_input_size(raw.len())?;
-    let (stripped, bom) = strip_utf8_bom(raw);
-    let _ = validate_utf8_at(stripped, bom)?;
-    if let Some(bad) = stripped.iter().position(|&b| b == 0) {
+#[inline]
+fn check_env_segment_utf8_no_nul(bytes: &[u8], base_off: usize) -> Result<()> {
+    let _ = validate_utf8_at(bytes, base_off)?;
+    if let Some(rel) = bytes.iter().position(|&b| b == 0) {
         return Err(Error::new(
             ErrorCode::InvalidSyntax,
-            bom + bad,
+            base_off + rel,
             "NUL byte is forbidden in .env input",
         ));
     }
+    Ok(())
+}
+
+fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> {
+    Document::check_input_size(raw.len())?;
+    let (_, bom) = strip_utf8_bom(raw);
     let root_idx = if let Some(d) = doc.as_deref_mut() {
         d.reset_for_input(raw, Format::Env, (raw.len() / 16) + 8);
         d.push_container(
@@ -716,6 +789,7 @@ fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
         }
         if raw[pos] == b'#' {
             let rel = find_byte(level, &raw[pos..], b'\n').unwrap_or(end - pos);
+            check_env_segment_utf8_no_nul(&raw[pos..pos + rel], pos)?;
             pos = (pos + rel + 1).min(end);
             continue;
         }
@@ -725,11 +799,11 @@ fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
         {
             let saved = pos;
             let after_exp = skip_sp(pos + 6);
-            if after_exp < end && raw[after_exp] != b'=' {
-                pos = after_exp;
+            pos = if after_exp < end && raw[after_exp] != b'=' {
+                after_exp
             } else {
-                pos = saved;
-            }
+                saved
+            };
         }
 
         let kspan = if raw[pos] == b'"' {
@@ -738,6 +812,7 @@ fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
             while p < end && raw[p] != b'"' && raw[p] != b'\n' {
                 p += if raw[p] == b'\\' && p + 1 < end { 2 } else { 1 };
             }
+            check_env_segment_utf8_no_nul(&raw[ks..p.min(end)], ks)?;
             if p >= end || raw[p] != b'"' {
                 return Err(Error::new(
                     ErrorCode::UnclosedQuote,
@@ -751,6 +826,7 @@ fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
             span
         } else {
             if !is_env_key_char(raw[pos], true) {
+                let _ = check_env_segment_utf8_no_nul(&raw[pos..(pos + 4).min(end)], pos);
                 return Err(Error::new(
                     ErrorCode::InvalidSyntax,
                     pos,
@@ -771,6 +847,9 @@ fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
 
         pos = skip_sp(pos);
         if pos >= end || raw[pos] != b'=' {
+            if pos < end {
+                let _ = check_env_segment_utf8_no_nul(&raw[pos..(pos + 4).min(end)], pos);
+            }
             return Err(Error::new(
                 ErrorCode::InvalidSyntax,
                 pos,
@@ -781,10 +860,20 @@ fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
 
         let first = pos;
         let mut quote: u8 = 0;
-        let mut modified = false;
+        let mut quote_transitions = 0usize;
+        let mut has_escape = false;
         let mut scratch = Vec::new();
+        let mut using_scratch = false;
+
         while pos < end {
             let b = raw[pos];
+            if b == 0 {
+                return Err(Error::new(
+                    ErrorCode::InvalidSyntax,
+                    pos,
+                    "NUL byte is forbidden in .env value",
+                ));
+            }
             if quote == 0
                 && (matches!(b, b'\n' | b' ' | b'\t' | b'\r') || (b == b'#' && pos == first))
             {
@@ -793,16 +882,32 @@ fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
             pos += 1;
             if quote != 0 && b == quote {
                 quote = 0;
+                quote_transitions += 1;
             } else if quote == 0 && (b == b'\'' || b == b'"') {
                 quote = b;
-                if !modified {
+                quote_transitions += 1;
+                if quote_transitions > 1 && !using_scratch {
+                    if raw[first] == b'\'' || raw[first] == b'"' {
+                        scratch.extend_from_slice(&raw[first + 1..pos - 2]);
+                    } else {
+                        scratch.extend_from_slice(&raw[first..pos - 1]);
+                    }
+                    using_scratch = true;
+                } else if pos - 1 > first && !using_scratch {
                     scratch.extend_from_slice(&raw[first..pos - 1]);
-                    modified = true;
+                    using_scratch = true;
                 }
             } else if b == b'\\' && quote != b'\'' {
-                if !modified {
-                    scratch.extend_from_slice(&raw[first..pos - 1]);
-                    modified = true;
+                has_escape = true;
+                if !using_scratch {
+                    let prefix_start =
+                        if quote_transitions == 1 && (raw[first] == b'"' || raw[first] == b'\'') {
+                            first + 1
+                        } else {
+                            first
+                        };
+                    scratch.extend_from_slice(&raw[prefix_start..pos - 1]);
+                    using_scratch = true;
                 }
                 if pos >= end {
                     return Err(Error::new(
@@ -827,10 +932,16 @@ fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
                     }
                 };
                 scratch.push(out_b);
-            } else if modified {
+            } else if quote == 0 && quote_transitions == 2 && !using_scratch {
+                scratch.extend_from_slice(&raw[first + 1..pos - 2]);
+                scratch.push(b);
+                using_scratch = true;
+            } else if using_scratch {
                 scratch.push(b);
             }
         }
+        let token_end = pos;
+        let _ = validate_utf8_at(&raw[first..token_end], first)?;
         if quote != 0 {
             return Err(Error::new(
                 ErrorCode::UnclosedQuote,
@@ -838,12 +949,15 @@ fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
                 "unclosed quote in .env value",
             ));
         }
+
         pos = skip_sp(pos);
         if pos < end && raw[pos] == b'#' {
             let rel = find_byte(level, &raw[pos..], b'\n').unwrap_or(end - pos);
+            check_env_segment_utf8_no_nul(&raw[pos..pos + rel], pos)?;
             pos = (pos + rel).min(end);
         }
         if pos < end && raw[pos] != b'\n' {
+            let _ = check_env_segment_utf8_no_nul(&raw[pos..(pos + 4).min(end)], pos);
             return Err(Error::new(
                 ErrorCode::InvalidSyntax,
                 pos,
@@ -855,30 +969,20 @@ fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
         }
 
         if let Some(d) = doc.as_deref_mut() {
-            let vspan = if modified {
+            let vspan = if using_scratch || has_escape {
                 d.append_arena(&scratch)
-            } else {
+            } else if quote_transitions == 2 {
                 RawSpan {
-                    off: first as u32,
-                    len: (pos.min(end)).saturating_sub(first) as u32,
-                    in_arena: false,
-                }
-            };
-            let vspan = if !modified {
-                let raw_end = {
-                    let mut e = first;
-                    while e < end && !matches!(raw[e], b'\n' | b' ' | b'\t' | b'\r' | b'#') {
-                        e += 1;
-                    }
-                    e
-                };
-                RawSpan {
-                    off: first as u32,
-                    len: (raw_end - first) as u32,
+                    off: (first + 1) as u32,
+                    len: (token_end - first - 2) as u32,
                     in_arena: false,
                 }
             } else {
-                vspan
+                RawSpan {
+                    off: first as u32,
+                    len: (token_end - first) as u32,
+                    in_arena: false,
+                }
             };
             d.push_leaf(NodeKind::String, root_idx, kspan, vspan, false);
         }
@@ -890,7 +994,7 @@ fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
     Ok(())
 }
 
-/// Validates `.env` bindings without constructing a DOM tape.
+/// Validates `.env` bindings in a single pass without constructing a DOM tape.
 pub fn validate_env(raw: &[u8]) -> Result<()> {
     run_env(raw, None)
 }
@@ -898,6 +1002,15 @@ pub fn validate_env(raw: &[u8]) -> Result<()> {
 /// Parses `.env` bindings into `doc` as a flat root [`NodeKind::Object`].
 pub fn parse_env_into<'a>(doc: &mut Document<'a>, raw: &'a [u8]) -> Result<()> {
     run_env(raw, Some(doc))
+}
+
+#[inline]
+fn can_emit_bare_env_key(k: &str) -> bool {
+    let b = k.as_bytes();
+    !b.is_empty()
+        && b != b"export"
+        && is_env_key_char(b[0], true)
+        && b[1..].iter().all(|&ch| is_env_key_char(ch, false))
 }
 
 /// Serializes a [`Document`] into `.env` `KEY=VALUE` lines.
@@ -909,14 +1022,21 @@ pub fn write_doc_env(doc: &Document<'_>, out: &mut String) {
         if ch.is_container() || ch.is_null() {
             continue;
         }
-        out.push_str(ch.key());
+        let k = ch.key();
+        if can_emit_bare_env_key(k) {
+            out.push_str(k);
+        } else {
+            crate::core::brace_engine::write_escaped_json_str(k, out);
+        }
         out.push('=');
         let v = ch.text();
-        if v.is_empty() || v.contains([' ', '\t', '#', '"', '\'', '\\', '\n', '$']) {
+        if v.is_empty() || v.contains([' ', '\t', '#', '"', '\'', '\\', '\n', '\r', '$']) {
             out.push('"');
             for c in v.chars() {
                 match c {
                     '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
                     '"' | '\\' | '$' => {
                         out.push('\\');
                         out.push(c);
@@ -939,8 +1059,10 @@ fn unescape_properties_bytes(
 ) -> Result<RawSpan> {
     let a_off = out.as_deref().map_or(0u32, |a| a.len() as u32);
     let mut i = 0usize;
+    let mut utf8_buf = [0u8; 4];
     while i < src.len() {
         let b = src[i];
+        let esc_pos = base_off + i;
         i += 1;
         if b != b'\\' {
             if let Some(buf) = out.as_deref_mut() {
@@ -977,7 +1099,14 @@ fn unescape_properties_bytes(
                     buf.push(b'\x0C');
                 }
             }
-            b'u' => push_utf16_escape(src, &mut i, base_off, out.as_deref_mut())?,
+            b'u' => {
+                let (encoded, consumed) =
+                    decode_utf16_escape(&src[i..], base_off + i, esc_pos, &mut utf8_buf)?;
+                i += consumed;
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.extend_from_slice(encoded);
+                }
+            }
             _ => {
                 if let Some(buf) = out.as_deref_mut() {
                     buf.push(e);
@@ -1017,8 +1146,7 @@ fn has_odd_trailing_backslash(line: &[u8]) -> bool {
 
 fn run_properties<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> {
     Document::check_input_size(raw.len())?;
-    let (stripped, bom) = strip_utf8_bom(raw);
-    let _ = validate_utf8_at(stripped, bom)?;
+    let (_, bom) = strip_utf8_bom(raw);
     let root_idx = if let Some(d) = doc.as_deref_mut() {
         d.reset_for_input(raw, Format::Properties, (raw.len() / 16) + 8);
         d.push_container(
@@ -1038,21 +1166,22 @@ fn run_properties<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resu
     let mut pos = bom;
     let mut logical = Vec::new();
 
-    let next_line = |p: &mut usize| -> Option<(&'a [u8], usize)> {
+    let next_line = |p: &mut usize| -> Result<Option<(&'a [u8], usize)>> {
         if *p >= end {
-            return None;
+            return Ok(None);
         }
         let loff = *p;
         let rel = find_byte(level, &raw[*p..], b'\n').unwrap_or(end - *p);
         let mut ln = &raw[*p..*p + rel];
+        let _ = validate_utf8_at(ln, loff)?;
         *p += if *p + rel < end { rel + 1 } else { rel };
         if ln.last() == Some(&b'\r') {
             ln = &ln[..ln.len() - 1];
         }
-        Some((ln, loff))
+        Ok(Some((ln, loff)))
     };
 
-    while let Some((raw_ln, ln_off)) = next_line(&mut pos) {
+    while let Some((raw_ln, ln_off)) = next_line(&mut pos)? {
         let (trimmed, entry_off) = ltrim_prop(raw_ln, ln_off);
         if trimmed.is_empty() || trimmed[0] == b'#' || trimmed[0] == b'!' {
             continue;
@@ -1062,7 +1191,7 @@ fn run_properties<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resu
             logical.clear();
             logical.extend_from_slice(&trimmed[..trimmed.len() - 1]);
             while cont {
-                let Some((cln, _)) = next_line(&mut pos) else {
+                let Some((cln, _)) = next_line(&mut pos)? else {
                     break;
                 };
                 let (ct, _) = ltrim_prop(cln, 0);
@@ -1141,7 +1270,7 @@ fn run_properties<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resu
     Ok(())
 }
 
-/// Validates Java `.properties` input without retaining a DOM.
+/// Validates Java `.properties` input in a single pass without retaining a DOM.
 pub fn validate_properties(raw: &[u8]) -> Result<()> {
     run_properties(raw, None)
 }
@@ -1149,6 +1278,53 @@ pub fn validate_properties(raw: &[u8]) -> Result<()> {
 /// Parses Java `.properties` entries into `doc`.
 pub fn parse_properties_into<'a>(doc: &mut Document<'a>, raw: &'a [u8]) -> Result<()> {
     run_properties(raw, Some(doc))
+}
+
+fn push_properties_escaped(s: &str, is_key: bool, out: &mut String) {
+    let mut leading_ws = true;
+    for (idx, c) in s.chars().enumerate() {
+        match c {
+            '\\' => {
+                leading_ws = false;
+                out.push_str("\\\\");
+            }
+            '\n' => {
+                leading_ws = false;
+                out.push_str("\\n");
+            }
+            '\r' => {
+                leading_ws = false;
+                out.push_str("\\r");
+            }
+            '\t' => {
+                out.push_str("\\t");
+            }
+            '\x0C' => {
+                out.push_str("\\f");
+            }
+            ' ' => {
+                if is_key || leading_ws {
+                    out.push_str("\\ ");
+                } else {
+                    out.push(' ');
+                }
+            }
+            '=' | ':' if is_key => {
+                leading_ws = false;
+                out.push('\\');
+                out.push(c);
+            }
+            '#' | '!' if is_key && idx == 0 => {
+                leading_ws = false;
+                out.push('\\');
+                out.push(c);
+            }
+            _ => {
+                leading_ws = false;
+                out.push(c);
+            }
+        }
+    }
 }
 
 /// Serializes a [`Document`] into `.properties` `key=value` text.
@@ -1160,22 +1336,9 @@ pub fn write_doc_properties(doc: &Document<'_>, out: &mut String) {
         if ch.is_container() || ch.is_null() {
             continue;
         }
-        for c in ch.key().chars() {
-            if matches!(c, '=' | ':' | ' ' | '\\') {
-                out.push('\\');
-            }
-            out.push(c);
-        }
+        push_properties_escaped(ch.key(), true, out);
         out.push('=');
-        for c in ch.text().chars() {
-            match c {
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                '\\' => out.push_str("\\\\"),
-                _ => out.push(c),
-            }
-        }
+        push_properties_escaped(ch.text(), false, out);
         out.push('\n');
     }
 }
@@ -1187,8 +1350,7 @@ const fn is_gitconfig_ident(b: u8) -> bool {
 
 fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> {
     Document::check_input_size(raw.len())?;
-    let (stripped, bom) = strip_utf8_bom(raw);
-    let _ = validate_utf8_at(stripped, bom)?;
+    let (_, bom) = strip_utf8_bom(raw);
     if let Some(d) = doc.as_deref_mut() {
         d.reset_for_input(raw, Format::GitConfig, (raw.len() / 16) + 16);
     }
@@ -1196,6 +1358,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
     let mut scratch_arena = Vec::new();
     let mut tree = StagingTree::new_root_object();
     let mut cur_sec = 0usize;
+    let level = Level::new();
     let end = raw.len();
     let mut pos = bom;
 
@@ -1205,26 +1368,21 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
         }
         p
     };
-    let skip_trivia = |mut p: usize| -> usize {
-        while p < end {
-            while p < end && matches!(raw[p], b' ' | b'\t' | b'\r' | b'\n') {
-                p += 1;
-            }
-            if p >= end || (raw[p] != b'#' && raw[p] != b';') {
-                break;
-            }
-            while p < end && raw[p] != b'\n' {
-                p += 1;
-            }
-        }
-        p
-    };
 
     while pos < end {
-        pos = skip_trivia(pos);
+        while pos < end && matches!(raw[pos], b' ' | b'\t' | b'\r' | b'\n') {
+            pos += 1;
+        }
         if pos >= end {
             break;
         }
+        if raw[pos] == b'#' || raw[pos] == b';' {
+            let rel = find_byte(level, &raw[pos..], b'\n').unwrap_or(end - pos);
+            let _ = validate_utf8_at(&raw[pos..pos + rel], pos)?;
+            pos = (pos + rel + 1).min(end);
+            continue;
+        }
+
         if raw[pos] == b'[' {
             let sec_off = pos;
             pos = skip_horiz(pos + 1);
@@ -1233,6 +1391,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
                 pos += 1;
             }
             if pos == s0 {
+                let _ = validate_utf8_at(&raw[sec_off..(pos + 4).min(end)], sec_off)?;
                 return Err(Error::new(
                     ErrorCode::InvalidSyntax,
                     sec_off,
@@ -1246,8 +1405,10 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
                 let mut sbuf = sec_raw.to_ascii_lowercase();
                 sbuf.push(b'.');
                 pos += 1;
+                let sub_start = pos;
                 while pos < end && raw[pos] != b'"' {
                     if raw[pos] == b'\n' {
+                        let _ = validate_utf8_at(&raw[sub_start..pos], sub_start)?;
                         return Err(Error::new(
                             ErrorCode::UnclosedQuote,
                             pos,
@@ -1260,6 +1421,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
                     sbuf.push(raw[pos]);
                     pos += 1;
                 }
+                let _ = validate_utf8_at(&raw[sub_start..pos.min(end)], sub_start)?;
                 if pos >= end || raw[pos] != b'"' {
                     return Err(Error::new(
                         ErrorCode::UnclosedQuote,
@@ -1301,6 +1463,9 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
             };
             pos = skip_horiz(pos);
             if pos >= end || raw[pos] != b']' {
+                if pos < end {
+                    let _ = validate_utf8_at(&raw[pos..(pos + 4).min(end)], pos)?;
+                }
                 return Err(Error::new(
                     ErrorCode::InvalidSyntax,
                     pos,
@@ -1317,6 +1482,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
         }
 
         if cur_sec == 0 {
+            let _ = validate_utf8_at(&raw[pos..(pos + 4).min(end)], pos)?;
             return Err(Error::new(
                 ErrorCode::InvalidSyntax,
                 pos,
@@ -1326,6 +1492,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
 
         let k0 = pos;
         if !raw[k0].is_ascii_alphabetic() {
+            let _ = validate_utf8_at(&raw[k0..(k0 + 4).min(end)], k0)?;
             return Err(Error::new(
                 ErrorCode::InvalidSyntax,
                 k0,
@@ -1360,9 +1527,9 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
         pos = skip_horiz(pos);
         if pos >= end || matches!(raw[pos], b'\n' | b'\r' | b'#' | b';') {
             if pos < end && matches!(raw[pos], b'#' | b';') {
-                while pos < end && raw[pos] != b'\n' {
-                    pos += 1;
-                }
+                let rel = find_byte(level, &raw[pos..], b'\n').unwrap_or(end - pos);
+                let _ = validate_utf8_at(&raw[pos..pos + rel], pos)?;
+                pos = (pos + rel).min(end);
             }
             let arena_ref: &[u8] = match doc.as_deref() {
                 Some(d) => d.arena_slice(),
@@ -1379,6 +1546,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
             continue;
         }
         if raw[pos] != b'=' {
+            let _ = validate_utf8_at(&raw[pos..(pos + 4).min(end)], pos)?;
             return Err(Error::new(
                 ErrorCode::InvalidSyntax,
                 pos,
@@ -1399,9 +1567,10 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
                 break;
             }
             if !in_quote && (b == b'#' || b == b';') {
-                while pos < end && raw[pos] != b'\n' {
-                    pos += 1;
-                }
+                let _ = validate_utf8_at(&raw[v_start..pos], v_start)?;
+                let rel = find_byte(level, &raw[pos..], b'\n').unwrap_or(end - pos);
+                let _ = validate_utf8_at(&raw[pos..pos + rel], pos)?;
+                pos = (pos + rel).min(end);
                 break;
             }
             pos += 1;
@@ -1425,6 +1594,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
                     continue;
                 }
                 if pos >= end {
+                    let _ = validate_utf8_at(&raw[v_start..pos - 1], v_start)?;
                     return Err(Error::new(
                         ErrorCode::InvalidEscape,
                         pos - 1,
@@ -1456,6 +1626,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
             }
         }
         if in_quote {
+            let _ = validate_utf8_at(&raw[v_start..pos], v_start)?;
             return Err(Error::new(
                 ErrorCode::UnclosedQuote,
                 v_start,
@@ -1465,6 +1636,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
 
         let (vkind, vspan, vbool) = if modified {
             vbuf.truncate(last_non_ws_len);
+            let _ = validate_utf8_at(&vbuf, v_start)?;
             let (kind, bval) = classify_bare_scalar(&vbuf);
             let arena_out: &mut Vec<u8> = match doc.as_deref_mut() {
                 Some(d) => d.arena_mut(),
@@ -1486,6 +1658,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
             while raw_end < pos && !matches!(raw[raw_end], b'\r' | b'\n' | b'#' | b';') {
                 raw_end += 1;
             }
+            let _ = validate_utf8_at(&raw[v_start..raw_end], v_start)?;
             let (trimmed, toff) = trim_horiz_ws(&raw[v_start..raw_end], v_start);
             let (kind, bval) = classify_bare_scalar(trimmed);
             (
@@ -1512,7 +1685,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
     Ok(())
 }
 
-/// Validates Git configuration (`gitconfig`) syntax without constructing a DOM tape.
+/// Validates Git configuration (`gitconfig`) syntax in a single pass without building a DOM.
 pub fn validate_gitconfig(raw: &[u8]) -> Result<()> {
     run_gitconfig(raw, None)
 }
@@ -1535,7 +1708,12 @@ pub fn write_doc_gitconfig(doc: &Document<'_>, out: &mut String) {
         if let Some((main, sub)) = sec.key().split_once('.') {
             out.push_str(main);
             out.push_str(" \"");
-            out.push_str(sub);
+            for c in sub.chars() {
+                if c == '\\' || c == '"' {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
             out.push('"');
         } else {
             out.push_str(sec.key());
@@ -1552,7 +1730,28 @@ pub fn write_doc_gitconfig(doc: &Document<'_>, out: &mut String) {
                     "false"
                 });
             } else {
-                out.push_str(kv.text());
+                let v = kv.text();
+                let needs_quote = kv.kind() == NodeKind::String
+                    && (v.contains([';', '#', '"', '\\', '\n', '\r', '\t', '\x08'])
+                        || v.starts_with([' ', '\t'])
+                        || v.ends_with([' ', '\t'])
+                        || classify_bare_scalar(v.as_bytes()).0 != NodeKind::String);
+                if needs_quote {
+                    out.push('"');
+                    for c in v.chars() {
+                        match c {
+                            '\\' => out.push_str("\\\\"),
+                            '"' => out.push_str("\\\""),
+                            '\n' => out.push_str("\\n"),
+                            '\t' => out.push_str("\\t"),
+                            '\x08' => out.push_str("\\b"),
+                            _ => out.push(c),
+                        }
+                    }
+                    out.push('"');
+                } else {
+                    out.push_str(v);
+                }
             }
             out.push('\n');
         }
@@ -1566,8 +1765,7 @@ fn valid_deb822_field_name(bytes: &[u8]) -> bool {
 
 fn run_deb822<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> {
     Document::check_input_size(raw.len())?;
-    let (stripped, bom) = strip_utf8_bom(raw);
-    let _ = validate_utf8_at(stripped, bom)?;
+    let (_, bom) = strip_utf8_bom(raw);
     let root_idx = if let Some(d) = doc.as_deref_mut() {
         d.reset_for_input(raw, Format::Deb822, (raw.len() / 16) + 8);
         d.push_container(
@@ -1587,21 +1785,22 @@ fn run_deb822<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<(
     let mut pos = bom;
     let mut scratch = Vec::new();
 
-    let peek_line = |at: usize| -> Option<(&'a [u8], usize)> {
+    let peek_line = |at: usize| -> Result<Option<(&'a [u8], usize)>> {
         if at >= end {
-            return None;
+            return Ok(None);
         }
         let rel = find_byte(level, &raw[at..], b'\n').unwrap_or(end - at);
         let mut ln = &raw[at..at + rel];
+        let _ = validate_utf8_at(ln, at)?;
         let next = if at + rel < end { at + rel + 1 } else { end };
         if ln.last() == Some(&b'\r') {
             ln = &ln[..ln.len() - 1];
         }
-        Some((ln, next))
+        Ok(Some((ln, next)))
     };
     let is_blank = |ln: &[u8]| -> bool { ln.iter().all(|&b| matches!(b, b' ' | b'\t')) };
 
-    while let Some((ln, next_pos)) = peek_line(pos) {
+    while let Some((ln, next_pos)) = peek_line(pos)? {
         if ln.first() == Some(&b'#') || is_blank(ln) {
             pos = next_pos;
             continue;
@@ -1617,7 +1816,7 @@ fn run_deb822<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<(
             )
         });
 
-        while let Some((fln, fnext)) = peek_line(pos) {
+        while let Some((fln, fnext)) = peek_line(pos)? {
             let foff = pos;
             if fln.first() == Some(&b'#') {
                 pos = fnext;
@@ -1652,7 +1851,7 @@ fn run_deb822<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<(
             }
             let (fval, voff) = trim_horiz_ws(&fln[sep + 1..], foff + sep + 1);
             let mut folded = false;
-            while let Some((cln, cnext)) = peek_line(pos) {
+            while let Some((cln, cnext)) = peek_line(pos)? {
                 if cln.first() == Some(&b'#') {
                     pos = cnext;
                     continue;
@@ -1699,7 +1898,7 @@ fn run_deb822<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<(
     Ok(())
 }
 
-/// Validates Debian RFC 822 (`deb822`) stanzas without constructing a DOM tape.
+/// Validates Debian RFC 822 (`deb822`) stanzas in a single pass without building a DOM.
 pub fn validate_deb822(raw: &[u8]) -> Result<()> {
     run_deb822(raw, None)
 }
