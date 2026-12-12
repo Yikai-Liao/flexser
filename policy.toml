@@ -99,9 +99,15 @@ reason = "Zero Google Highway SIMD header leakage outside cpp/src/core/."
 
 [[boundaries]]
 name = "strict-rust-simd-containment"
-files = ["rust/flexser/src/formats/*.rs", "rust/flexser/src/lib.rs", "rust/flexser/src/arrow_ffi.rs"]
-forbid_patterns = ["fearless_simd"]
-reason = "Zero fearless_simd leakage outside rust/flexser/src/core/."
+files = ["rust/flexser/src/formats/**/*.rs", "rust/flexser/src/lib.rs", "rust/flexser/src/arrow_ffi.rs"]
+forbid_patterns = ["fearless_simd", "core::arch", "std::arch"]
+reason = "Zero SIMD or arch intrinsic leakage outside rust/flexser/src/core/."
+
+[[boundaries]]
+name = "rust-formats-zero-perf-plumbing"
+files = ["rust/flexser/src/formats/**/*.rs"]
+forbid_patterns = ["simd_scan", "RawSpan", "OverflowSpan", "in_arena", "ChildSlot", "hash_key_bytes"]
+reason = "Rust format adapters must express pure grammar control flow over opaque core cursors, tokens, and sinks without low-level optimization plumbing."
 
 [[boundaries]]
 name = "format-header-purity"
@@ -155,11 +161,60 @@ files = [
 max_lines = 260
 reason = "Streaming format bindings must stay thin declarative specifications (~25-250 production SLOC); push shared mechanics into core/."
 
+[[directory_allowlists]]
+name = "formats-rust-toml-allowlist"
+dir = "rust/flexser/src/formats/toml"
+extensions = [".rs"]
+allow_files = ["mod.rs", "parse.rs", "emit.rs"]
+reason = "Keep TOML 1.0 grammar split into bounded role modules without unbounded file sprawl."
+
+[[directory_allowlists]]
+name = "formats-rust-xml-allowlist"
+dir = "rust/flexser/src/formats/xml"
+extensions = [".rs"]
+allow_files = ["mod.rs", "parse.rs", "emit.rs", "xpath.rs"]
+reason = "Keep XML 1.0 grammar and XPath evaluator co-located in bounded role modules outside core/."
+
+[[directory_allowlists]]
+name = "formats-rust-yaml-allowlist"
+dir = "rust/flexser/src/formats/yaml"
+extensions = [".rs"]
+allow_files = ["mod.rs", "block.rs", "scalar.rs", "emit.rs"]
+reason = "Keep YAML 1.2 Core Schema grammar split into bounded role modules outside core/."
+
 [[max_loc]]
-name = "rust-streaming-format-bindings-concise"
-files = ["rust/flexser/src/formats/*.rs"]
-max_lines = 260
-reason = "Rust format dialect files must stay thin declarative bindings over shared core/ engines (<= 260 lines)."
+name = "rust-regular-format-bindings-concise"
+files = [
+  "rust/flexser/src/formats/mod.rs",
+  "rust/flexser/src/formats/arrow.rs",
+  "rust/flexser/src/formats/bencode.rs",
+  "rust/flexser/src/formats/csv.rs",
+  "rust/flexser/src/formats/deb822.rs",
+  "rust/flexser/src/formats/env.rs",
+  "rust/flexser/src/formats/gitconfig.rs",
+  "rust/flexser/src/formats/hjson.rs",
+  "rust/flexser/src/formats/ini.rs",
+  "rust/flexser/src/formats/json.rs",
+  "rust/flexser/src/formats/json5.rs",
+  "rust/flexser/src/formats/msgpack.rs",
+  "rust/flexser/src/formats/ndjson.rs",
+  "rust/flexser/src/formats/properties.rs",
+]
+max_lines = 280
+reason = "Regular streaming and binary format adapters (read + write) stay concise (<= 280 production SLOC) over 4-axis core primitives."
+
+[[max_loc]]
+name = "rust-context-sensitive-format-modules"
+files = [
+  "rust/flexser/src/formats/toml.rs",
+  "rust/flexser/src/formats/toml/*.rs",
+  "rust/flexser/src/formats/xml.rs",
+  "rust/flexser/src/formats/xml/*.rs",
+  "rust/flexser/src/formats/yaml.rs",
+  "rust/flexser/src/formats/yaml/*.rs",
+]
+max_lines = 380
+reason = "Context-sensitive and query-bearing formats (TOML, XML+XPath, YAML) live honestly in formats/ as bounded <= 380-SLOC role modules instead of smuggling parsers into core/."
 
 [[max_loc]]
 name = "core-public-headers-bounded"
