@@ -18,11 +18,20 @@ fn read_wire(path_arg: Option<&str>) -> io::Result<Vec<u8>> {
     }
 }
 
+fn check_pair(name: &str, v: bool, p: bool) -> Result<bool, ()> {
+    if v != p {
+        eprintln!("{name} validate ({v}) != parse ({p})");
+        Err(())
+    } else {
+        Ok(p)
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "usage: flexser_conformance <json|json-direct|xml|ndjson|bencode|msgpack> [path]"
+            "usage: flexser_conformance <json|json-direct|xml|ndjson|ini|env|properties|gitconfig|deb822|csv|bencode|msgpack> [path]"
         );
         return ExitCode::from(2);
     }
@@ -31,30 +40,68 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let ok = match mode {
-        "json" => flexser::json::parse(&wire).is_ok(),
-        "json-direct" => flexser::json::validate(&wire).is_ok(),
-        "xml" => {
-            let v = flexser::xml::validate(&wire).is_ok();
-            let p = flexser::xml::parse(&wire).is_ok();
-            if v != p {
-                eprintln!("xml validate ({v}) != parse ({p})");
-                return ExitCode::from(2);
-            }
-            p
-        }
-        "ndjson" => flexser::ndjson::parse(&wire).is_ok(),
-        "bencode" => flexser::bencode::parse(&wire).is_ok(),
-        "msgpack" => flexser::msgpack::parse(&wire).is_ok(),
+    let outcome = match mode {
+        "json" => Ok(flexser::json::parse(&wire).is_ok()),
+        "json-direct" => Ok(flexser::json::validate(&wire).is_ok()),
+        "xml" => check_pair(
+            "xml",
+            flexser::xml::validate(&wire).is_ok(),
+            flexser::xml::parse(&wire).is_ok(),
+        ),
+        "ndjson" => check_pair(
+            "ndjson",
+            flexser::ndjson::validate(&wire).is_ok(),
+            flexser::ndjson::parse(&wire).is_ok(),
+        ),
+        "ini" => check_pair(
+            "ini",
+            flexser::ini::validate(&wire).is_ok(),
+            flexser::ini::parse(&wire).is_ok(),
+        ),
+        "env" => check_pair(
+            "env",
+            flexser::env::validate(&wire).is_ok(),
+            flexser::env::parse(&wire).is_ok(),
+        ),
+        "properties" => check_pair(
+            "properties",
+            flexser::properties::validate(&wire).is_ok(),
+            flexser::properties::parse(&wire).is_ok(),
+        ),
+        "gitconfig" => check_pair(
+            "gitconfig",
+            flexser::gitconfig::validate(&wire).is_ok(),
+            flexser::gitconfig::parse(&wire).is_ok(),
+        ),
+        "deb822" => check_pair(
+            "deb822",
+            flexser::deb822::validate(&wire).is_ok(),
+            flexser::deb822::parse(&wire).is_ok(),
+        ),
+        "csv" => check_pair(
+            "csv",
+            flexser::csv::validate(&wire).is_ok(),
+            flexser::csv::parse(&wire).is_ok(),
+        ),
+        "bencode" => check_pair(
+            "bencode",
+            flexser::bencode::validate(&wire).is_ok(),
+            flexser::bencode::parse(&wire).is_ok(),
+        ),
+        "msgpack" => check_pair(
+            "msgpack",
+            flexser::msgpack::validate(&wire).is_ok(),
+            flexser::msgpack::parse(&wire).is_ok(),
+        ),
         _ => {
             eprintln!("unsupported conformance mode: {mode}");
             return ExitCode::from(2);
         }
     };
 
-    if ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
+    match outcome {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(()) => ExitCode::from(2),
     }
 }

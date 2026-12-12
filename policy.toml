@@ -75,14 +75,18 @@ core = ["rust/flexser/src/core/**/*.rs"]
 tape_and_columnar = [
   "rust/flexser/src/core/mod.rs",
   "rust/flexser/src/core/error.rs",
+  "rust/flexser/src/core/escape.rs",
   "rust/flexser/src/core/tape.rs",
   "rust/flexser/src/core/columnar.rs",
 ]
 simd_and_engines = [
   "rust/flexser/src/core/simd_scan.rs",
   "rust/flexser/src/core/brace_engine.rs",
+  "rust/flexser/src/core/line_engine.rs",
   "rust/flexser/src/core/markup_engine.rs",
+  "rust/flexser/src/core/tabular_engine.rs",
   "rust/flexser/src/core/tlv_engine.rs",
+  "rust/flexser/src/core/xpath.rs",
 ]
 
 [[boundaries]]
