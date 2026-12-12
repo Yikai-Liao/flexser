@@ -109,17 +109,21 @@ files = ["rust/flexser/src/formats/**/*.rs"]
 forbid_patterns = [
   "core::prim",
   "simd_scan",
+  "PrimOps",
   "BytePlan",
+  "Lut16",
   "SetBitIter64",
+  "SetBits64",
   "prefix_xor64",
   "odd_run_followers64",
+  "clear_odd_preceded64",
   "RawSpan",
   "OverflowSpan",
   "in_arena",
   "ChildSlot",
   "hash_key_bytes",
 ]
-reason = "Rust format modules must define single-source bidirectional grammars over core::flow and core::model without touching core::prim bitmasks/SIMD plans or target storage internals."
+reason = "Rust format modules must define single-source bidirectional grammars over core::wire and core::model without touching core::prim bitmasks/SIMD plans or target storage internals."
 
 [[boundaries]]
 name = "format-header-purity"
@@ -184,8 +188,8 @@ reason = "Keep TOML 1.0 grammar split into bounded role modules without unbounde
 name = "formats-rust-xml-allowlist"
 dir = "rust/flexser/src/formats/xml"
 extensions = [".rs"]
-allow_files = ["mod.rs", "parse.rs", "emit.rs", "xpath.rs"]
-reason = "Keep XML 1.0 grammar and XPath evaluator co-located in bounded role modules outside core/."
+allow_files = ["mod.rs", "parse.rs", "emit.rs"]
+reason = "Keep XML 1.0 wire grammar in bounded role modules outside core/; universal 15-format Quotient-Tree XPath lives in core::model::xpath."
 
 [[directory_allowlists]]
 name = "formats-rust-yaml-allowlist"
