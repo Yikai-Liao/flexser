@@ -931,27 +931,14 @@ fn is_num_stop_at(src: &[u8], pos: usize, spec: BraceSpec) -> bool {
         return true;
     }
     let b = src[pos];
-    if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']') {
-        return true;
-    }
-    if spec.vtab_ff_ws && matches!(b, 0x0B | 0x0C) {
-        return true;
-    }
-    if b == b'#' && spec.hash_comment {
-        return true;
-    }
-    if b == b'/' && pos + 1 < src.len() {
-        if src[pos + 1] == b'/' && spec.slash_line_comment {
-            return true;
-        }
-        if src[pos + 1] == b'*' && spec.slash_block_comment {
-            return true;
-        }
-    }
-    if spec.unicode_ws && b >= 0x80 && unicode_ws_len(&src[pos..]).0 > 0 {
-        return true;
-    }
-    false
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']')
+        || (spec.vtab_ff_ws && matches!(b, 0x0B | 0x0C))
+        || (b == b'#' && spec.hash_comment)
+        || (b == 0x2F
+            && pos + 1 < src.len()
+            && ((src[pos + 1] == 0x2F && spec.slash_line_comment)
+                || (src[pos + 1] == 0x2A && spec.slash_block_comment)))
+        || (spec.unicode_ws && b >= 0x80 && unicode_ws_len(&src[pos..]).0 > 0)
 }
 
 fn scan_brace_number(
