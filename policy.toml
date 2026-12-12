@@ -107,19 +107,19 @@ reason = "Zero SIMD or arch intrinsic leakage outside rust/flexser/src/core/."
 name = "rust-formats-zero-perf-plumbing"
 files = ["rust/flexser/src/formats/**/*.rs"]
 forbid_patterns = [
-  "core::l0",
+  "core::prim",
   "simd_scan",
-  "SimdEntry",
-  "BlockMask256",
-  "TapeBatchWriter",
-  "ColumnarTile64",
+  "BytePlan",
+  "SetBitIter64",
+  "prefix_xor64",
+  "odd_run_followers64",
   "RawSpan",
   "OverflowSpan",
   "in_arena",
   "ChildSlot",
   "hash_key_bytes",
 ]
-reason = "Rust format adapters may call only Layer-1 core grammar/topology primitives, never Layer-0 SIMD bitmasks, batch writers, or span/hash internals."
+reason = "Rust format modules must define single-source bidirectional grammars over core::flow and core::model without touching core::prim bitmasks/SIMD plans or target storage internals."
 
 [[boundaries]]
 name = "format-header-purity"
