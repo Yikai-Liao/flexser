@@ -31,7 +31,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "usage: flexser_conformance <json|json-direct|json5|hjson|xml|ndjson|ini|env|properties|gitconfig|deb822|csv|bencode|msgpack> [path]"
+            "usage: flexser_conformance <json|json-direct|json5|hjson|toml|yaml|xml|ndjson|ini|env|properties|gitconfig|deb822|csv|bencode|msgpack> [path]"
         );
         return ExitCode::from(2);
     }
@@ -43,6 +43,52 @@ fn main() -> ExitCode {
     let outcome = match mode {
         "json" => Ok(flexser::json::parse(&wire).is_ok()),
         "json-direct" => Ok(flexser::json::validate(&wire).is_ok()),
+        "toml" => {
+            let v = flexser::toml::validate(&wire).is_ok();
+            match flexser::toml::parse(&wire) {
+                Ok(doc) => {
+                    if !v {
+                        eprintln!("toml validate (false) != parse (true)");
+                        Err(())
+                    } else {
+                        println!("{}", flexser::toml::write_typed_json(&doc));
+                        Ok(true)
+                    }
+                }
+                Err(err) => {
+                    if v {
+                        eprintln!("toml validate (true) != parse (false)");
+                        Err(())
+                    } else {
+                        eprintln!("{err}");
+                        Ok(false)
+                    }
+                }
+            }
+        }
+        "yaml" => {
+            let v = flexser::yaml::validate(&wire).is_ok();
+            match flexser::yaml::parse(&wire) {
+                Ok(doc) => {
+                    if !v {
+                        eprintln!("yaml validate (false) != parse (true)");
+                        Err(())
+                    } else {
+                        println!("{}", flexser::json::write_string(&doc));
+                        Ok(true)
+                    }
+                }
+                Err(err) => {
+                    if v {
+                        eprintln!("yaml validate (true) != parse (false)");
+                        Err(())
+                    } else {
+                        eprintln!("{err}");
+                        Ok(false)
+                    }
+                }
+            }
+        }
         "json5" => check_pair(
             "json5",
             flexser::json5::validate(&wire).is_ok(),

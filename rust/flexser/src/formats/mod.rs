@@ -15,4 +15,6 @@ pub mod json5;
 pub mod msgpack;
 pub mod ndjson;
 pub mod properties;
+pub mod toml;
 pub mod xml;
+pub mod yaml;
