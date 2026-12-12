@@ -3,7 +3,7 @@
 //! Safe zero-copy columnar batch storage and borrowed views backing `formats::arrow`.
 
 use crate::core::error::{Error, ErrorCode, Result};
-use crate::core::simd_scan::validate_utf8_at;
+use crate::core::prim::utf8::check_utf8_at;
 
 /// Owned column storage matching standard Arrow C Data Interface primitive and UTF-8 layouts.
 #[derive(Clone, Debug, PartialEq)]
@@ -124,7 +124,7 @@ impl StructBatch {
                         "Arrow UTF-8 column offset exceeds data buffer",
                     ));
                 }
-                let _ = validate_utf8_at(&data[..last], 0)?;
+                let _ = check_utf8_at(&data[..last], 0)?;
             }
             let r = buf.len();
             if let Some(exp) = expected_rows {

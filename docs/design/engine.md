@@ -21,9 +21,9 @@ rust/flexser/
 
 | Module | Current Responsibility | Downstream Format Facades |
 |---|---|---|
-| `core/tape.rs`, `core/error.rs`, `core/escape.rs` | 16-byte `#[repr(C, align(16))]` `TapeNode`, zero-copy `Document<'a>` + overflow arena, `ScopedKeyTable`, format auto-detection, escape decoding, and byte-offset `Error` / `ErrorCode` | All 15 byte-wire formats |
+| `core/prim/` (`bit64`, `scan`, `utf8`, `num`, `pack`) | Stratum 1 (`pub(super)` inside `core/`): domain-blind `GF(2)^64` parity/odd-follower algebra, `ByteSet` / `Lut16` / `BytePlan4` behind leaf-kernel `fearless_simd` dispatch, RFC 3629 `Utf8Stream` & hex codecs, radix/float/Hinnant calendar math, and endian slice readers | All `core/` parsers, validators, and serializers (`M = 1` SIMD monomorphization outside `core::prim`) |
+| `core/tape.rs`, `core/error.rs` | 16-byte `#[repr(C, align(16))]` `TapeNode`, zero-copy `Document<'a>` + overflow arena, `ScopedKeyTable`, format auto-detection, and byte-offset `Error` / `ErrorCode` | All 15 byte-wire formats |
 | `core/columnar.rs` | Safe SoA `ColumnBuffer`, `NamedColumn`, `StructBatch`, and validated zero-copy `RecordBatchView<'a>` | `formats/arrow.rs` + `arrow_ffi.rs` |
-| `core/simd_scan.rs` | Portable `fearless_simd` structural byte scanning and RFC 3629 UTF-8 validation | Text and markup parsers in `core/` |
 | `core/xpath.rs` | Compiled read-only XPath evaluator (`CompiledXPath`, `XPathHit`, `xpath`, `xpath_count`) over `Document<'a>` | `formats/xml.rs` and root `flexser::*` (scheduled for 15-format Quotient-Tree generalization in `Proposal 0001`) |
 | `core/brace_engine.rs` | Delimited brace/bracket and newline-record parsing, validation, and JSON emission | `formats/json.rs`, `formats/json5.rs`, `formats/hjson.rs`, `formats/ndjson.rs` |
 | `core/line_engine.rs` | Key-value line, section, and stanza parsing, validation, and emission | `formats/ini.rs`, `formats/env.rs`, `formats/properties.rs`, `formats/gitconfig.rs`, `formats/deb822.rs` |
@@ -36,7 +36,7 @@ rust/flexser/
 ## Architectural invariants
 
 1. **Memory-Safe Core & Wire Formats (`#[forbid(unsafe_code)]`)**: `rust/flexser/src/core/` and all 15 byte-wire modules in `rust/flexser/src/formats/` forbid `unsafe` at both the Rust compiler level and via `zero-unsafe-core-and-wire-formats` in [`policy.toml`](../../policy.toml). Raw pointer operations exist exclusively in `src/arrow_ffi.rs` and `src/formats/arrow.rs` to satisfy the external Apache Arrow C Data Interface ABI.
-2. **Strict `fearless_simd` Containment & Sole Dependency**: Neither `rust/flexser/src/formats/`, `src/lib.rs`, nor `src/arrow_ffi.rs` may reference `fearless_simd`, `core::arch`, or `std::arch` (`strict-rust-simd-containment` in `policy.toml`), and `rust/flexser/Cargo.toml` carries `fearless_simd` as its sole external crate (`flexser-sole-dependency`).
+2. **Strict `fearless_simd` Containment (`core/prim/` Only) & Sole Dependency**: No file outside `rust/flexser/src/core/prim/` may reference `fearless_simd`, `core::arch`, or `std::arch` (`strict-rust-simd-containment` in `policy.toml`), keeping all higher strata and format modules at `M = 1` SIMD monomorphization, and `rust/flexser/Cargo.toml` carries `fearless_simd` as its sole external crate (`flexser-sole-dependency`).
 3. **Strict `core/` vs `formats/` Purification & Mandatory 6-Law Proposal Gate**: `formats/` modules must expose zero low-level optimization plumbing (`RawSpan`, `OverflowSpan`, `in_arena`, `ChildSlot`, `hash_key_bytes`, or SIMD bitmasks, enforced by `rust-formats-zero-perf-plumbing`). Any new `core/` primitive or `Spec` extension requires an approved proposal under [`docs/proposals/`](../proposals/README.md) proving `>= 2` live shipped format consumers and whole-crate SLOC conservation (`Delta <= 0`).
 4. **Two-Tier Grammar-Entropy Complexity Budgets**: Regular streaming and binary formats live as concise single-file modules (`<= 280` production SLOC in `rust/flexser/src/formats/*.rs`); context-sensitive wire grammars (`toml`, `xml`, `yaml`) may split into allowlisted role modules under `rust/flexser/src/formats/{toml,xml,yaml}/*.rs` (`<= 380` production SLOC per file) rather than placing single-format engines inside `core/`.
 
@@ -44,5 +44,6 @@ rust/flexser/
 
 Foundry tracks handwritten **Core Engine Production SLOC** across `rust/flexser/src/core/**/*.rs` (`[code]` and `[code.languages.rust]` in [`policy.toml`](../../policy.toml)), grouped on `HEAD` into:
 
-- `tape_and_columnar`: `mod.rs`, `error.rs`, `escape.rs`, `tape.rs`, and `columnar.rs`
-- `simd_and_engines`: `simd_scan.rs`, `xpath.rs`, and the seven legacy `*_engine.rs` modules scheduled for retirement under [`Proposal 0001`](../proposals/0001-rust-core-meta-primitives.md)
+- `prim`: `core/prim/{mod,bit64,scan,utf8,num,pack}.rs` (Stratum 1 domain-blind hardware & scalar algebra)
+- `tape_and_columnar`: `mod.rs`, `error.rs`, `tape.rs`, and `columnar.rs`
+- `simd_and_engines`: `xpath.rs` and the seven legacy `*_engine.rs` modules scheduled for retirement under [`Proposal 0001`](../proposals/0001-rust-core-meta-primitives.md)

@@ -3,10 +3,11 @@
 //! Shared single-pass RFC 4180 tabular engine (`CSV` / custom ASCII-delimiter tables) with
 //! zero-allocation validation and zero-copy borrowed cells over the 16-byte [`Document`] tape.
 
-use fearless_simd::Level;
-
 use crate::core::error::{Error, ErrorCode, Result};
-use crate::core::simd_scan::{find_byte, strip_utf8_bom, validate_utf8_at};
+use crate::core::prim::scan::{ByteSet, Lut16, find_in_set};
+use crate::core::prim::utf8::{check_utf8_at, strip_bom};
+
+const DQUOTE_LUT: Lut16 = Lut16::from_set(ByteSet::byte(b'"'));
 use crate::core::tape::{Document, Format, NodeKind, RawSpan, TapeNode};
 
 /// Configurable ASCII delimiter and header semantics for RFC 4180 tabular parsing.
@@ -70,7 +71,6 @@ fn finish_cell_tail(raw: &[u8], mut p: usize, delim: u8) -> Result<(usize, bool)
 }
 
 fn scan_csv_cell(
-    level: Level,
     raw: &[u8],
     pos: usize,
     delim: u8,
@@ -79,8 +79,9 @@ fn scan_csv_cell(
     let end = raw.len();
     if pos < end && raw[pos] == b'"' {
         let s0 = pos + 1;
-        let Some(qrel) = find_byte(level, &raw[s0..end], b'"') else {
-            let _ = validate_utf8_at(&raw[s0..end], s0)?;
+        let qrel = find_in_set(&raw[s0..end], &DQUOTE_LUT);
+        if s0 + qrel >= end {
+            let _ = check_utf8_at(&raw[s0..end], s0)?;
             return Err(Error::new(
                 ErrorCode::UnclosedQuote,
                 pos,
@@ -88,7 +89,7 @@ fn scan_csv_cell(
             ));
         };
         let mut p = s0 + qrel;
-        let _ = validate_utf8_at(&raw[s0..p], s0)?;
+        let _ = check_utf8_at(&raw[s0..p], s0)?;
         if p + 1 >= end || raw[p + 1] != b'"' {
             let span = RawSpan {
                 off: s0 as u32,
@@ -129,7 +130,7 @@ fn scan_csv_cell(
             while p < end && raw[p] != b'"' {
                 p += 1;
             }
-            let _ = validate_utf8_at(&raw[seg..p], seg)?;
+            let _ = check_utf8_at(&raw[seg..p], seg)?;
             if let Some(buf) = arena.as_deref_mut() {
                 buf.extend_from_slice(&raw[seg..p]);
             }
@@ -154,7 +155,7 @@ fn scan_csv_cell(
             break;
         }
         if b == b'"' {
-            let _ = validate_utf8_at(&raw[pos..p], pos)?;
+            let _ = check_utf8_at(&raw[pos..p], pos)?;
             return Err(Error::new(
                 ErrorCode::InvalidSyntax,
                 p,
@@ -163,7 +164,7 @@ fn scan_csv_cell(
         }
         p += 1;
     }
-    let _ = validate_utf8_at(&raw[pos..p], pos)?;
+    let _ = check_utf8_at(&raw[pos..p], pos)?;
     let span = RawSpan {
         off: pos as u32,
         len: (p - pos) as u32,
@@ -180,12 +181,11 @@ fn run_csv<'a>(
 ) -> Result<()> {
     check_tabular_delimiter(opts.delimiter)?;
     Document::check_input_size(raw.len())?;
-    let (_, bom) = strip_utf8_bom(raw);
+    let (_, bom) = strip_bom(raw);
 
     if let Some(d) = doc.as_deref_mut() {
         d.reset_for_input(raw, Format::Csv, (raw.len() / 4) + 16);
     }
-    let level = Level::new();
     let end = raw.len();
     let mut pos = bom;
 
@@ -214,7 +214,6 @@ fn run_csv<'a>(
             let mut row_done = false;
             while !row_done {
                 let (cspan, next_p, done) = scan_csv_cell(
-                    level,
                     raw,
                     pos,
                     opts.delimiter,
@@ -259,7 +258,6 @@ fn run_csv<'a>(
         let mut row_done = false;
         while !row_done {
             let (hspan, next_p, done) = scan_csv_cell(
-                level,
                 raw,
                 pos,
                 opts.delimiter,
@@ -312,7 +310,6 @@ fn run_csv<'a>(
         while !row_done {
             let cell_off = pos;
             let (cspan, next_p, done) = scan_csv_cell(
-                level,
                 raw,
                 pos,
                 opts.delimiter,

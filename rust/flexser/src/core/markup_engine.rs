@@ -3,10 +3,12 @@
 //! Strict W3C XML 1.0 Fifth Edition streaming validator and zero-copy 16-byte [`Document`]
 //! tape parser with `ScopedKeyTable` duplicate-attribute rejection.
 
-use fearless_simd::Level;
-
 use crate::core::error::{Error, ErrorCode, Result};
-use crate::core::simd_scan::{scan_xml_text_until_lt, strip_utf8_bom, validate_utf8_at};
+use crate::core::prim::scan::{ByteSet, Lut16, find_seq, find_stop_with_witness};
+use crate::core::prim::utf8::{check_utf8_at, strip_bom};
+
+const LT_LUT: Lut16 = Lut16::from_set(ByteSet::byte(b'<'));
+const AMP_CR_LUT: Lut16 = Lut16::from_set(ByteSet::two(b'&', b'\r'));
 use crate::core::tape::{Document, Format, Node, NodeKind, RawSpan, ScopedKeyTable, TapeNode};
 
 /// Configurable structural limits for strict XML 1.0 parsing.
@@ -88,7 +90,7 @@ const fn is_xml_name_char(c: char) -> bool {
 
 #[inline]
 fn validate_xml_chars(bytes: &[u8], base_off: usize) -> Result<&str> {
-    let s = validate_utf8_at(bytes, base_off)?;
+    let s = check_utf8_at(bytes, base_off)?;
     for (rel, ch) in s.char_indices() {
         if !is_xml_char_u32(ch as u32) {
             return Err(Error::new(
@@ -134,7 +136,7 @@ fn scan_xml_name(src: &[u8], start: usize) -> Result<usize> {
         if p >= src.len() {
             return Ok(p);
         }
-        let tail = validate_utf8_at(&src[p..], p)?;
+        let tail = check_utf8_at(&src[p..], p)?;
         for (rel, ch) in tail.char_indices() {
             if !is_xml_name_char(ch) {
                 return Ok(p + rel);
@@ -143,7 +145,7 @@ fn scan_xml_name(src: &[u8], start: usize) -> Result<usize> {
         return Ok(src.len());
     }
 
-    let tail = validate_utf8_at(&src[start..], start)?;
+    let tail = check_utf8_at(&src[start..], start)?;
     let mut chars = tail.char_indices();
     let Some((_, first)) = chars.next() else {
         return Err(Error::new(
@@ -478,12 +480,11 @@ fn run_xml_parser<'a>(
     opts: MarkupParseOptions,
 ) -> Result<()> {
     Document::check_input_size(raw.len())?;
-    let (_, bom) = strip_utf8_bom(raw);
+    let (_, bom) = strip_bom(raw);
     if let Some(d) = doc.as_deref_mut() {
         d.reset_for_input(raw, Format::Xml, (raw.len() / 2) + 8);
     }
 
-    let level = Level::new();
     let mut pos = bom;
     let mut stack: Vec<OpenElem> = Vec::with_capacity(32);
     let mut attr_keys = ScopedKeyTable::new();
@@ -501,7 +502,7 @@ fn run_xml_parser<'a>(
 
     while pos < raw.len() {
         if raw[pos] != b'<' {
-            let (rel_lt, has_amp_or_cr) = scan_xml_text_until_lt(level, &raw[pos..]);
+            let (rel_lt, has_amp_or_cr) = find_stop_with_witness(&raw[pos..], &LT_LUT, &AMP_CR_LUT);
             let text_end = pos + rel_lt;
             let slice = &raw[pos..text_end];
             if stack.is_empty() {
@@ -516,7 +517,7 @@ fn run_xml_parser<'a>(
                 }
             } else {
                 let _ = validate_xml_chars(slice, pos)?;
-                if let Some(bad) = slice.windows(3).position(|w| w == b"]]>") {
+                if let Some(bad) = find_seq(slice, b"]]>") {
                     return Err(Error::new(
                         ErrorCode::InvalidSyntax,
                         pos + bad,
@@ -573,12 +574,9 @@ fn run_xml_parser<'a>(
             b'!' => {
                 if raw[pos..].starts_with(b"<!--") {
                     let body_start = pos + 4;
-                    let rel_dash = raw[body_start..]
-                        .windows(2)
-                        .position(|w| w == b"--")
-                        .ok_or_else(|| {
-                            Error::new(ErrorCode::UnclosedComment, pos, "unclosed XML comment")
-                        })?;
+                    let rel_dash = find_seq(&raw[body_start..], b"--").ok_or_else(|| {
+                        Error::new(ErrorCode::UnclosedComment, pos, "unclosed XML comment")
+                    })?;
                     let close_pos = body_start + rel_dash;
                     if close_pos + 3 > raw.len() || raw[close_pos + 2] != b'>' {
                         return Err(Error::new(
@@ -613,12 +611,9 @@ fn run_xml_parser<'a>(
                         ));
                     }
                     let body_start = pos + 9;
-                    let rel_end = raw[body_start..]
-                        .windows(3)
-                        .position(|w| w == b"]]>")
-                        .ok_or_else(|| {
-                            Error::new(ErrorCode::UnclosedCData, pos, "unclosed XML CDATA section")
-                        })?;
+                    let rel_end = find_seq(&raw[body_start..], b"]]>").ok_or_else(|| {
+                        Error::new(ErrorCode::UnclosedCData, pos, "unclosed XML CDATA section")
+                    })?;
                     let body_end = body_start + rel_end;
                     let body = &raw[body_start..body_end];
                     let _ = validate_xml_chars(body, body_start)?;
@@ -688,16 +683,13 @@ fn run_xml_parser<'a>(
                     ));
                 }
                 p = skip_xml_ws(raw, p);
-                let rel_close = raw[p..]
-                    .windows(2)
-                    .position(|w| w == b"?>")
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::InvalidSyntax,
-                            pos,
-                            "unclosed XML processing instruction",
-                        )
-                    })?;
+                let rel_close = find_seq(&raw[p..], b"?>").ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::InvalidSyntax,
+                        pos,
+                        "unclosed XML processing instruction",
+                    )
+                })?;
                 let data_end = p + rel_close;
                 let _ = validate_xml_chars(&raw[p..data_end], p)?;
                 if opts.preserve_pis

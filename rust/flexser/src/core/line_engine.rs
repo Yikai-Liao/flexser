@@ -3,11 +3,11 @@
 //! Shared single-pass line, section, and stanza configuration engine powering `INI`, `.env`,
 //! Java `.properties`, `gitconfig`, and Debian `deb822` over the 16-byte [`Document`] tape.
 
-use fearless_simd::Level;
-
 use crate::core::error::{Error, ErrorCode, Result};
-use crate::core::escape::decode_utf16_escape;
-use crate::core::simd_scan::{find_byte, strip_utf8_bom, validate_utf8_at};
+use crate::core::prim::scan::{ByteSet, Lut16, find_in_set};
+use crate::core::prim::utf8::{check_utf8_at, decode_utf16_pair_at, strip_bom};
+
+const NL_LUT: Lut16 = Lut16::from_set(ByteSet::byte(b'\n'));
 use crate::core::tape::{Document, Format, Node, NodeKind, RawSpan, TapeNode, hash_key_bytes};
 
 /// Maximum dotted `[a.b.c...]` section nesting depth in INI documents, synchronized with C++.
@@ -364,7 +364,7 @@ fn unescape_ini_quoted(
             }
             b'u' => {
                 let (encoded, consumed) =
-                    decode_utf16_escape(&slice[i..], base_off + i, esc_pos, &mut utf8_buf)?;
+                    decode_utf16_pair_at(&slice[i..], base_off + i, esc_pos, &mut utf8_buf)?;
                 i += consumed;
                 if let Some(buf) = arena.as_deref_mut() {
                     buf.extend_from_slice(encoded);
@@ -389,7 +389,7 @@ fn unescape_ini_quoted(
 
 fn run_ini<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> {
     Document::check_input_size(raw.len())?;
-    let (_, bom) = strip_utf8_bom(raw);
+    let (_, bom) = strip_bom(raw);
     if let Some(d) = doc.as_deref_mut() {
         d.reset_for_input(raw, Format::Ini, (raw.len() / 16) + 16);
     }
@@ -397,14 +397,13 @@ fn run_ini<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
     let mut scratch_arena = Vec::new();
     let mut tree = StagingTree::new_root_object();
     let mut cur_sec = 0usize;
-    let level = Level::new();
     let mut pos = bom;
 
     while pos < raw.len() {
-        let rel_nl = find_byte(level, &raw[pos..], b'\n').unwrap_or(raw.len() - pos);
+        let rel_nl = find_in_set(&raw[pos..], &NL_LUT);
         let line_raw = &raw[pos..pos + rel_nl];
         let line_off = pos;
-        let _ = validate_utf8_at(line_raw, line_off)?;
+        let _ = check_utf8_at(line_raw, line_off)?;
         pos += if pos + rel_nl < raw.len() {
             rel_nl + 1
         } else {
@@ -722,7 +721,7 @@ const fn is_env_key_char(b: u8, first: bool) -> bool {
 
 #[inline]
 fn check_env_segment_utf8_no_nul(bytes: &[u8], base_off: usize) -> Result<()> {
-    let _ = validate_utf8_at(bytes, base_off)?;
+    let _ = check_utf8_at(bytes, base_off)?;
     if let Some(rel) = bytes.iter().position(|&b| b == 0) {
         return Err(Error::new(
             ErrorCode::InvalidSyntax,
@@ -735,7 +734,7 @@ fn check_env_segment_utf8_no_nul(bytes: &[u8], base_off: usize) -> Result<()> {
 
 fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> {
     Document::check_input_size(raw.len())?;
-    let (_, bom) = strip_utf8_bom(raw);
+    let (_, bom) = strip_bom(raw);
     let root_idx = if let Some(d) = doc.as_deref_mut() {
         d.reset_for_input(raw, Format::Env, (raw.len() / 16) + 8);
         d.push_container(
@@ -750,7 +749,6 @@ fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
         0
     };
 
-    let level = Level::new();
     let end = raw.len();
     let mut pos = bom;
     let skip_sp = |mut p: usize| -> usize {
@@ -770,7 +768,7 @@ fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
             continue;
         }
         if raw[pos] == b'#' {
-            let rel = find_byte(level, &raw[pos..], b'\n').unwrap_or(end - pos);
+            let rel = find_in_set(&raw[pos..], &NL_LUT);
             check_env_segment_utf8_no_nul(&raw[pos..pos + rel], pos)?;
             pos = (pos + rel + 1).min(end);
             continue;
@@ -923,7 +921,7 @@ fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
             }
         }
         let token_end = pos;
-        let _ = validate_utf8_at(&raw[first..token_end], first)?;
+        let _ = check_utf8_at(&raw[first..token_end], first)?;
         if quote != 0 {
             return Err(Error::new(
                 ErrorCode::UnclosedQuote,
@@ -934,7 +932,7 @@ fn run_env<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> 
 
         pos = skip_sp(pos);
         if pos < end && raw[pos] == b'#' {
-            let rel = find_byte(level, &raw[pos..], b'\n').unwrap_or(end - pos);
+            let rel = find_in_set(&raw[pos..], &NL_LUT);
             check_env_segment_utf8_no_nul(&raw[pos..pos + rel], pos)?;
             pos = (pos + rel).min(end);
         }
@@ -1083,7 +1081,7 @@ fn unescape_properties_bytes(
             }
             b'u' => {
                 let (encoded, consumed) =
-                    decode_utf16_escape(&src[i..], base_off + i, esc_pos, &mut utf8_buf)?;
+                    decode_utf16_pair_at(&src[i..], base_off + i, esc_pos, &mut utf8_buf)?;
                 i += consumed;
                 if let Some(buf) = out.as_deref_mut() {
                     buf.extend_from_slice(encoded);
@@ -1128,7 +1126,7 @@ fn has_odd_trailing_backslash(line: &[u8]) -> bool {
 
 fn run_properties<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> {
     Document::check_input_size(raw.len())?;
-    let (_, bom) = strip_utf8_bom(raw);
+    let (_, bom) = strip_bom(raw);
     let root_idx = if let Some(d) = doc.as_deref_mut() {
         d.reset_for_input(raw, Format::Properties, (raw.len() / 16) + 8);
         d.push_container(
@@ -1143,7 +1141,6 @@ fn run_properties<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resu
         0
     };
 
-    let level = Level::new();
     let end = raw.len();
     let mut pos = bom;
     let mut logical = Vec::new();
@@ -1153,9 +1150,9 @@ fn run_properties<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resu
             return Ok(None);
         }
         let loff = *p;
-        let rel = find_byte(level, &raw[*p..], b'\n').unwrap_or(end - *p);
+        let rel = find_in_set(&raw[*p..], &NL_LUT);
         let mut ln = &raw[*p..*p + rel];
-        let _ = validate_utf8_at(ln, loff)?;
+        let _ = check_utf8_at(ln, loff)?;
         *p += if *p + rel < end { rel + 1 } else { rel };
         if ln.last() == Some(&b'\r') {
             ln = &ln[..ln.len() - 1];
@@ -1332,7 +1329,7 @@ const fn is_gitconfig_ident(b: u8) -> bool {
 
 fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> {
     Document::check_input_size(raw.len())?;
-    let (_, bom) = strip_utf8_bom(raw);
+    let (_, bom) = strip_bom(raw);
     if let Some(d) = doc.as_deref_mut() {
         d.reset_for_input(raw, Format::GitConfig, (raw.len() / 16) + 16);
     }
@@ -1340,7 +1337,6 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
     let mut scratch_arena = Vec::new();
     let mut tree = StagingTree::new_root_object();
     let mut cur_sec = 0usize;
-    let level = Level::new();
     let end = raw.len();
     let mut pos = bom;
 
@@ -1359,8 +1355,8 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
             break;
         }
         if raw[pos] == b'#' || raw[pos] == b';' {
-            let rel = find_byte(level, &raw[pos..], b'\n').unwrap_or(end - pos);
-            let _ = validate_utf8_at(&raw[pos..pos + rel], pos)?;
+            let rel = find_in_set(&raw[pos..], &NL_LUT);
+            let _ = check_utf8_at(&raw[pos..pos + rel], pos)?;
             pos = (pos + rel + 1).min(end);
             continue;
         }
@@ -1373,7 +1369,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
                 pos += 1;
             }
             if pos == s0 {
-                let _ = validate_utf8_at(&raw[sec_off..(pos + 4).min(end)], sec_off)?;
+                let _ = check_utf8_at(&raw[sec_off..(pos + 4).min(end)], sec_off)?;
                 return Err(Error::new(
                     ErrorCode::InvalidSyntax,
                     sec_off,
@@ -1390,7 +1386,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
                 let sub_start = pos;
                 while pos < end && raw[pos] != b'"' {
                     if raw[pos] == b'\n' {
-                        let _ = validate_utf8_at(&raw[sub_start..pos], sub_start)?;
+                        let _ = check_utf8_at(&raw[sub_start..pos], sub_start)?;
                         return Err(Error::new(
                             ErrorCode::UnclosedQuote,
                             pos,
@@ -1403,7 +1399,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
                     sbuf.push(raw[pos]);
                     pos += 1;
                 }
-                let _ = validate_utf8_at(&raw[sub_start..pos.min(end)], sub_start)?;
+                let _ = check_utf8_at(&raw[sub_start..pos.min(end)], sub_start)?;
                 if pos >= end || raw[pos] != b'"' {
                     return Err(Error::new(
                         ErrorCode::UnclosedQuote,
@@ -1446,7 +1442,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
             pos = skip_horiz(pos);
             if pos >= end || raw[pos] != b']' {
                 if pos < end {
-                    let _ = validate_utf8_at(&raw[pos..(pos + 4).min(end)], pos)?;
+                    let _ = check_utf8_at(&raw[pos..(pos + 4).min(end)], pos)?;
                 }
                 return Err(Error::new(
                     ErrorCode::InvalidSyntax,
@@ -1464,7 +1460,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
         }
 
         if cur_sec == 0 {
-            let _ = validate_utf8_at(&raw[pos..(pos + 4).min(end)], pos)?;
+            let _ = check_utf8_at(&raw[pos..(pos + 4).min(end)], pos)?;
             return Err(Error::new(
                 ErrorCode::InvalidSyntax,
                 pos,
@@ -1474,7 +1470,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
 
         let k0 = pos;
         if !raw[k0].is_ascii_alphabetic() {
-            let _ = validate_utf8_at(&raw[k0..(k0 + 4).min(end)], k0)?;
+            let _ = check_utf8_at(&raw[k0..(k0 + 4).min(end)], k0)?;
             return Err(Error::new(
                 ErrorCode::InvalidSyntax,
                 k0,
@@ -1509,8 +1505,8 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
         pos = skip_horiz(pos);
         if pos >= end || matches!(raw[pos], b'\n' | b'\r' | b'#' | b';') {
             if pos < end && matches!(raw[pos], b'#' | b';') {
-                let rel = find_byte(level, &raw[pos..], b'\n').unwrap_or(end - pos);
-                let _ = validate_utf8_at(&raw[pos..pos + rel], pos)?;
+                let rel = find_in_set(&raw[pos..], &NL_LUT);
+                let _ = check_utf8_at(&raw[pos..pos + rel], pos)?;
                 pos = (pos + rel).min(end);
             }
             let arena_ref: &[u8] = match doc.as_deref() {
@@ -1528,7 +1524,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
             continue;
         }
         if raw[pos] != b'=' {
-            let _ = validate_utf8_at(&raw[pos..(pos + 4).min(end)], pos)?;
+            let _ = check_utf8_at(&raw[pos..(pos + 4).min(end)], pos)?;
             return Err(Error::new(
                 ErrorCode::InvalidSyntax,
                 pos,
@@ -1549,9 +1545,9 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
                 break;
             }
             if !in_quote && (b == b'#' || b == b';') {
-                let _ = validate_utf8_at(&raw[v_start..pos], v_start)?;
-                let rel = find_byte(level, &raw[pos..], b'\n').unwrap_or(end - pos);
-                let _ = validate_utf8_at(&raw[pos..pos + rel], pos)?;
+                let _ = check_utf8_at(&raw[v_start..pos], v_start)?;
+                let rel = find_in_set(&raw[pos..], &NL_LUT);
+                let _ = check_utf8_at(&raw[pos..pos + rel], pos)?;
                 pos = (pos + rel).min(end);
                 break;
             }
@@ -1576,7 +1572,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
                     continue;
                 }
                 if pos >= end {
-                    let _ = validate_utf8_at(&raw[v_start..pos - 1], v_start)?;
+                    let _ = check_utf8_at(&raw[v_start..pos - 1], v_start)?;
                     return Err(Error::new(
                         ErrorCode::InvalidEscape,
                         pos - 1,
@@ -1608,7 +1604,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
             }
         }
         if in_quote {
-            let _ = validate_utf8_at(&raw[v_start..pos], v_start)?;
+            let _ = check_utf8_at(&raw[v_start..pos], v_start)?;
             return Err(Error::new(
                 ErrorCode::UnclosedQuote,
                 v_start,
@@ -1618,7 +1614,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
 
         let (vkind, vspan, vbool) = if modified {
             vbuf.truncate(last_non_ws_len);
-            let _ = validate_utf8_at(&vbuf, v_start)?;
+            let _ = check_utf8_at(&vbuf, v_start)?;
             let (kind, bval) = classify_bare_scalar(&vbuf);
             let arena_out: &mut Vec<u8> = match doc.as_deref_mut() {
                 Some(d) => d.arena_mut(),
@@ -1640,7 +1636,7 @@ fn run_gitconfig<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Resul
             while raw_end < pos && !matches!(raw[raw_end], b'\r' | b'\n' | b'#' | b';') {
                 raw_end += 1;
             }
-            let _ = validate_utf8_at(&raw[v_start..raw_end], v_start)?;
+            let _ = check_utf8_at(&raw[v_start..raw_end], v_start)?;
             let (trimmed, toff) = trim_horiz_ws(&raw[v_start..raw_end], v_start);
             let (kind, bval) = classify_bare_scalar(trimmed);
             (
@@ -1747,7 +1743,7 @@ fn valid_deb822_field_name(bytes: &[u8]) -> bool {
 
 fn run_deb822<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<()> {
     Document::check_input_size(raw.len())?;
-    let (_, bom) = strip_utf8_bom(raw);
+    let (_, bom) = strip_bom(raw);
     let root_idx = if let Some(d) = doc.as_deref_mut() {
         d.reset_for_input(raw, Format::Deb822, (raw.len() / 16) + 8);
         d.push_container(
@@ -1762,7 +1758,6 @@ fn run_deb822<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<(
         0
     };
 
-    let level = Level::new();
     let end = raw.len();
     let mut pos = bom;
     let mut scratch = Vec::new();
@@ -1771,9 +1766,9 @@ fn run_deb822<'a>(raw: &'a [u8], mut doc: Option<&mut Document<'a>>) -> Result<(
         if at >= end {
             return Ok(None);
         }
-        let rel = find_byte(level, &raw[at..], b'\n').unwrap_or(end - at);
+        let rel = find_in_set(&raw[at..], &NL_LUT);
         let mut ln = &raw[at..at + rel];
-        let _ = validate_utf8_at(ln, at)?;
+        let _ = check_utf8_at(ln, at)?;
         let next = if at + rel < end { at + rel + 1 } else { end };
         if ln.last() == Some(&b'\r') {
             ln = &ln[..ln.len() - 1];
