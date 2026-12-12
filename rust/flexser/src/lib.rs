@@ -18,7 +18,8 @@ pub use crate::core::tape::{
 };
 pub use crate::core::xpath::{CompiledXPath, XPathAxis, XPathHit, xpath, xpath_count};
 pub use crate::formats::{
-    arrow, bencode, csv, deb822, env, gitconfig, ini, json, msgpack, ndjson, properties, xml,
+    arrow, bencode, csv, deb822, env, gitconfig, hjson, ini, json, json5, msgpack, ndjson,
+    properties, xml,
 };
 
 /// Validates `raw` in `fmt` (or auto-detected format when [`Format::Auto`]) without building a DOM.
@@ -30,6 +31,8 @@ pub fn validate(raw: &[u8], fmt: Format) -> Result<()> {
     };
     match resolved {
         Format::Json => json::validate(raw),
+        Format::Json5 => json5::validate(raw),
+        Format::Hjson => hjson::validate(raw),
         Format::Ndjson => ndjson::validate(raw),
         Format::Xml => xml::validate(raw),
         Format::Ini => ini::validate(raw),
@@ -57,6 +60,8 @@ pub fn parse_into<'a>(doc: &mut Document<'a>, raw: &'a [u8], fmt: Format) -> Res
     };
     match resolved {
         Format::Json => json::parse_into(doc, raw, json::ParseOptions::default()),
+        Format::Json5 => json5::parse_into(doc, raw, json5::ParseOptions::default()),
+        Format::Hjson => hjson::parse_into(doc, raw, hjson::ParseOptions::default()),
         Format::Ndjson => ndjson::parse_into(doc, raw, ndjson::ParseOptions::default()),
         Format::Xml => xml::parse_into(doc, raw, xml::ParseOptions::default()),
         Format::Ini => ini::parse_into(doc, raw),

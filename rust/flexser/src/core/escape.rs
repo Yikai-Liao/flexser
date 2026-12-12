@@ -5,6 +5,35 @@
 
 use crate::core::error::{Error, ErrorCode, Result};
 
+/// Decodes two ASCII hexadecimal digits at `bytes[..2]` into a `u8`, reporting exact byte offsets.
+#[inline]
+pub(crate) fn decode_hex2_u8(bytes: &[u8], err_off: usize) -> Result<u8> {
+    if bytes.len() < 2 {
+        return Err(Error::new(
+            ErrorCode::InvalidEscape,
+            err_off,
+            "truncated \\xXX hex escape",
+        ));
+    }
+    let mut acc = 0u8;
+    for (i, &b) in bytes[..2].iter().enumerate() {
+        let nib = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::InvalidEscape,
+                    err_off + i,
+                    "invalid hex digit in \\xXX escape",
+                ));
+            }
+        };
+        acc = (acc << 4) | nib;
+    }
+    Ok(acc)
+}
+
 /// Decodes four ASCII hexadecimal digits at `bytes[..4]` into a `u16`, reporting exact byte offsets.
 #[inline]
 pub(crate) fn decode_hex4_u16(bytes: &[u8], err_off: usize) -> Result<u16> {

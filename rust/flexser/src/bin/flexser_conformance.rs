@@ -31,7 +31,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "usage: flexser_conformance <json|json-direct|xml|ndjson|ini|env|properties|gitconfig|deb822|csv|bencode|msgpack> [path]"
+            "usage: flexser_conformance <json|json-direct|json5|hjson|xml|ndjson|ini|env|properties|gitconfig|deb822|csv|bencode|msgpack> [path]"
         );
         return ExitCode::from(2);
     }
@@ -43,6 +43,16 @@ fn main() -> ExitCode {
     let outcome = match mode {
         "json" => Ok(flexser::json::parse(&wire).is_ok()),
         "json-direct" => Ok(flexser::json::validate(&wire).is_ok()),
+        "json5" => check_pair(
+            "json5",
+            flexser::json5::validate(&wire).is_ok(),
+            flexser::json5::parse(&wire).is_ok(),
+        ),
+        "hjson" => check_pair(
+            "hjson",
+            flexser::hjson::validate(&wire).is_ok(),
+            flexser::hjson::parse(&wire).is_ok(),
+        ),
         "xml" => check_pair(
             "xml",
             flexser::xml::validate(&wire).is_ok(),

@@ -8,7 +8,7 @@ use fearless_simd::Level;
 use crate::core::error::{Error, ErrorCode, Result};
 use crate::core::escape::decode_utf16_escape;
 use crate::core::simd_scan::{find_byte, strip_utf8_bom, validate_utf8_at};
-use crate::core::tape::{Document, Format, Node, NodeKind, RawSpan, TapeNode, pack_first8};
+use crate::core::tape::{Document, Format, Node, NodeKind, RawSpan, TapeNode, hash_key_bytes};
 
 /// Maximum dotted `[a.b.c...]` section nesting depth in INI documents, synchronized with C++.
 pub const MAX_INI_SECTION_DEPTH: usize = 256;
@@ -61,24 +61,6 @@ fn classify_bare_scalar(bytes: &[u8]) -> (NodeKind, bool) {
         }
     }
     (NodeKind::String, false)
-}
-
-#[inline]
-fn hash_staging_key(key: &[u8]) -> u64 {
-    let first8 = pack_first8(key);
-    let mut h = first8 ^ ((key.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    if key.len() > 8 {
-        let tail = u64::from_le_bytes(key[key.len() - 8..].try_into().unwrap_or([0; 8]));
-        h ^= tail.rotate_left(29);
-        if key.len() > 16 {
-            for chunk in key[8..key.len() - 8].chunks(8) {
-                h = (h ^ pack_first8(chunk)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            }
-        }
-    }
-    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^ (h >> 31)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -178,7 +160,7 @@ impl StagingTree {
             let children_snapshot = self.nodes[parent].children.clone();
             for existing_cid in children_snapshot {
                 let kbytes = Self::resolve_bytes(raw, arena, self.nodes[existing_cid].key);
-                let eh = hash_staging_key(kbytes);
+                let eh = hash_key_bytes(kbytes);
                 let mut s = (eh as usize) & mask;
                 while new_idx[s].child_plus_one != 0 {
                     s = (s + 1) & mask;
@@ -210,7 +192,7 @@ impl StagingTree {
         arena: &[u8],
     ) -> Result<usize> {
         let target = Self::resolve_bytes(raw, arena, key);
-        let h = hash_staging_key(target);
+        let h = hash_key_bytes(target);
         if let Some(cid) = self.lookup_child(parent, target, h, raw, arena) {
             if self.nodes[cid].kind != NodeKind::Object {
                 return Err(Error::new(
@@ -245,7 +227,7 @@ impl StagingTree {
     ) -> Result<()> {
         let (raw, arena) = backing;
         let target = Self::resolve_bytes(raw, arena, key);
-        let h = hash_staging_key(target);
+        let h = hash_key_bytes(target);
         if let Some(cid) = self.lookup_child(parent, target, h, raw, arena) {
             if self.nodes[cid].kind == NodeKind::Object {
                 return Err(Error::new(
