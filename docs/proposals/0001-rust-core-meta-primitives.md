@@ -1,80 +1,289 @@
-# Proposal 0001: 4-Axis Orthogonal Core Basis & Zero-Silo Purification (`rust/flexser`)
+# Proposal 0001: Concrete Rust API of the 9 Core Primitives (`rust/flexser`)
 
-- **Status:** `Proposed` (v2 — redesigned from first principles after independent subagent audit rejected v1's 6-engine taxonomy)
-- **Target Scope:** `rust/flexser/src/core/`, `rust/flexser/src/formats/`, `policy.toml`
+- **Status:** `Proposed` (v3 — complete concrete Rust type, trait, and function signatures; zero prose hand-waving)
+- **Target Scope:** `rust/flexser/src/core/` (`13` allowlisted files, zero `*_engine.rs`, `<= 2,600` production SLOC)
 
-## 1. Why Both `main` and Proposal 0001-v1 Failed First Principles
+## 1. Exact Rust Primitives in `core/`
 
-1. **`main @ 0e69c7c` (`13,739` raw lines in `core/`):** Stuffed entire format parsers (`yaml_engine.rs` 2,862 lines, `toml_engine.rs` 1,478 lines, 5 hardcoded parsers in `line_engine.rs`, 2 in `tlv_engine.rs`, dialect specs in `brace_engine.rs`, and DOM query evaluator `xpath.rs` 731 lines) into `core/` to game an arbitrary flat `formats/*.rs <= 260` red line.
-2. **Proposal 0001-v1 (Rejected "Nominal Abstraction Fallacy"):** Renamed format buckets into 6 monolithic `*_engine.rs` silos (`indent_engine` = 1-consumer YAML disguise citing vaporware StrictYAML; `markup_engine` + `xpath` = 1-consumer XML disguise; `tabular_engine` = 1-consumer CSV disguise; `tlv_engine` = forced marriage of ASCII Bencode and binary MsgPack), leaked TOML's 6-state table-reopening automaton and YAML's merge/block-chomp rules into `core/staging.rs` and `core/lexical.rs`, and locked parsing to read-only `TapeSink` DOM materialization.
+`formats/` may ONLY interact with `core/` through the 9 concrete primitives below. `fearless_simd`, `RawSpan`, `OverflowSpan`, `in_arena`, `ChildSlot`, `hash_key_bytes`, and `TapeNode` bitfields are strictly `pub(crate)`-private to `core/`.
 
-## 2. Physics of Multi-GB/s Throughput (The Ramanujan Cut)
-
-Across all wire payloads, $85\%\text{–}95\%$ of bytes belong to **data-plane spans** (string bodies, keys, numbers, indentation runs, comments, text/CDATA, binary payloads) and only $5\%\text{–}15\%$ are **control-plane structural transitions**:
-
-$$T_{\text{total}} = N_{\text{bytes}} \cdot C_{\text{data-plane}} + N_{\text{tokens}} \cdot C_{\text{control-plane}}$$
-
-A grammar written cleanly in `formats/` runs at **3–12 GB/s** with zero optimization plumbing as long as:
-1. `formats/` never loops byte-by-byte: every skip, indent measurement, delimiter jump, string scan, UTF-8 check, number conversion, and escaped write executes in **64-byte SIMD blocks (`tzcnt` bitmask jumps)** inside `core/`.
-2. `formats/` never touches physical memory layout or lifetimes: scalars pass as opaque `SpanToken`s and structural events stream into monomorphized `#[inline(always)]` `S: ValueSink` / out of `V: ValueSource`.
-
-## 3. The 4-Axis Orthogonal `core/` Basis (`13` Flat Files, Zero `*_engine.rs`, `<= 2,600` Prod SLOC)
-
-### Axis A — Vectorized Data-Plane Cursor & Emitter Algebra (`bitmask.rs`, `cursor.rs`, `emit.rs`)
-- **`bitmask.rs` (`>= 15` live consumers):** 64B `fearless_simd` + SWAR character-class bitmasks (`CharClassMask64`), branchless cross-block backslash-parity + prefix-XOR `unescaped_quote_mask`, and streaming SIMD Shift-Table UTF-8 state.
-- **`cursor.rs` (`ScanCursor<'a>`, `16/16` live consumers):** Sole read handle exposed to `formats/`—`skip_ws`, `measure_line_indent() -> LineIndent`, `skip_until_byte`, `skip_until_seq` (SIMD 2-byte anchor jump for block comments/CDATA), `take_until_class(delim_set) -> RawLexeme` (carrying cached `has_escape` / `has_non_ascii` bits so clean spans become zero-copy `SpanToken`s with zero re-scan), plus `read_u8`, `read_be_*`, `read_le_*`, `read_bytes`, `read_ascii_uint_until`.
-- **`emit.rs` (`EmitBuf`, `16/16` live consumers):** Write dual of `ScanCursor`—64B SIMD clean-span bulk writer (`write_escaped_simd(s, &EscapeEmitLut)`), radix-100 integer / float formatters, `write_indent`, and endian-typed binary writers.
-
-### Axis B — Bidirectional Zero-Copy Lexical & Scalar Transducers (`lex.rs`, `number.rs`)
-- **`lex.rs` (`>= 13` live consumers):** Opaque `SpanToken` + watermark-rewinding `LexScratch` (zero heap allocation under `ValidateSink` / `ColumnarSink` / `TranscodeSink`; single-copy arena commit under `TapeSink`); `scan_quoted` / `emit_quoted` (backslash escapes, doubled quotes `""`/`''`, delimited multiline `"""`/`'''`); `scan_folded_span` (line continuations, whitespace folding, generic `&`-entity hook).
-- **`number.rs` (`>= 10` live consumers):** `parse_number` / `emit_number` (radices `10/16/8/2`, `_` separators, sign/dot/leading-zero/non-finite flags) and pure bidirectional `parse_rfc3339` / `emit_rfc3339` (`toml` + `arrow` `Timestamp` columns).
-
-### Axis C — Polymorphic Event Algebra & Physical Substrates (`sink.rs`, `tape.rs`, `columnar.rs`, `error.rs`)
-- **`sink.rs` (`16/16` live consumers):** Monomorphized `ValueSink` and `ValueSource` traits plus zero-allocation `ValidateSink` and zero-DOM streaming `TranscodeSink<E: FormatEmitter>`.
-- **`tape.rs` (`15/16` live consumers):** 16-byte `TapeNode` DOM `Document<'a>`, `TapeSink<'a>`, and `TapeSource<'a>` (`RawSpan`, `OverflowSpan`, and `in_arena` bitfields stay `pub(crate)`-private to `core/`).
-- **`columnar.rs` (`>= 5` live consumers: `arrow`, `csv`, `ndjson`, `json`, `msgpack`, `deb822`):** Pure-Rust typed SoA `RecordBatch` implementing `ColumnarSink` (zero-DOM direct ingestion!) and `ColumnarSource` (Arrow C Data ABI pointers live solely in `formats/arrow.rs`).
-
-### Axis D — Policy-Free Container Topology & Micro-Combinators (`key_set.rs`, `overlay.rs`, `combinator.rs`)
-- **`key_set.rs` (`ScopeKeySet`, `>= 9` live consumers):** 4-slot 64-bit inline SWAR short-key fingerprint deduplicator spilling lazily into reusable open-addressing slots (`DupPolicy { Allow, Reject, Overwrite, PromoteToSeq }`), hiding `hash_key_bytes` and `ChildSlot`.
-- **`overlay.rs` (`OverlayTree<Tag: Copy + Default>`, `>= 4` live consumers: `ini`, `gitconfig`, `toml`, `yaml`):** Policy-free ordered prefix overlay tree & bounded DAG expander carrying a **1-byte caller-owned generic `Tag`** (keeping `TomlTableState` inside `formats/toml/` and `GitSectionState` inside `formats/gitconfig.rs`):
-  - `navigate_map(parent, key, default_tag) -> (NodeId, &mut Tag, LookupState)` and `append_seq_map(parent, key, tag) -> NodeId`
-  - `node_sink(&mut self, node: NodeId) -> OverlayNodeSink<'_, Tag>` (implements `ValueSink` so inline `{...}`/`[...]` parsers stream directly into any overlay subtree)
-  - `copy_subtree_bounded(src, dst, ExpandBudget)` (ancestor cycle bit + total node budget; YAML anchor registry stays in `formats/yaml/`)
-  - `flush_into<S: ValueSink>(&self, sink: &mut S)` (single-pass DFS emission into any `ValueSink`)
-- **`combinator.rs` (`>= 8` live consumers):** Closure-composable `parse_delimited_map` / `parse_delimited_seq` (shared across top-level `json`/`json5`/`hjson` and inline flow `{...}`/`[...]` inside `toml` and `yaml`) plus `split_kv_line` (`env`, `properties`, `ini`, `gitconfig`, `deb822`, `toml`).
-
-## 4. 17th-Format Completeness & Zero-Plumbing Caller Proof
-
-- **Unseen Binary Format (CBOR RFC 8949) — Zero `core/` Edits:** Reads initial major-type/additional-info byte via `ScanCursor::read_u8` + `read_be_{u16,u32,u64}`, slices text/bytes into `SpanToken`, streams counted/indefinite maps & arrays straight into `S: ValueSink`, and serializes from `V: ValueSource` into `EmitBuf`.
-- **Unseen Config Format (HCL) — Zero `core/` Edits:** Uses `ScanCursor::skip_ws` + `skip_until_seq` for comments, `scan_quoted` for strings, `OverlayTree<HclBlockTag>` for nested `resource "type" "name" { ... }` blocks, and `combinator::parse_delimited_map` via `tree.node_sink(block_id)` for attributes/expressions.
-- **Opaque Caller Proof (`formats/csv.rs` -> direct Arrow `ColumnarSink` or `TapeSink`):**
+### Primitive 1 — `ByteSet` & `TriviaRule` (`core/bitmask.rs`, 16/16 consumers)
+Compile-time 256-bit character class that precomputes 16-byte SIMD nibble-LUT vectors inside `core/`:
 ```rust
-pub fn parse_into<'a, S: ValueSink>(input: &'a [u8], sink: &mut S) -> Result<(), Error> {
-    let mut cur = ScanCursor::new(input);
-    let mut scratch = LexScratch::new();
-    let mut rows = sink.begin_seq(None)?;
-    while !cur.is_eof() {
-        let mut row = sink.begin_seq(None)?;
-        loop {
-            let cell = if cur.eat_byte(b'"') {
-                lex::scan_quoted(&mut cur, &mut scratch, CSV_QUOTE)?
-            } else {
-                cur.take_clean_token(CSV_CELL_STOPS)?
-            };
-            sink.str(cell, cur.lex_ctx(&scratch))?;
-            if !cur.eat_byte(b',') { cur.eat_newline()?; break; }
-        }
-        sink.end_seq(row)?;
-    }
-    sink.end_seq(rows)
+#[derive(Clone, Copy)]
+pub struct ByteSet { /* 256-bit mask + precomputed SIMD nibble LUTs */ }
+
+impl ByteSet {
+    pub const EMPTY: Self;
+    pub const WS_INLINE: Self; // b' ', b'\t'
+    pub const WS_ASCII: Self;  // b' ', b'\t', b'\r', b'\n'
+    pub const fn from_bytes(bytes: &[u8]) -> Self;
+    pub const fn range(lo: u8, hi: u8) -> Self;
+    pub const fn union(self, other: Self) -> Self;
+    pub const fn without(self, bytes: &[u8]) -> Self;
+    pub const fn contains(self, b: u8) -> bool;
+}
+
+#[derive(Clone, Copy)]
+pub struct TriviaRule {
+    pub ws: ByteSet,
+    pub line_comments: &'static [&'static [u8]],             // e.g. &[b"#"], &[b"//"], &[b"#", b";"]
+    pub block_comment: Option<(&'static [u8], &'static [u8])>, // e.g. Some((b"/*", b"*/"))
+    pub unicode_ws: bool,                                    // JSON5
 }
 ```
 
-## 5. Two-Tier Format Layout & Final `policy.toml` Locks
+### Primitive 2 — `SpanToken` (`core/tape.rs`, 16/16 consumers)
+Opaque 64-bit slice handle (`bit 63 = in_arena`, `bits 32..63 = len`, `bits 0..32 = offset`). `formats/` cannot construct or bit-shift `SpanToken`—only `ScanCursor` and `core::lex` mint tokens (enforcing UTF-8 validity once at mint time) and write unescaped bytes directly into `ValueSink`'s backing arena/scratch (eliminating any `LexScratch -> Document.arena` double copy and removing scratch arguments from `formats/`):
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpanToken(u64);
 
-- **Tier 1 (`13` single-file regular/binary formats `formats/*.rs <= 280` prod SLOC):** `json`, `json5`, `hjson`, `ndjson`, `env`, `properties`, `ini`, `gitconfig`, `deb822`, `csv`, `bencode`, `msgpack`, `arrow` (active in `policy.toml` now).
-- **Tier 2 (`3` allowlisted role subdirectories `formats/{toml,xml,yaml}/*.rs <= 380` prod SLOC/file):** `toml/{mod,parse,emit}.rs`, `xml/{mod,parse,emit,xpath}.rs` (moving `xpath.rs` out of `core/`), and `yaml/{mod,block,scalar,emit}.rs` (active in `policy.toml` now).
-- **Final `core/` Purification Lock (activated on completion of the Proposal 0001 PR stack):**
-  1. `[[directory_allowlists]]` on `rust/flexser/src/core` freezing the exact 13 files (`mod.rs`, `error.rs`, `tape.rs`, `columnar.rs`, `sink.rs`, `bitmask.rs`, `cursor.rs`, `emit.rs`, `lex.rs`, `number.rs`, `key_set.rs`, `overlay.rs`, `combinator.rs` — zero `*_engine.rs`).
-  2. `[[max_loc]]` `rust-core-modules-concise` (`max_lines = 450` per `core/` file) + whole-crate SLOC reduction from `~8,000+` prod SLOC down to `<= 6,800` prod SLOC (`core/` `<= 2,600`).
-  3. `[[boundaries]]` `rust-core-zero-format-identity` forbidding all 16 format names + `xpath` across `rust/flexser/src/core/**/*.rs`.
+impl SpanToken {
+    pub const EMPTY: Self;
+    pub const fn len(self) -> usize;
+    pub const fn is_empty(self) -> bool;
+}
+```
+
+### Primitive 3 — `ScanCursor<'a>` (`core/cursor.rs`, 16/16 consumers)
+Sole input cursor exposed to `formats/` (64B SIMD `tzcnt` bitmask jumps + endian readers; zero byte loops in `formats/`):
+```rust
+#[derive(Clone, Copy, Debug)]
+pub struct LineIndent {
+    pub cols: u32,
+    pub has_tab: bool,
+    pub is_blank_or_eof: bool,
+}
+
+impl<'a> ScanCursor<'a> {
+    pub fn new(input: &'a [u8], strip_bom: bool) -> Result<Self>;
+    pub fn pos(&self) -> usize;
+    pub fn is_eof(&self) -> bool;
+    pub fn peek(&self) -> Option<u8>;
+    pub fn peek_at(&self, ahead: usize) -> Option<u8>;
+    pub fn starts_with(&self, prefix: &[u8]) -> bool;
+    pub fn eat(&mut self, b: u8) -> bool;
+    pub fn eat_seq(&mut self, seq: &[u8]) -> bool;
+    pub fn expect(&mut self, b: u8, msg: &'static str) -> Result<()>;
+    pub fn fail(&self, code: ErrorCode, msg: &'static str) -> Error;
+
+    // 64-byte SIMD structural jumps & UTF-8-validated span extraction
+    pub fn skip_set(&mut self, set: ByteSet);
+    pub fn skip_trivia(&mut self, rule: &TriviaRule) -> Result<bool>; // true if crossed '\n'
+    pub fn eat_newline(&mut self) -> bool;                            // '\n' or "\r\n"
+    pub fn skip_to_eol(&mut self);
+    pub fn measure_indent(&mut self, line_comment: Option<u8>) -> LineIndent;
+    pub fn take_while(&mut self, allow: ByteSet) -> SpanToken;
+    pub fn take_until(&mut self, stops: ByteSet, validate_utf8: bool) -> Result<SpanToken>;
+    pub fn take_until_byte(&mut self, stop: u8, validate_utf8: bool) -> Result<SpanToken>;
+    pub fn take_until_seq(&mut self, needle: &[u8], unclosed: ErrorCode, validate_utf8: bool) -> Result<SpanToken>;
+
+    // Binary & length-prefixed wire primitives (MsgPack, Bencode, Arrow, future CBOR)
+    pub fn read_u8(&mut self) -> Result<u8>;
+    pub fn read_be_u16(&mut self) -> Result<u16>;
+    pub fn read_be_u32(&mut self) -> Result<u32>;
+    pub fn read_be_u64(&mut self) -> Result<u64>;
+    pub fn read_le_u32(&mut self) -> Result<u32>;
+    pub fn read_le_u64(&mut self) -> Result<u64>;
+    pub fn read_bytes(&mut self, len: usize, validate_utf8: bool) -> Result<SpanToken>;
+    pub fn read_ascii_usize_until(&mut self, delim: u8, forbid_leading_zero: bool) -> Result<usize>;
+}
+```
+
+### Primitive 4 — `EmitBuf` & `EscapeEmitLut` (`core/emit.rs`, 16/16 consumers)
+The write dual of `ScanCursor`: copies 64 unescaped bytes per SIMD step and invokes the escape table only on dirty bytes:
+```rust
+pub struct EscapeEmitLut { /* 256-entry const escape table */ }
+
+impl EmitBuf {
+    pub fn with_capacity(cap: usize) -> Self;
+    pub fn as_bytes(&self) -> &[u8];
+    pub fn into_bytes(self) -> Vec<u8>;
+    pub fn into_string(self) -> String;
+
+    pub fn push_byte(&mut self, b: u8);
+    pub fn push_bytes(&mut self, s: &[u8]);
+    pub fn push_indent(&mut self, spaces: usize);
+    pub fn push_escaped_simd(&mut self, s: &str, lut: &EscapeEmitLut);
+    pub fn push_i64(&mut self, v: i64); // Radix-100 2-digit LUT
+    pub fn push_u64(&mut self, v: u64);
+    pub fn push_f64(&mut self, v: f64); // Shortest round-trip float
+    pub fn push_rfc3339(&mut self, ts: CivilTimestamp);
+    pub fn push_be_u16(&mut self, v: u16);
+    pub fn push_be_u32(&mut self, v: u32);
+    pub fn push_be_u64(&mut self, v: u64);
+}
+```
+
+### Primitive 5 — `QuoteRule`, `FoldRule`, `NumRule`, `CivilTimestamp` (`core/lex.rs`, `core/number.rs`)
+Every field on every rule struct is exercised by `>= 2` shipped formats:
+```rust
+#[derive(Clone, Copy)]
+pub struct QuoteRule {
+    pub delim: u8,                     // b'"' or b'\''
+    pub triple: bool,                  // """...""" or '''...''' (TOML, Hjson)
+    pub doubled_delim_escape: bool,    // "" or '' (CSV, TOML, YAML)
+    pub esc_flags: u16,                // RFC8259 | HEX_X2 | UTF16_U4 | SCALAR_U8 | LINE_CONT | NUL_0
+    pub allow_raw_newlines: bool,      // CSV, TOML triple, YAML, Hjson
+    pub normalize_crlf: bool,          // TOML multiline, YAML, Hjson
+    pub forbid_ctrl_below_0x20: bool,  // JSON, TOML, YAML
+}
+
+#[derive(Clone, Copy)]
+pub struct FoldRule {
+    pub stops: ByteSet,
+    pub trim_trailing_inline_ws: bool,
+    pub backslash_continuation: bool,  // Properties, GitConfig, dotenv
+    pub dedent_cols: u32,              // YAML block/plain, Deb822
+    pub fold_single_nl_to_space: bool, // YAML '>', Deb822, XML attr norm
+    pub xml_entities: bool,            // XML text & attributes
+}
+
+#[derive(Clone, Copy)]
+pub struct NumRule {
+    pub allow_leading_plus: bool,      // JSON5, TOML, YAML
+    pub allow_radix_prefix: bool,      // 0x / 0o / 0b (JSON5, TOML, YAML)
+    pub allow_underscore: bool,        // TOML, JSON5
+    pub allow_edge_dot: bool,          // .5 / 5. (JSON5, YAML)
+    pub allow_non_finite: bool,        // inf / nan (JSON5, TOML, YAML)
+    pub forbid_leading_zero: bool,     // JSON, TOML, Bencode
+}
+
+pub enum ParsedNum { Int(i64), Uint(u64), Float(f64) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CivilTimestamp {
+    pub kind: NodeKind, // Date | Time | LocalDateTime | OffsetDateTime
+    pub year: i16, pub month: u8, pub day: u8,
+    pub hour: u8, pub minute: u8, pub second: u8,
+    pub nanosecond: u32,
+    pub offset_minutes: i16, // i16::MIN = local (no offset)
+}
+
+pub fn scan_quoted<'a, S: ValueSink<'a>>(cur: &mut ScanCursor<'a>, sink: &mut S, rule: &QuoteRule) -> Result<SpanToken>;
+pub fn scan_folded<'a, S: ValueSink<'a>>(cur: &mut ScanCursor<'a>, sink: &mut S, rule: &FoldRule) -> Result<SpanToken>;
+pub fn parse_number(raw: &[u8], offset: usize, rule: &NumRule) -> Result<ParsedNum>;
+pub fn parse_rfc3339(raw: &[u8], offset: usize) -> Result<CivilTimestamp>;
+```
+
+### Primitive 6 — `ValueSink<'a>` & `ValueSource<'a>` (`core/sink.rs`, 16/16 consumers)
+Monomorphized (`#[inline(always)]`, zero vtable) algebraic event protocol driving **4 built-in sinks** (`ValidateSink`, `TapeSink<'a>`, `ColumnarSink` zero-DOM direct Arrow SoA ingestion, and `TranscodeSink<'a, E>`):
+```rust
+pub trait ValueSink<'a> {
+    type MapState;
+    type SeqState;
+    type ElemState;
+
+    fn resolve_bytes<'s>(&'s self, input: &'a [u8], tok: SpanToken) -> &'s [u8];
+
+    fn val_null(&mut self) -> Result<()>;
+    fn val_bool(&mut self, v: bool) -> Result<()>;
+    fn val_i64(&mut self, v: i64, raw: Option<SpanToken>) -> Result<()>;
+    fn val_u64(&mut self, v: u64, raw: Option<SpanToken>) -> Result<()>;
+    fn val_f64(&mut self, v: f64, raw: Option<SpanToken>) -> Result<()>;
+    fn val_str(&mut self, tok: SpanToken) -> Result<()>;
+    fn val_bytes(&mut self, tok: SpanToken) -> Result<()>;
+    fn val_timestamp(&mut self, ts: CivilTimestamp, raw: Option<SpanToken>) -> Result<()>;
+
+    fn begin_map(&mut self, len_hint: Option<usize>) -> Result<Self::MapState>;
+    fn map_key(&mut self, map: &mut Self::MapState, key: SpanToken) -> Result<()>;
+    fn end_map(&mut self, map: Self::MapState) -> Result<()>;
+
+    fn begin_seq(&mut self, len_hint: Option<usize>) -> Result<Self::SeqState>;
+    fn end_seq(&mut self, seq: Self::SeqState) -> Result<()>;
+
+    fn begin_elem(&mut self, name: SpanToken) -> Result<Self::ElemState>;
+    fn elem_attr(&mut self, elem: &mut Self::ElemState, key: SpanToken, val: SpanToken) -> Result<()>;
+    fn elem_leaf(&mut self, kind: NodeKind, body: SpanToken) -> Result<()>; // Text, CData, Comment, PI
+    fn end_elem(&mut self, elem: Self::ElemState) -> Result<()>;
+}
+```
+
+### Primitive 7 — `ScopeKeySet` (`core/key_set.rs`, `>= 9` consumers)
+4-slot 64-bit inline SWAR short-key (`<= 7B`) fingerprint deduplicator spilling lazily into generation-stamped open-addressing hash slots (`ChildSlot` and `hash_key_bytes` remain completely hidden):
+```rust
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DupPolicy { Allow, Reject, Overwrite, PromoteToSeq }
+
+pub enum KeyDisposition { Fresh, Duplicate(u32) }
+
+impl ScopeKeySet {
+    pub fn new() -> Self;
+    pub fn clear(&mut self); // O(1) generation bump across sibling scopes
+    pub fn insert(&mut self, key: &[u8], payload: u32, policy: DupPolicy, offset: usize) -> Result<KeyDisposition>;
+}
+```
+
+### Primitive 8 — `OverlayTree<'a, Tag: Copy + Default>` (`core/overlay.rs`, `>= 4` consumers: `ini`, `gitconfig`, `toml`, `yaml`)
+Policy-free ordered prefix tree resolving out-of-order path arrival into a contiguous DFS `ValueSink` stream. Format-specific rules live strictly in the caller's 1-byte `Tag` type (`TomlTableTag` in `formats/toml/`, `GitSecTag` in `formats/gitconfig.rs`):
+```rust
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct OverlayId(u32);
+
+pub enum PathStep {
+    Created,
+    ExistingMap,
+    ExistingSeqLast(OverlayId),
+    OccupiedScalar,
+}
+
+impl<'a, Tag: Copy + Default> OverlayTree<'a, Tag> {
+    pub fn with_root_map(input: &'a [u8]) -> Self;
+    pub fn root(&self) -> OverlayId;
+    pub fn tag(&self, id: OverlayId) -> Tag;
+    pub fn set_tag(&mut self, id: OverlayId, tag: Tag);
+
+    pub fn step_map(&mut self, parent: OverlayId, key: SpanToken, init: Tag) -> (OverlayId, PathStep);
+    pub fn append_seq_item(&mut self, parent: OverlayId, key: SpanToken, seq_tag: Tag, item_tag: Tag) -> Result<OverlayId>;
+    pub fn bind_key(&mut self, map_id: OverlayId, key: SpanToken, policy: DupPolicy, offset: usize) -> Result<OverlayId>;
+    pub fn children(&self, id: OverlayId) -> &[(SpanToken, OverlayId)];
+
+    // Implements ValueSink<'a>: lets any streaming parser (e.g. inline `{...}`/`[...]`) write directly into `target`
+    pub fn sink_at(&mut self, target: OverlayId) -> OverlayNodeSink<'_, 'a, Tag>;
+    pub fn clone_subtree_bounded(&mut self, src: OverlayId, dst: OverlayId, rem_budget: &mut u32, offset: usize) -> Result<()>;
+    pub fn flush_into<S: ValueSink<'a>>(&self, sink: &mut S) -> Result<()>;
+}
+```
+
+### Primitive 9 — `parse_delimited_{seq,map}` & `split_kv_line` (`core/combinator.rs`, `>= 10` consumers)
+Closure-composable container combinators replacing monolithic `brace_engine.rs` and `line_engine.rs`:
+```rust
+#[derive(Clone, Copy)]
+pub struct DelimSeqRule {
+    pub close: u8,
+    pub sep: u8,
+    pub allow_trailing_sep: bool, // false: JSON; true: JSON5, Hjson, TOML, YAML flow
+    pub newline_as_sep: bool,     // true: Hjson
+    pub trivia: TriviaRule,
+}
+
+#[derive(Clone, Copy)]
+pub struct DelimMapRule {
+    pub close: u8,
+    pub kv_sep: u8,               // b':' (JSON/JSON5/Hjson/YAML) or b'=' (TOML inline table)
+    pub entry_sep: u8,
+    pub allow_trailing_sep: bool, // false: JSON, TOML 1.0 inline; true: JSON5, Hjson, YAML flow
+    pub newline_as_sep: bool,     // true: Hjson
+    pub dup_policy: DupPolicy,
+    pub trivia: TriviaRule,
+}
+
+pub fn parse_delimited_seq<'a, S: ValueSink<'a>, F>(
+    cur: &mut ScanCursor<'a>, sink: &mut S, rule: &DelimSeqRule, parse_elem: F,
+) -> Result<()> where F: FnMut(&mut ScanCursor<'a>, &mut S) -> Result<()>;
+
+pub fn parse_delimited_map<'a, S: ValueSink<'a>, FK, FV>(
+    cur: &mut ScanCursor<'a>, sink: &mut S, keys: &mut ScopeKeySet, rule: &DelimMapRule,
+    parse_key: FK, parse_val: FV,
+) -> Result<()>
+where
+    FK: FnMut(&mut ScanCursor<'a>, &mut S) -> Result<SpanToken>,
+    FV: FnMut(&mut ScanCursor<'a>, &mut S) -> Result<()>;
+```
+
+## 2. Final `policy.toml` Lock on Completion of Proposal 0001
+
+1. **`[[directory_allowlists]]` on `rust/flexser/src/core`**: Freezes the exact 13 files (`mod.rs`, `error.rs`, `tape.rs`, `columnar.rs`, `sink.rs`, `bitmask.rs`, `cursor.rs`, `emit.rs`, `lex.rs`, `number.rs`, `key_set.rs`, `overlay.rs`, `combinator.rs` — zero `*_engine.rs`).
+2. **`[[max_loc]]` `rust-core-modules-concise`**: `max_lines = 450` per `core/` file (`core/` total `<= 2,600` prod SLOC; whole crate cut from `~8,000+` down to `<= 6,800` prod SLOC).
+3. **`[[boundaries]]` `rust-core-zero-format-identity`**: Forbids all 16 format names + `xpath` across `rust/flexser/src/core/**/*.rs`.
