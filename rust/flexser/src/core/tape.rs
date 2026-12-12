@@ -787,22 +787,34 @@ impl<'doc, 'a> Node<'doc, 'a> {
         (self.kind() == NodeKind::Bool).then(|| self.raw().bool_val())
     }
 
-    /// Parses an integer leaf as `i64`.
+    /// Parses an integer leaf as `i64` (supporting decimal and signed `0x`/`0X` hexadecimal).
     #[inline]
     pub fn as_i64(self) -> Option<i64> {
         if self.kind() != NodeKind::Int {
             return None;
         }
-        self.text().parse::<i64>().ok()
+        let s = self.text();
+        if let Ok(v) = s.parse::<i64>() {
+            return Some(v);
+        }
+        parse_signed_hex_i64(s)
     }
 
-    /// Parses an integer leaf as `u64`.
+    /// Parses an integer leaf as `u64` (supporting decimal and `+0x`/`0x` hexadecimal).
     #[inline]
     pub fn as_u64(self) -> Option<u64> {
         if self.kind() != NodeKind::Int {
             return None;
         }
-        self.text().parse::<u64>().ok()
+        let s = self.text();
+        if let Ok(v) = s.parse::<u64>() {
+            return Some(v);
+        }
+        let rest = s.strip_prefix('+').unwrap_or(s);
+        let hex = rest
+            .strip_prefix("0x")
+            .or_else(|| rest.strip_prefix("0X"))?;
+        u64::from_str_radix(hex, 16).ok()
     }
 
     /// Parses a numeric leaf (`Int` or `Float`) as `f64`.
@@ -811,7 +823,14 @@ impl<'doc, 'a> Node<'doc, 'a> {
         if !matches!(self.kind(), NodeKind::Int | NodeKind::Float) {
             return None;
         }
-        self.text().parse::<f64>().ok()
+        let s = self.text();
+        if let Ok(v) = s.parse::<f64>() {
+            return Some(v);
+        }
+        if self.kind() == NodeKind::Int {
+            return parse_hex_f64(s);
+        }
+        None
     }
 
     /// Next sibling node in O(1) via container `val_or_end` subtree skip.
@@ -1121,12 +1140,77 @@ impl ScopedKeyTable {
     }
 }
 
+#[inline]
+fn parse_signed_hex_i64(s: &str) -> Option<i64> {
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let hex = rest
+        .strip_prefix("0x")
+        .or_else(|| rest.strip_prefix("0X"))?;
+    let mag = u64::from_str_radix(hex, 16).ok()?;
+    if neg {
+        if mag == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else if mag <= i64::MAX as u64 {
+            Some(-(mag as i64))
+        } else {
+            None
+        }
+    } else if mag <= i64::MAX as u64 {
+        Some(mag as i64)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn parse_hex_f64(s: &str) -> Option<f64> {
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let hex = rest
+        .strip_prefix("0x")
+        .or_else(|| rest.strip_prefix("0X"))?;
+    if hex.is_empty() {
+        return None;
+    }
+    if let Ok(v) = u128::from_str_radix(hex, 16) {
+        let f = v as f64;
+        return Some(if neg { -f } else { f });
+    }
+    let mut acc = 0.0f64;
+    for b in hex.bytes() {
+        let nib = match b {
+            b'0'..=b'9' => (b - b'0') as f64,
+            b'a'..=b'f' => (b - b'a' + 10) as f64,
+            b'A'..=b'F' => (b - b'A' + 10) as f64,
+            _ => return None,
+        };
+        acc = acc * 16.0 + nib;
+    }
+    Some(if neg { -acc } else { acc })
+}
+
 #[inline(always)]
 pub(crate) fn pack_first8(bytes: &[u8]) -> u64 {
     let n = bytes.len().min(8);
     let mut buf = [0u8; 8];
     buf[..n].copy_from_slice(&bytes[..n]);
     u64::from_le_bytes(buf)
+}
+
+#[inline(always)]
+pub(crate) fn hash_key_bytes(key: &[u8]) -> u64 {
+    mix_key_hash(pack_first8(key), key)
 }
 
 #[inline(always)]
