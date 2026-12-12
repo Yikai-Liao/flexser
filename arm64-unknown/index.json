@@ -33,10 +33,10 @@
       }
     },
     {
-      "id": "json_read/typed_records@serial",
+      "id": "json_read/validate_records@serial",
       "operation": "json_read",
       "axes": {
-        "workload": "typed_records"
+        "workload": "validate_records"
       }
     },
     {
@@ -47,10 +47,10 @@
       }
     },
     {
-      "id": "json_write/typed_utf8_feed@serial",
+      "id": "json_write/dom_utf8_feed@serial",
       "operation": "json_write",
       "axes": {
-        "workload": "typed_utf8_feed"
+        "workload": "dom_utf8_feed"
       }
     },
     {
@@ -61,17 +61,17 @@
       }
     },
     {
-      "id": "multi_dialect/toml_typed@serial",
+      "id": "multi_dialect/toml_dom@serial",
       "operation": "multi_dialect",
       "axes": {
-        "workload": "toml_typed"
+        "workload": "toml_dom"
       }
     },
     {
-      "id": "multi_dialect/yaml_typed@serial",
+      "id": "multi_dialect/yaml_dom@serial",
       "operation": "multi_dialect",
       "axes": {
-        "workload": "yaml_typed"
+        "workload": "yaml_dom"
       }
     },
     {
@@ -82,5 +82,5 @@
       }
     }
   ],
-  "updated_at": "2026-12-12T15:30:05.727Z"
+  "updated_at": "2026-12-12T20:32:01.379Z"
 }
