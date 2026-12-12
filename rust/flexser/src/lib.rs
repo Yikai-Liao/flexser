@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! Unified Safe Rust polyglot multi-format serialization, zero-copy 16-byte DOM tape,
-//! read-only compiled XPath, and Apache Arrow C Data Interface bridge synchronized 1-to-1
-//! with C++20 `flexser`.
+//! Safe Rust multi-format parsing, serialization, zero-copy 16-byte DOM tape,
+//! compiled read-only XPath, and Apache Arrow C Data Interface bridge.
 
 #![warn(missing_docs)]
 

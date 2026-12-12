@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Run unmodified upstream fixtures against the Flexser conformance executable."""
 import argparse
 import datetime

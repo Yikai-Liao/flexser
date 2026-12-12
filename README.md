@@ -1,133 +1,86 @@
-<h1 align="center">Flexser</h1>
+# Flexser
 
-<p align="center">
-  <strong>One compiled multi-format parsing, serialization, and columnar bridge engine.</strong><br>
-  Wide SIMD scanning, zero-staging typed decoding, and zero-dependency Arrow C Data Interface across 15 text, binary, and markup formats.
-</p>
-
-<p align="center">
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/Rust-2024%20(1.89%2B)-orange.svg" alt="Rust 2024">
+  <img src="https://img.shields.io/badge/Core-forbid(unsafe__code)-brightgreen.svg" alt="forbid(unsafe_code)">
   <a href="https://github.com/Yikai-Liao/flexser/actions/workflows/ci.yml"><img src="https://github.com/Yikai-Liao/flexser/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/Yikai-Liao/flexser/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/C%2B%2B-20-orange.svg" alt="C++20">
 </p>
 
-## Why Flexser
+**Flexser** is a Safe Rust multi-format parsing, validation, serialization, XPath query, and Apache Arrow C Data Interface library powered by portable `fearless_simd` kernels (`rust/flexser/`).
 
-Applications that ingest configuration, structured telemetry, markup, and binary payloads usually pull in a stack of unrelated parsers, each with its own allocator, UTF-8 checker, float converter, and error model. Header-only metaprogramming libraries also leak SIMD intrinsics into every translation unit and inflate build times. Flexser replaces that stack with one compiled core engine (`libflexser.a`) driving thin, declarative format bindings.
+All 15 byte-stream formats lower into the same zero-copy 16-byte preorder DOM tape (`Document<'a>`, `TapeNode`) and share zero-heap validation (`validate`), canonical serialization, and zero-`libarrow` SoA columnar interchange (`arrow::StructBatch`, `ArrowSchema`, `ArrowArray`).
 
-The same single-pass grammar layer powers zero-allocation validation (`ValidateSink`), a flat 16-byte preorder DOM tape (`TapeValueSink`), direct C++20 aggregate decoding (`DirectSink<T>`), and L1-streaming dialect-to-dialect transcoding (`TranscodeSink<Emitter>`).
-
-- **One shared core engine.** Google Highway SIMD scans (`NEON_BF16`, `AVX3_SPR`, `RVV`), Shift-Table UTF-8 DFA validation, escape decoding, Clinger/Eisel-Lemire float conversion, and optimistic type-prior struct decoding live once in `core/` so every format benefits.
-- **Zero SIMD header leakage.** Public headers under `<flexser/flexser.hpp>` never include `<hwy/highway.h>`, keeping downstream C++20 translation units fast (`~412 ms` at `-O2`) while compiled vector kernels stay inside `flexser::flexser`.
-- **Single-pass zero-copy lifetimes.** Borrowed `std::string_view` and `std::span<const std::byte>` fields slice directly into caller-pinned input without whole-file pre-scan vetoes or rollbacks; rvalue buffers and unbuffered escapes into view fields fail safely with `ErrorCode::UnbufferedEscapeInView`.
-- **Strict specification compliance.** Verified against `JSONTestSuite`, `toml-test` (TOML 1.0.0), `yaml-test-suite` (YAML 1.2.2), W3C XML 1.0 (5th Ed.) + bounded DTD entity expansion, canonical BEP-0003 Bencode, and Python stdlib/Expat differential oracles.
-- **Zero external parser or `libarrow` dependencies.** Exports and imports ABI-stable Apache Arrow `ArrowSchema` + `ArrowArray` struct batches directly in `O(1)` zero-copy views alongside vectorized AoS scatter/gather.
+- **Memory-safe core with one dependency.** `core/` and all 15 wire-format modules enforce `#[forbid(unsafe_code)]`, and `rust/flexser/Cargo.toml` depends solely on `fearless_simd = "1.3"`. `unsafe` is confined strictly to the ABI-stable Apache Arrow C Data Interface boundary (`src/arrow_ffi.rs` and `src/formats/arrow.rs`).
+- **Zero-copy 16-byte preorder DOM tape.** Each `TapeNode` (`#[repr(C, align(16))]`) packs one key-value pair or container with `O(1)` subtree skip (`val_or_end`) and parent navigation (`parent`), borrowing unescaped keys, strings, attributes, and numeric slices directly from `&'a [u8]` and touching `Document`'s arena only for escaped or normalized text.
+- **16 unified formats + Arrow C ABI.** Parse, validate, and serialize RFC 8259 JSON, ECMA-51 JSON5, Hjson, NDJSON, W3C XML 1.0 Fifth Edition (+ compiled XPath), TOML v1.0.0, YAML 1.2.2 Core Schema, INI, dotenv, Java `.properties`, Git config, DEB822, RFC 4180 CSV, canonical BEP-0003 Bencode, binary MessagePack, and Apache Arrow `+s` struct batches.
 
 ## Quick start
 
-Add Flexser via CMake `FetchContent`:
+Add `flexser` to `Cargo.toml`:
 
-```cmake
-include(FetchContent)
-FetchContent_Declare(
-  flexser
-  GIT_REPOSITORY https://github.com/Yikai-Liao/flexser.git
-  GIT_TAG        main
-  GIT_SHALLOW    TRUE
-)
-FetchContent_MakeAvailable(flexser)
-
-target_link_libraries(my_app PRIVATE flexser::flexser)
+```toml
+[dependencies]
+flexser = { git = "https://github.com/Yikai-Liao/flexser.git" }
 ```
 
-Decode JSON directly into a C++20 aggregate, round-trip through MessagePack, and export zero-copy to the Apache Arrow C Data Interface:
+Parse JSON zero-copy, transcode to binary MessagePack, query XML via compiled XPath, and round-trip a columnar batch over the Apache Arrow C Data Interface:
 
-```cpp
-#include <flexser/flexser.hpp>
+```rust
+use flexser::arrow::{ColumnBuffer, StructBatch, export_to_c, import_scoped_view};
+use flexser::{CompiledXPath, Format};
 
-#include <cstdint>
-#include <string>
-#include <string_view>
-#include <vector>
+fn main() -> flexser::Result<()> {
+    // 1. Zero-copy DOM parse + cross-format MessagePack serialization
+    let doc = flexser::parse(br#"{"host":"gateway","port":8443,"tls":true}"#, Format::Json)?;
+    let root = doc.root().unwrap();
+    assert_eq!(root.get("host").and_then(|n| n.as_str()), Some("gateway"));
 
-struct Endpoint {
-    std::string_view host;
-    std::uint16_t port = 8080;
-    bool tls = true;
-};
+    let mp = flexser::msgpack::write_bytes(&doc);
+    let mp_doc = flexser::msgpack::parse(&mp)?;
+    assert_eq!(mp_doc.root().unwrap().get("port").and_then(|n| n.as_i64()), Some(8443));
 
-int main() {
-    constexpr std::string_view input = R"({"host":"gateway","port":8443,"tls":true})";
-    auto endpoint = flexser::from_json<Endpoint>(input);
-    if (!endpoint) return 1;
+    // 2. Strict W3C XML 1.0 parse + compiled read-only XPath
+    let xml_doc = flexser::xml::parse(br#"<cfg><node id="a">42</node><node id="b">99</node></cfg>"#)?;
+    let xp = CompiledXPath::compile("/cfg/node[@id='b']")?;
+    let hits = xp.evaluate(&xml_doc);
+    assert_eq!(hits[0].node.text(), "99");
 
-    // Cross-dialect serialization & zero-copy binary round-trip
-    const std::string mp = flexser::to_msgpack(*endpoint);
-    auto from_mp = flexser::from_msgpack<Endpoint>(mp);
-    if (!from_mp || from_mp->port != 8443) return 1;
-
-    // Zero-dependency Apache Arrow C Data Interface (ArrowSchema + ArrowArray)
-    std::vector<Endpoint> cluster{*endpoint, *from_mp};
-    flexser::arrow::ScopedArrowSchema schema;
-    flexser::arrow::ScopedArrowArray array;
-    flexser::to_arrow(cluster, schema.get(), array.get());
-    auto view = flexser::arrow::import_view_from_c<Endpoint>(schema.ref(), array.ref());
-    return (view && view->column_span<1>()[0] == 8443) ? 0 : 1;
+    // 3. Zero-dependency Apache Arrow C Data Interface (+s struct batch)
+    let batch = StructBatch::new(vec![
+        ("port", ColumnBuffer::Int64(vec![8080, 8443])),
+        ("host", ColumnBuffer::from_strings(&["edge", "gateway"])?),
+    ])?;
+    let (schema, array) = export_to_c(batch);
+    let view = import_scoped_view(&schema, &array)?;
+    assert_eq!(view.i64_column("port"), Some(&[8080, 8443][..]));
+    assert_eq!(view.utf8_at("host", 1), Some("gateway"));
+    Ok(())
 }
 ```
 
-| Format / API | Engine |
-|---|---|
-| JSON (RFC 8259), JSON5, HJSON | Delimited-Tree Engine (`BraceDialect`, Highway structural index) |
-| TOML v1.0.0, YAML 1.2.2 Core Schema + `<<` | Block & Sectioned-DAG Primitives (`ScopeKeyGuard`, `RawTapeEmitter`) |
-| XML 1.0 + XPath (`PullParser`, `StreamReader`, `xpath::compile`) | Tag/Attribute Markup & XPath Engine (`core::markup`, `core::xpath`) |
-| INI, dotenv, `.properties`, Git config, DEB822 | Line / Section / Stanza Engine (`FlatLineKvDialect`, `SectionKvDialect`, `StanzaKvDialect`) |
-| CSV (RFC 4180) | Tabular Row/Cell Engine (`TabularDialect`, `TabularEmitter`) |
-| MessagePack, Canonical Bencode (BEP-0003) | Binary TLV & Netstring Engine (`BinaryTagDialect`, `DelimitedTlvDialect`) |
-| Apache Arrow (`ArrowSchema` / `ArrowArray`, `RecordBatch<T>`) | SoA Columnar Engine (`core::columnar`) |
+## Supported formats
 
-See the [getting started guide](docs/guide/getting-started.md) for DOM/XPath usage and the complete entry-point reference.
-
-## Performance
-
-Flexser tracks throughput in honest physical units (`GB/s` over input/output bytes) alongside paired time ratios against **`yyjson`** (malloc & pool) for JSON read/write and **`pugixml`** for strict XML/SVG DOM parsing. Pull requests run paired revision comparisons against their base commit, and pushes to `main` publish shuffled A/A-controlled peer-anchor history; see the [benchmark protocol](docs/development/benchmarking.md).
-
-[![Main performance trend](https://raw.githubusercontent.com/Yikai-Liao/flexser/benchmark-data/preview.svg)](docs/development/benchmarking.md)
-
-## When to use something else
-
-- **C++17 or older toolchains:** Flexser requires C++20 (`std::span`, concepts, aggregate reflection) and Google Highway at build time.
-- **Full Apache Arrow compute/IPC/Parquet ecosystem:** Flexser implements only the zero-dependency Arrow C Data Interface (`ArrowSchema` + `ArrowArray`); use `libarrow` or `arrow-rs` for Parquet, Flight, or general compute kernels.
-- **External XML DTD/network entity resolution or XSLT:** Flexser intentionally blocks external entity loading by default and focuses on strict W3C XML 1.0 parsing and compiled XPath queries.
-
-## Status by language
-
-Each language package is versioned and released independently ([`RELEASING.md`](RELEASING.md)) and verified against the same [`conformance/semantics.md`](conformance/semantics.md) contracts and Python oracle runners.
-
-| Capability | C++20 (`cpp/`) | Rust (`rust/flexser/`) |
+| Category | Modules (`flexser::*`) | Standard / Wire Contract |
 |---|---|---|
-| Core SIMD structural engine & 16-byte DOM tape | Implemented | Planned |
-| Zero-staging typed decoding & transcoding sinks | Implemented | Planned |
-| 15 text, markup, and binary formats (JSON/XML/TOML/YAML/MsgPack/Bencode/...) | Implemented | Planned |
-| Zero-dependency Apache Arrow C Data Interface | Implemented | Planned |
+| Brace & record streams | `json`, `json5`, `hjson`, `ndjson` | RFC 8259 JSON, ECMA-51 JSON5, Hjson, newline-delimited JSON |
+| Configuration & stanzas | `ini`, `env`, `properties`, `gitconfig`, `deb822` | Sectioned INI, dotenv, Java `.properties`, Git config, Debian RFC 822 |
+| Context-sensitive documents | `toml`, `yaml`, `xml` | TOML v1.0.0, YAML 1.2.2 Core Schema (`<<`, anchors/aliases), W3C XML 1.0 Fifth Edition + XPath |
+| Tabular & binary | `csv`, `bencode`, `msgpack` | RFC 4180 CSV, canonical BEP-0003 Bencode, binary MessagePack |
+| Columnar FFI | `arrow` | ABI-stable Apache Arrow C Data Interface (`ArrowSchema` + `ArrowArray`) |
 
-See [`ROADMAP.md`](ROADMAP.md) for the planned native Rust implementation milestones.
-
-## Learn more
+## Documentation
 
 | Topic | Document |
 |---|---|
-| Getting started, CMake integration, and examples | [`docs/guide/getting-started.md`](docs/guide/getting-started.md) |
-| Wire-format specs, lifetimes, UTF-8, Arrow ABI, and conformance runners | [`conformance/semantics.md`](conformance/semantics.md) |
-| Core structural engines, shared mechanisms, and invariants | [`docs/design/engine.md`](docs/design/engine.md) |
-| C++20 coding conventions, Highway isolation, and sanitizer checks | [`cpp/AGENTS.md`](cpp/AGENTS.md) |
-| Paired benchmarks, `yyjson`/`pugixml` anchors, and physical units | [`docs/development/benchmarking.md`](docs/development/benchmarking.md) |
-| Documentation ownership index | [`docs/README.md`](docs/README.md) |
-
-## Contributing
-
-Bug reports, conformance cases, and benchmark measurements on other CPUs are welcome, including AI-assisted contributions reviewed and owned by a human contributor. Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) first; commits use Conventional Commits and require DCO sign-off (`git commit -s`).
+| Getting started, Cargo setup, and API tour | [`docs/guide/getting-started.md`](docs/guide/getting-started.md) |
+| Wire-format guarantees, zero-copy lifetimes, and conformance suites | [`conformance/semantics.md`](conformance/semantics.md) |
+| Core engine structure, boundaries, and architectural invariants | [`docs/design/engine.md`](docs/design/engine.md) |
+| 4-Stratum core meta-language specification (`Proposal 0001`) | [`docs/proposals/0001-rust-core-meta-primitives.md`](docs/proposals/0001-rust-core-meta-primitives.md) |
+| Paired revision & `serde_json` / `quick-xml` benchmark protocol | [`docs/development/benchmarking.md`](docs/development/benchmarking.md) |
+| Planned milestones | [`ROADMAP.md`](ROADMAP.md) |
+| Contributing and release workflow | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`RELEASING.md`](RELEASING.md) |
 
 ## License
 
-Flexser is licensed under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE).
