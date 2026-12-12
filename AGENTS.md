@@ -1,64 +1,51 @@
-# Working on Flexser
+# Flexser
 
-Build a small, principled multi-format parsing, serialization, and columnar bridge engine where one deep core engine (`cpp/include/flexser/core/`, `cpp/src/core/`, and planned `rust/flexser/`) powers thin, declarative format bindings (`formats/`). Prefer fewer concepts, states, and independently maintained rules over bespoke per-format code. Code and documentation are in English.
+Build a small, principled Safe Rust multi-format parsing, serialization, and Apache Arrow columnar bridge engine (`rust/flexser/`) where one shared core (`rust/flexser/src/core/`) powers concise, declarative format specifications (`rust/flexser/src/formats/`). Prefer fewer concepts, states, and independently maintained rules over bespoke per-format code. Code and documentation are in English.
 
-## Start with the task
+## Task routing
 
-| Task | Read |
+| Working on | Read first |
 |---|---|
-| Wire-format contracts, lifetimes, UTF-8, or Arrow C Data Interface | [Shared semantics](conformance/semantics.md) |
-| Core structural engines, sinks, or architectural invariants | [Engine reference](docs/design/engine.md) |
-| Extending `core/` meta-language primitives or `Spec` surfaces | [Meta-language proposals](docs/proposals/README.md) |
-| C++20 implementation, Highway SIMD isolation, or sanitizers | [C++ guide](cpp/AGENTS.md) |
-| Adding or modifying a format binding | [Engine reference](docs/design/engine.md#core-structural-engines) and `cpp/include/flexser/formats/` |
-| Paired benchmarks or peer anchor comparisons (`yyjson`, `pugixml`) | [Benchmark protocol](docs/development/benchmarking.md) |
-| Governance rules, Core SLOC scopes, or boundary checks | [`policy.toml`](policy.toml) |
-| Commit, PR validation, or release | [Contributing](CONTRIBUTING.md) or [Releases](RELEASING.md) |
+| Public usage, Cargo setup, or end-to-end examples | [Getting started](docs/guide/getting-started.md) |
+| Format wire rules, UTF-8, DOM tape, zero-copy lifetimes, or Arrow layout | [Format and engine semantics](conformance/semantics.md) |
+| Current `core/` modules, format facades, and architectural invariants | [Engine reference](docs/design/engine.md) |
+| Ratified 4-stratum `core/` purification (`core::prim` -> `core::model` -> `core::wire` -> `formats/*`) | [Proposal 0001](docs/proposals/0001-rust-core-meta-primitives.md) and [Proposal gate](docs/proposals/README.md) |
+| Adding or modifying a format module | [Engine reference](docs/design/engine.md) and `rust/flexser/src/formats/` |
+| Benchmarks, `serde_json` / `quick-xml` anchors, or Core SLOC tracking | [Benchmark protocol](docs/development/benchmarking.md) and `bench/catalog.toml` |
+| Mechanical boundaries, file caps, or SPDX/symlink rules | [`policy.toml`](policy.toml) |
+| Releases or compatibility guarantees | [Releasing](RELEASING.md) |
 
-Read the relevant sections as needed. [The task index](docs/README.md) covers every owner in the repository.
+## Repository layout
 
-## Development loop
+- `rust/flexser/` — Shipped Safe Rust library crate (`flexser`, sole dependency `fearless_simd = "1.3"`) and differential conformance CLI (`flexser_conformance`).
+  - `src/core/` — `#![forbid(unsafe_code)]` zero-copy 16-byte `TapeNode` DOM (`Document<'a>`), SoA `StructBatch` / `RecordBatchView<'a>`, `fearless_simd` scanners, compiled XPath, and shared structural parsers/emitters.
+  - `src/formats/` — 15 `#![forbid(unsafe_code)]` byte-wire format facades (`json`, `json5`, `hjson`, `ndjson`, `ini`, `env`, `properties`, `gitconfig`, `deb822`, `toml`, `yaml`, `csv`, `xml`, `bencode`, `msgpack`) plus `formats/arrow.rs`.
+  - `src/arrow_ffi.rs` — Sole module containing `unsafe` code, implementing ABI-stable Apache Arrow C Data Interface (`ArrowSchema` / `ArrowArray`) export/import with `// SAFETY:` proofs.
+- `conformance/` — Format/lifetime specification (`semantics.md`) and Python differential/upstream oracle runners (`check_against_oracles.py`, `run_conformance.py`).
+- `bench/` — Foundry benchmark catalog (`catalog.toml`), execution plans (`plans/*.toml`), and isolated `#![forbid(unsafe_code)]` Rust worker (`bench/rust/`, `publish = false`) comparing `flexser` against `serde_json` and `quick-xml`.
+- `docs/` — Documentation index, user guide, engine reference, core meta-language proposals, and benchmark protocol.
 
-Use the maintained Foundry CLI from the repository root. Its compact output serves agents first; reports and SVGs provide the human view.
+## Non-negotiable architectural principles
 
-- Check mechanical boundaries and SPDX/symlink rules: `bun run --silent tools check`.
-- Inspect handwritten Core Engine Production SLOC delta: `bun run --silent tools code origin/main --text`.
-- Preview a benchmark plan: `bun run --silent tools plan local`.
-- Compare working tree against a baseline commit: `bun run --silent tools compare commit HEAD --pairs 12 --out target/flexser-commit`.
-- Compare against `yyjson` and `pugixml` anchors: `bun run --silent tools compare peers --blocks 4 --out target/flexser-peers`.
+- **Safe Core & Explicit FFI Containment.** `rust/flexser/src/core/` and all 15 byte-wire modules in `rust/flexser/src/formats/` enforce `#[forbid(unsafe_code)]`, and `fearless_simd` is strictly confined to `rust/flexser/src/core/` (`strict-rust-simd-containment` in `policy.toml`). `unsafe` is permitted solely in `src/arrow_ffi.rs` and `src/formats/arrow.rs` for the Arrow C Data Interface ABI.
+- **Sole Shipped Dependency.** `rust/flexser/Cargo.toml` depends exclusively on `fearless_simd = "1.3"` (`flexser-sole-dependency` in `policy.toml`). External benchmark peers (`serde_json`, `quick-xml`) live strictly inside `bench/rust/Cargo.toml`.
+- **Orthogonal Core Basis & Mandatory 6-Law Proposal Gate.** `core/` must converge onto the ratified 4-stratum hourglass in [`Proposal 0001`](docs/proposals/0001-rust-core-meta-primitives.md): (1) `core::prim` (`pub(super)` domain-blind 64-byte SIMD bitplanes, `ByteSet`/`Lut16`, UTF-8, and scalar arithmetic), (2) `core::model` (`ValueSink<'a>` / `ValueCursor<'c>` narrow waist, co-located `Document` / `RecordBatch` / `Validator` / `TapeSlab`, and universal 15-format Quotient-Tree `xpath`), and (3) `core::wire` (sealed single-definition bidirectional `Wire<'a>` calculus). Never introduce a new `core/` file, public type/trait, or config field/variant without an approved proposal in [`docs/proposals/`](docs/proposals/README.md) proving `>= 2` live shipped format consumers and whole-crate SLOC conservation (`Delta <= 0`).
+- **Proportional Two-Tier Format Complexity.** Regular streaming and binary format modules stay concise single-file specifications (`<= 280` production SLOC in `rust/flexser/src/formats/*.rs`), while irreducible context-sensitive wire grammars (`toml`, `xml`, `yaml`) live honestly in bounded role modules under `rust/flexser/src/formats/<fmt>/` (`<= 380` production SLOC per file) with zero leaked optimization plumbing (`RawSpan`, `OverflowSpan`, `in_arena`, `ChildSlot`, `hash_key_bytes`, or SIMD masks).
+- **Domain Naming & Zero Legacy Code.** Never add `fast` / `Fast` prefixes or suffixes to identifiers, and never leave dead code, parallel shims, or benchmark-shape branches in the tree.
 
-Start performance work with `local`, verify Core Engine SLOC alongside speedups, and keep raw measurements (`target/`, `build/`, `bench/results/`) outside Git.
+## Verification before committing
 
-## Core vs. format design discipline
-
-Judge maintainability by change amplification, cognitive load, and hidden dependencies, not by line or file count alone.
-
-- **Derive format bindings from shared core engines.** Every format builds on shared `core/` primitives (`BraceDialect<Spec>`, `DelimitedTlvDialect<Spec>`, `BinaryTagDialect<Spec>`, `FlatLineKvDialect<Spec>`, `SectionKvDialect<Spec>`, `StanzaKvDialect<Spec>`, `TabularDialect<Spec>`, `core::markup` + `core::xpath`, `core::columnar`, `ScopeKeyGuard`, `RawTapeEmitter`, and `shape_cache.hpp`). Format-specific state machines (TOML 1.0 tables/timestamps, YAML 1.2 block/flow/anchors/merges, XML 1.0 DTDs) stay strictly in `formats/` and execute in a single forward pass with zero whole-file pre-scan veto and zero `out = T{}` rollback.
-- **One authority per rule.** Google Highway SIMD kernels, hex nibble decoding, `\uXXXX`/`\UXXXXXXXX` escapes, Shift-Table UTF-8 DFA validation, SWAR/Clinger/Eisel-Lemire number conversion, quoted-string scanning, `ScopeKeyGuard`, `RawTapeEmitter`, `WireShapeCache`, and public facades each have **one** owner in `core/`. Format files never copy-paste these mechanisms.
-- **Optimize the shared core, never overfit a format or benchmark.** Trace redundant branches, memory traffic, or cursor spills to the `core/` primitive that owns them so optimizing once accelerates every dialect. Strictly forbid bespoke single-format fast paths or hardcoded benchmark-shape branches (such as unrolling specific struct field counts `2/4/5/6` instead of general `2x` pipelining).
-- **Proportional two-tier binding complexity.** Regular streaming and binary adapters stay concise single-file bindings (`<= 260` production SLOC in `cpp/include/flexser/formats/*.hpp`, `<= 280` in `rust/flexser/src/formats/*.rs`), while irreducible context-sensitive wire grammars (`toml`, `xml`, `yaml`) live honestly in `cpp/src/formats/*.cpp` or bounded role modules under `rust/flexser/src/formats/<fmt>/` (`<= 380` production SLOC per file) rather than being smuggled into `core/`.
-- **Clean mechanism naming.** Name `core/` primitives strictly by orthogonal data-plane, model/query, or bidirectional wire mechanism (`ByteSet`, `ValueSink`, `ValueCursor`, `PathStream`, `PathPolicy`, `Wire`), never after a single consumer format, disguised 1-format "meta-engine", or marketing adjective (`parse_fast_*`).
-- **Mandatory meta-language proposal gate.** Never smuggle format-specific wire parsers, single-format query dialects, keyword tables, or single-format state transitions into `core/` (`core::model::xpath` is a universal 15-format Quotient-Tree `Document` query engine over `Element`/`Object`/`Array`), and never leak SIMD/SWAR, `RawSpan`/`in_arena`, hash-slot plumbing, or byte-by-byte payload loops into `formats/`. Extending or adding any `core/` primitive or `policy.toml` boundary requires explicit approval on a proposal under [`docs/proposals/`](docs/proposals/README.md) satisfying all 6 anti-disguise laws (`>= 2` live shipped format consumers, zero vaporware excuses) first.
-
-## Quality boundaries
-
-- Each language implementation follows its own idioms while sharing [`conformance/semantics.md`](conformance/semantics.md) and the `conformance/` Python oracle runners. Language-specific rules live in that directory (currently [`cpp/AGENTS.md`](cpp/AGENTS.md); future Rust rules will live in `rust/AGENTS.md`).
-- Keep zero Highway SIMD leakage outside `cpp/src/core/` (`strict-simd-containment` in `policy.toml`).
-- Every format header under `cpp/include/flexser/formats/` must be wired into `<flexser/flexser.hpp>`, compiled by `ctest`, and covered by round-trip, malformed-input rejection, and rvalue `std::string&&` lifetime guard tests (`ErrorCode::UnbufferedEscapeInView`).
-- Every fact has one owner in [`docs/README.md`](docs/README.md#who-owns-what); edit the owner and link from everywhere else instead of duplicating rules or tables. Track unfinished work in [`ROADMAP.md`](ROADMAP.md).
-
-## Commands
-
-Run checks for the affected boundary from the repository root:
+Run mechanical governance, formatting, strict lints, tests, differential oracles, and paired benchmarks from the repository root:
 
 ```sh
 bun run --silent tools check
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --workspace
+./target/release/flexser-bench-worker
+python3 conformance/check_against_oracles.py target/release/flexser_conformance
 bun run --silent tools code origin/main --text
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DFLEXSER_NATIVE_ARCH=ON -DFLEXSER_BUILD_TESTS=ON -DFLEXSER_BUILD_BENCHMARKS=ON
-cmake --build build -j
-ctest --test-dir build --output-on-failure
-./build/flexser_bench_worker
-python3 conformance/check_against_oracles.py build/cpp/flexser_conformance
 ```
 
-ASan/UBSan and full upstream conformance suites (`JSONTestSuite`, `toml-test`, `yaml-test-suite`, W3C XMLTS) are documented in [`cpp/AGENTS.md`](cpp/AGENTS.md#validation) and [`conformance/semantics.md`](conformance/semantics.md#running-conformance-checks). Use Conventional Commits (64-character title limit) with DCO sign-off (`git commit -s`).
+Use Conventional Commits (`<= 64`-character title, single scope) with DCO sign-off (`git commit -s`).

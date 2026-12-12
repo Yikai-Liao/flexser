@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "flexser-bench"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "flexser-bench-worker"
+path = "src/main.rs"
+
+[dependencies]
+flexser = { path = "../../rust/flexser" }
+quick-xml = { version = "0.37", default-features = false }
+serde = { version = "1", default-features = false, features = ["std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }

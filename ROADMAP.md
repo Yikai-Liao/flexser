@@ -1,21 +1,12 @@
 # Roadmap
 
-This document tracks unfinished work and planned enhancements. Current behavior across C++20 (`cpp/`) and Safe Rust (`rust/flexser/`) belongs in the [user guide](docs/guide/getting-started.md), the [engine reference](docs/design/engine.md), and [shared semantics](conformance/semantics.md).
+This document tracks active architectural milestones for `flexser`. Current behavior belongs in the [user guide](docs/guide/getting-started.md), the [engine reference](docs/design/engine.md), and [format and engine semantics](conformance/semantics.md).
 
-## C++20 core (`cpp/`)
+## Active milestones (`Proposal 0001 v6.1`)
 
-- **Expanded dialect & columnar coverage:** evaluate Arrow dictionary-encoded and nested list/map column views without introducing a `libarrow` dependency.
-- **Core engine simplification:** keep shrinking `cpp/include/flexser/core/` and `cpp/src/core/` Production SLOC while maintaining or improving `yyjson` and `pugixml` anchor ratios on `compare peers`.
-- **Formatter & clang-tidy CI lane:** adopt `.clang-format` and `.clang-tidy` checks cleanly across `cpp/` as existing code aligns with the naming and static-analysis rules in [`cpp/AGENTS.md`](cpp/AGENTS.md).
+Following the removal of the legacy C++20 implementation in favor of a pure Safe Rust codebase, work advances through the ratified 4-stratum architecture in [`docs/proposals/0001-rust-core-meta-primitives.md`](docs/proposals/0001-rust-core-meta-primitives.md):
 
-## Safe Rust core (`rust/flexser/`)
-
-With 17/17 `Format` parity, the 16-byte zero-copy `TapeNode` / `Document<'a>` tape, read-only compiled XPath 1.0, `ArrowSchema` / `ArrowArray` C Data Interface FFI, and `flexser_conformance` differential modes in place:
-
-1. **Zero-intermediate-tree typed decoding (`DirectSink`):** add zero-copy `'de` typed struct/collection decoding and streaming dialect-to-dialect transcoding without materializing a DOM tape.
-2. **Cross-language benchmark worker (`bench/rust/`):** add a native Rust benchmark worker alongside `bench/cpp/` for direct paired C++20 vs. Safe Rust throughput tracking.
-
-## Not planned
-
-- **Runtime dependencies on external C parsers or `libarrow`:** Flexser stays self-contained above Google Highway (C++) or portable SIMD (Rust).
-- **Per-format bespoke fast paths:** optimizations belong in shared `core/` primitives so every format benefits.
+1. **Stratum 1 — `core::prim` (`pub(super)` domain-blind hardware & scalar algebra):** Consolidate `bit64`, `scan` (`ByteSet`, `Lut16`, `BytePlan4` behind `OnceLock<PrimOps>` leaf-kernel `fearless_simd` dispatch), `utf8` (`Utf8Stream`), `num`, and `pack`, removing format-coupled helpers from `simd_scan.rs`.
+2. **Stratum 2 — `core::model` (17-kind narrow waist & co-located targets):** Land `dyn`-compatible `ValueSink<'a>` and `ValueCursor<'c>` co-locating `Document<'a>`, 64-row L1 mini-batch `RecordBatch`, zero-heap `Validator`, and `'static` `TapeSlab` record-stream transcoding.
+3. **Universal 15-format Quotient-Tree `core::model::xpath`:** Generalize compiled XPath from XML-only `Element` nodes to all 15 DOM formats (`Element` / `Object` / `Array`) via the transparent named-array carrier quotient (`is_carrier`) while preserving 100% W3C XML 1.0 XPath compatibility.
+4. **Stratum 3 & 4 — Sealed `core::wire::Wire<'a>` & retirement of monolithic `*_engine.rs`:** Migrate all 15 byte-wire formats to single-definition `formats/*` specifications (`<= 280` SLOC for regular/binary formats; allowlisted `<= 380`-SLOC role modules for `toml`, `xml`, `yaml`), retiring all seven legacy `core/*_engine.rs` files and reducing `core/` below `2,600` production SLOC.

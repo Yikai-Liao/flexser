@@ -5,71 +5,56 @@ schema = 1
 spdx = "MIT"
 include = [
   "policy.toml",
-  "bench/cpp/worker.cpp",
+  "Cargo.toml",
+  "rust/flexser/Cargo.toml",
+  "bench/rust/Cargo.toml",
+  "bench/rust/src/**/*.rs",
   "bench/catalog.toml",
   "bench/plans/*.toml",
-  "conformance/formal/*.py",
+  "conformance/*.py",
   "rust/flexser/src/**/*.rs",
   "rust/flexser/tests/**/*.rs",
   ".github/workflows/*.yml",
 ]
+exclude = ["bench/rust/src/benchkit_sdk.rs"]
 
 [symlinks]
 "CLAUDE.md" = "AGENTS.md"
-"cpp/CLAUDE.md" = "AGENTS.md"
-"rust/CLAUDE.md" = "AGENTS.md"
+
+[lint_suppression]
+enabled = true
+exclude = ["bench/rust/src/benchkit_sdk.rs"]
 
 [pins]
 bun_package_manager = true
 
 [code]
-core = [
-  "cpp/include/flexser/core/**/*.hpp",
-  "cpp/src/core/**/*.cpp",
-  "cpp/src/core/**/*.hpp",
-]
+core = ["rust/flexser/src/core/**/*.rs"]
+exclude = ["rust/flexser/src/bin/**", "rust/flexser/tests/**", "bench/**"]
 
 [code.subsystems]
-headers = ["cpp/include/flexser/core/**/*.hpp"]
-runtime_simd = [
-  "cpp/src/core/core_runtime.cpp",
-  "cpp/src/core/brace_runtime.cpp",
-  "cpp/src/core/block_runtime.cpp",
-  "cpp/src/core/line_runtime.cpp",
-  "cpp/src/core/simd_hwy_internal.hpp",
+tape_and_columnar = [
+  "rust/flexser/src/core/mod.rs",
+  "rust/flexser/src/core/error.rs",
+  "rust/flexser/src/core/escape.rs",
+  "rust/flexser/src/core/tape.rs",
+  "rust/flexser/src/core/columnar.rs",
 ]
-xpath_and_markup = [
-  "cpp/src/core/markup/**/*.cpp",
-  "cpp/src/core/markup/**/*.hpp",
-  "cpp/src/core/markup_runtime.cpp",
-  "cpp/src/core/xpath.cpp",
-]
-
-[code.languages.cpp]
-core = [
-  "cpp/include/flexser/core/**/*.hpp",
-  "cpp/src/core/**/*.cpp",
-  "cpp/src/core/**/*.hpp",
-]
-
-[code.languages.cpp.subsystems]
-headers = ["cpp/include/flexser/core/**/*.hpp"]
-runtime_simd = [
-  "cpp/src/core/core_runtime.cpp",
-  "cpp/src/core/brace_runtime.cpp",
-  "cpp/src/core/block_runtime.cpp",
-  "cpp/src/core/line_runtime.cpp",
-  "cpp/src/core/simd_hwy_internal.hpp",
-]
-xpath_and_markup = [
-  "cpp/src/core/markup/**/*.cpp",
-  "cpp/src/core/markup/**/*.hpp",
-  "cpp/src/core/markup_runtime.cpp",
-  "cpp/src/core/xpath.cpp",
+simd_and_engines = [
+  "rust/flexser/src/core/simd_scan.rs",
+  "rust/flexser/src/core/brace_engine.rs",
+  "rust/flexser/src/core/line_engine.rs",
+  "rust/flexser/src/core/markup_engine.rs",
+  "rust/flexser/src/core/tabular_engine.rs",
+  "rust/flexser/src/core/tlv_engine.rs",
+  "rust/flexser/src/core/toml_engine.rs",
+  "rust/flexser/src/core/xpath.rs",
+  "rust/flexser/src/core/yaml_engine.rs",
 ]
 
 [code.languages.rust]
 core = ["rust/flexser/src/core/**/*.rs"]
+exclude = ["rust/flexser/src/bin/**", "rust/flexser/tests/**"]
 
 [code.languages.rust.subsystems]
 tape_and_columnar = [
@@ -92,16 +77,53 @@ simd_and_engines = [
 ]
 
 [[boundaries]]
-name = "strict-simd-containment"
-files = ["cpp/include/**/*.hpp", "cpp/src/formats/**/*.cpp"]
-forbid_imports = ["^hwy/", "simd_hwy_internal"]
-reason = "Zero Google Highway SIMD header leakage outside cpp/src/core/."
+name = "zero-unsafe-core-and-wire-formats"
+files = [
+  "rust/flexser/src/core/**/*.rs",
+  "rust/flexser/src/formats/bencode.rs",
+  "rust/flexser/src/formats/csv.rs",
+  "rust/flexser/src/formats/deb822.rs",
+  "rust/flexser/src/formats/env.rs",
+  "rust/flexser/src/formats/gitconfig.rs",
+  "rust/flexser/src/formats/hjson.rs",
+  "rust/flexser/src/formats/ini.rs",
+  "rust/flexser/src/formats/json.rs",
+  "rust/flexser/src/formats/json5.rs",
+  "rust/flexser/src/formats/msgpack.rs",
+  "rust/flexser/src/formats/ndjson.rs",
+  "rust/flexser/src/formats/properties.rs",
+  "rust/flexser/src/formats/toml.rs",
+  "rust/flexser/src/formats/toml/*.rs",
+  "rust/flexser/src/formats/xml.rs",
+  "rust/flexser/src/formats/xml/*.rs",
+  "rust/flexser/src/formats/yaml.rs",
+  "rust/flexser/src/formats/yaml/*.rs",
+]
+forbid_patterns = [
+  "unsafe\\s*\\{",
+  "unsafe\\s+fn",
+  "unsafe\\s+impl",
+  "unsafe\\s+trait",
+  "unsafe\\s+extern",
+  "#!?\\[(allow|expect)\\(unsafe_code",
+]
+reason = "Keep core/ and all 15 byte-wire format modules 100% Safe Rust (#[forbid(unsafe_code)]); unsafe is isolated solely to Apache Arrow C Data Interface FFI (arrow_ffi.rs / formats/arrow.rs)."
 
 [[boundaries]]
 name = "strict-rust-simd-containment"
-files = ["rust/flexser/src/formats/**/*.rs", "rust/flexser/src/lib.rs", "rust/flexser/src/arrow_ffi.rs"]
+files = [
+  "rust/flexser/src/formats/**/*.rs",
+  "rust/flexser/src/lib.rs",
+  "rust/flexser/src/arrow_ffi.rs",
+]
 forbid_patterns = ["fearless_simd", "core::arch", "std::arch"]
 reason = "Zero SIMD or arch intrinsic leakage outside rust/flexser/src/core/."
+
+[[boundaries]]
+name = "flexser-sole-dependency"
+files = ["rust/flexser/Cargo.toml"]
+forbid_patterns = ["serde", "quick-xml", "yyjson", "toml\\s*=", "libc", "cc\\s*="]
+reason = "The shipped flexser crate must retain fearless_simd as its sole external dependency; peer benchmark dependencies belong exclusively in bench/rust/Cargo.toml."
 
 [[boundaries]]
 name = "rust-formats-zero-perf-plumbing"
@@ -126,56 +148,15 @@ forbid_patterns = [
 reason = "Rust format modules must define single-source bidirectional grammars over core::wire and core::model without touching core::prim bitmasks/SIMD plans or target storage internals."
 
 [[boundaries]]
-name = "format-header-purity"
-files = ["cpp/include/flexser/formats/*.hpp"]
-forbid_patterns = ["kIsStructScope", "RuntimeStructShape", "try_open_struct_reg", "parse_fast_"]
-reason = "Format headers must stay thin declarative dialect bindings over shared core/ engines without bespoke struct-scope fast paths."
-
-[[boundaries]]
 name = "portable-build-paths"
 files = [
-  "CMakeLists.txt",
-  "cpp/CMakeLists.txt",
-  "cpp/include/**/*.hpp",
-  "cpp/src/**/*.cpp",
-  "bench/cpp/*.cpp",
-  "bench/cpp/*.hpp",
-  "cpp/tests/**/*.cpp",
-  "conformance/cpp/**/*.cpp",
   "conformance/*.py",
-  "conformance/formal/*.py",
   "rust/**/*.rs",
+  "bench/rust/**/*.rs",
+  ".github/**/*.yml",
 ]
 forbid_patterns = ["/opt/homebrew", "/Users/", "/home/"]
-reason = "Use CMake config packages, PkgConfig, or FetchContent without machine-local paths."
-
-[[directory_allowlists]]
-name = "formats-cpp-allowlist"
-dir = "cpp/src/formats"
-extensions = [".cpp", ".hpp", ".h", ".c"]
-allow_files = ["toml.cpp", "xml.cpp", "yaml.cpp"]
-reason = "Only non-streaming specifications (TOML, XML, YAML) may carry out-of-line cpp/src/formats/*.cpp units."
-
-[[max_loc]]
-name = "streaming-format-headers-concise"
-files = [
-  "cpp/include/flexser/formats/arrow.hpp",
-  "cpp/include/flexser/formats/bencode.hpp",
-  "cpp/include/flexser/formats/csv.hpp",
-  "cpp/include/flexser/formats/deb822.hpp",
-  "cpp/include/flexser/formats/env.hpp",
-  "cpp/include/flexser/formats/gitconfig.hpp",
-  "cpp/include/flexser/formats/hjson.hpp",
-  "cpp/include/flexser/formats/ini.hpp",
-  "cpp/include/flexser/formats/json.hpp",
-  "cpp/include/flexser/formats/json5.hpp",
-  "cpp/include/flexser/formats/msgpack.hpp",
-  "cpp/include/flexser/formats/ndjson.hpp",
-  "cpp/include/flexser/formats/properties.hpp",
-  "cpp/include/flexser/formats/xml.hpp",
-]
-max_lines = 260
-reason = "Streaming format bindings must stay thin declarative specifications (~25-250 production SLOC); push shared mechanics into core/."
+reason = "Source code, conformance scripts, and CI workflows must remain host-path agnostic."
 
 [[directory_allowlists]]
 name = "formats-rust-toml-allowlist"
@@ -217,7 +198,7 @@ files = [
   "rust/flexser/src/formats/properties.rs",
 ]
 max_lines = 280
-reason = "Regular streaming and binary format adapters (read + write) stay concise (<= 280 production SLOC) over 4-axis core primitives."
+reason = "Regular streaming and binary format adapters (read + write) stay concise (<= 280 production SLOC) over core primitives."
 
 [[max_loc]]
 name = "rust-context-sensitive-format-modules"
@@ -230,10 +211,4 @@ files = [
   "rust/flexser/src/formats/yaml/*.rs",
 ]
 max_lines = 380
-reason = "Context-sensitive and query-bearing formats (TOML, XML+XPath, YAML) live honestly in formats/ as bounded <= 380-SLOC role modules instead of smuggling parsers into core/."
-
-[[max_loc]]
-name = "core-public-headers-bounded"
-files = ["cpp/include/flexser/core/*.hpp"]
-max_lines = 1360
-reason = "Prevent dumping monolithic format runtimes into public C++20 headers; keep out-of-line mechanics in cpp/src/core/."
+reason = "Context-sensitive formats (TOML, XML, YAML) live honestly in formats/ as bounded <= 380-SLOC role modules instead of smuggling parsers into core/."

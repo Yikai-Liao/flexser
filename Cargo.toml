@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 [workspace]
-members = ["rust/flexser"]
+members = ["rust/flexser", "bench/rust"]
 resolver = "3"
 
 [workspace.package]
@@ -17,3 +17,8 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

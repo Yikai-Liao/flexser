@@ -6,14 +6,14 @@ id = "flexser"
 title = "Flexser"
 repo = "Yikai-Liao/flexser"
 primary = "flexser"
-language = "cpp"
-library_paths = ["cpp/include", "cpp/src"]
+language = "rust"
+library_paths = ["rust/flexser/src"]
 
 [build]
-type = "cmake"
-worker_relpath = "flexser_bench_worker"
-cmake_target = "flexser_bench_worker"
-cmake_flags = ["-DFLEXSER_NATIVE_ARCH=ON", "-DFLEXSER_BUILD_TESTS=OFF", "-DFLEXSER_BUILD_BENCHMARKS=ON"]
+type = "cargo"
+worker_relpath = "release/flexser-bench-worker"
+cargo_package = "flexser-bench"
+cargo_bin = "flexser-bench-worker"
 
 [[axes]]
 id = "workload"
@@ -23,50 +23,44 @@ label = "Workload"
 id = "flexser"
 label = "Flexser"
 role = "primary"
-language = "cpp"
+language = "rust"
 
 [[implementations]]
-id = "yyjson"
-label = "yyjson (malloc)"
+id = "serde-json"
+label = "serde_json"
 role = "reference"
-language = "cpp"
+language = "rust"
 
 [[implementations]]
-id = "yyjson-pool"
-label = "yyjson (pool)"
-role = "peer"
-language = "cpp"
-
-[[implementations]]
-id = "pugixml"
-label = "pugixml"
+id = "quick-xml"
+label = "quick-xml"
 role = "reference"
-language = "cpp"
+language = "rust"
 
 [[operations]]
 id = "json_read"
-label = "JSON Parse (DOM & Zero-Staging Typed)"
-reference = "yyjson"
+label = "JSON Parse & Zero-Heap Validate"
+reference = "serde-json"
 unit = "bytes"
 primary_display = "throughput"
 
 [[operations]]
 id = "json_write"
-label = "JSON Serialize (DOM & Typed)"
-reference = "yyjson"
+label = "JSON DOM Serialize"
+reference = "serde-json"
 unit = "bytes"
 primary_display = "throughput"
 
 [[operations]]
 id = "xml_markup"
 label = "Strict XML / SVG DOM Parse"
-reference = "pugixml"
+reference = "quick-xml"
 unit = "bytes"
 primary_display = "throughput"
 
 [[operations]]
 id = "multi_dialect"
 label = "TOML, YAML, MsgPack & Arrow Columnar"
-reference = "yyjson"
+reference = "serde-json"
 unit = "bytes"
 primary_display = "throughput"

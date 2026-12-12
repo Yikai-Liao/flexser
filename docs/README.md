@@ -6,28 +6,28 @@ Every fact has one owner. Other pages link to it and never restate its numbers o
 
 | Task | Read |
 |---|---|
-| Use the library in C++20 | [Getting started](guide/getting-started.md) |
-| Check wire-format, lifetime, UTF-8, or Arrow guarantees | [Shared semantics](../conformance/semantics.md) |
-| Understand or modify the core engine or a format binding | [Engine reference](design/engine.md) |
-| Propose a new or extended `core/` meta-language primitive | [Meta-language proposals](proposals/README.md) |
-| Follow C++20 compiler, SIMD containment, and sanitizer rules | [C++ implementation guide](../cpp/AGENTS.md) |
-| Measure changes or compare against `yyjson` / `pugixml` | [Benchmark protocol](development/benchmarking.md) |
+| Use `flexser` in a Rust project | [Getting started](guide/getting-started.md) |
+| Check wire-format, zero-copy lifetime, UTF-8, or Arrow guarantees | [Format and engine semantics](../conformance/semantics.md) |
+| Understand current `core/` modules, format facades, and invariants | [Engine reference](design/engine.md) |
+| Review the ratified 4-stratum core meta-language (`Proposal 0001`) or propose an extension | [Meta-language proposals](proposals/README.md) · [Proposal 0001](proposals/0001-rust-core-meta-primitives.md) |
+| Follow Safe Rust, `fearless_simd` containment, and Arrow FFI rules | [`AGENTS.md`](../AGENTS.md) |
+| Measure paired commit changes or compare against `serde_json` / `quick-xml` | [Benchmark protocol](development/benchmarking.md) |
 | Contribute, run validation, or prepare a commit | [Contributing](../CONTRIBUTING.md) |
-| Plan future work (including the Rust implementation) | [Roadmap](../ROADMAP.md) |
-| Cut a language package release | [Versions and releases](../RELEASING.md) |
+| Check active milestones | [Roadmap](../ROADMAP.md) |
+| Cut a crate release | [Releasing](../RELEASING.md) |
 
 ## Who owns what
 
 | Fact | Owner | Update it when |
 |---|---|---|
-| Wire-format specs, UTF-8, DOM tape, zero-copy lifetime rules, and conformance runner commands | [Shared semantics](../conformance/semantics.md) | A public format, error, lifetime, or conformance contract changes |
-| Core structural engines, cross-engine mechanisms, `core/` vs `formats/` boundaries, and architectural invariants | [Engine reference](design/engine.md) | A core engine boundary, shared primitive, or invariant changes |
-| Mandatory proposal gate and admission criteria for `core/` meta-language extensions | [Meta-language proposals](proposals/README.md) | Adding or extending any `core/` primitive or `Spec` surface |
-| C++20 usage examples, CMake FetchContent integration, and format entry points | [Getting started](guide/getting-started.md) | A public C++20 API or CMake target changes |
-| C++20 coding conventions, Highway SIMD isolation, and sanitizer verification | [C++ guide](../cpp/AGENTS.md) | A C++20 toolchain, style, or safety rule changes |
-| Paired commit benchmarks, peer anchors (`yyjson`, `pugixml`), units, and worker contract | [Benchmark protocol](development/benchmarking.md) | A benchmark command, workload, unit, or anchor changes |
+| Wire-format specs, UTF-8, DOM tape, zero-copy lifetime rules, and conformance runner commands | [Format and engine semantics](../conformance/semantics.md) | A public format, error, lifetime, or conformance contract changes |
+| Live `core/` modules, `core/` vs `formats/` boundaries, and architectural invariants | [Engine reference](design/engine.md) | A core boundary, shared mechanism, or module layout changes |
+| Mandatory proposal gate and 6-law admission criteria for `core/` primitives | [Meta-language proposals](proposals/README.md) | Adding or extending any `core/` primitive or `Spec` surface |
+| Rust usage examples, Cargo setup, and format entry points | [Getting started](guide/getting-started.md) | A public Rust API or format facade changes |
+| Repository workflow, Safe Rust boundaries, and verification commands | [`AGENTS.md`](../AGENTS.md) | A toolchain, safety, or contributor rule changes |
+| Paired commit benchmarks, peer anchors (`serde_json`, `quick-xml`), units, and worker contract | [Benchmark protocol](development/benchmarking.md) | A benchmark command, workload, unit, or anchor changes |
 | Mechanical governance rules, Core Engine SLOC scopes, and boundary checks | [`policy.toml`](../policy.toml) | A directory layout, SLOC scope, or boundary rule changes |
-| Unfinished work and planned language implementations | [Roadmap](../ROADMAP.md) | Work starts, lands, or is retired |
-| Versioning, compatibility rules, and release tags | [Versions and releases](../RELEASING.md) | A release process or compatibility policy changes |
+| Active architectural milestones | [Roadmap](../ROADMAP.md) | Work starts, lands, or is retired |
+| Versioning, compatibility rules, and release tags | [Releasing](../RELEASING.md) | A release process or compatibility policy changes |
 | PR validation, Conventional Commits, and DCO sign-off | [Contributing](../CONTRIBUTING.md) | Contributor workflow or acceptance criteria change |
 | Automated PR review criteria | [Review rubric](../.agentic-review.md) | A review bar changes |

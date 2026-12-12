@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Declarative Apache Arrow C Data Interface (`ArrowSchema` + `ArrowArray`) zero-copy facade,
-//! synchronized 1-to-1 with C++ `flexser/formats/arrow.hpp`.
+//! Declarative Apache Arrow C Data Interface (`ArrowSchema` + `ArrowArray`) zero-copy facade.
 
 pub use crate::arrow_ffi::{ArrowArray, ArrowSchema, ScopedArrowArray, ScopedArrowSchema};
 use crate::arrow_ffi::{export_batch_to_c, import_batch_view_from_c};

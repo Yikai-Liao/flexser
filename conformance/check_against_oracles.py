@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Deterministic differential checks against the Python standard library."""
 import argparse
 import json

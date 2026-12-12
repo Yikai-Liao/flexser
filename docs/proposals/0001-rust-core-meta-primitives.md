@@ -1,6 +1,6 @@
 # Proposal 0001: 4-Stratum Hourglass Basis, Universal Quotient-Tree XPath & Single-Definition `Wire` (`rust/flexser`)
 
-- **Status:** `Proposed` (v6.1 — synthesized from 4 blind clean-room proposals and converged across a 5-agent independent architecture, `rustc` borrow-checker, SIMD cycle-budget, formal XPath, and 16-format red-team review panel: `5/5` approved, `0` P0 vetoes)
+- **Status:** `Accepted` (v6.1 — synthesized from 4 blind clean-room proposals and converged across a 5-agent independent architecture, `rustc` borrow-checker, SIMD cycle-budget, formal XPath, and 16-format red-team review panel: `5/5` approved, `0` P0 vetoes; legacy C++20 `cpp/` retired in PR #14 so `flexser` is a single-language Safe Rust repository)
 - **Target Scope:** `rust/flexser/src/` (`core::prim` -> `core::model` -> `core::wire` -> `formats/*` + `arrow_ffi.rs`, `<= 2,600` `core/` production SLOC, zero `*_engine.rs`, zero single-format disguises)
 
 ## 1. Stratified Topology & Two-Sentence Contracts

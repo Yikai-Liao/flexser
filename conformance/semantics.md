@@ -1,82 +1,72 @@
 # Format and engine semantics
 
-This document defines the wire-format, DOM tape, UTF-8, ownership, lifetime, and columnar contracts shared by Flexser implementations. Conformance harnesses under `conformance/` verify every implementation against the same upstream suites and differential oracles.
+This document defines the wire-format, DOM tape, UTF-8, ownership, zero-copy lifetime, and Apache Arrow columnar contracts of `flexser` (`rust/flexser/`). Conformance harnesses under `conformance/` and integration suites under `rust/flexser/tests/` verify the crate against upstream suites and independent differential oracles.
 
 ## Ownership, tape layout, and zero-copy lifetimes
 
-### Flat preorder DOM tape
+### Flat 16-byte preorder DOM tape
 
-`Document` owns a heap-pinned `DocumentStorage` containing a flat preorder array of 16-byte `TapeNode` records and an auxiliary `StringArena` for decoded strings and unescaped text. Moving a `Document` transfers ownership of `DocumentStorage` and preserves all existing `Node` and range handles; destroying or overwriting a `Document` invalidates every handle derived from it.
+`Document<'a>` stores a flat preorder `Vec<TapeNode>` of 16-byte records (`#[repr(C, align(16))] { key_or_len: u32, meta: u32, val_or_end: u32, parent: u32 }`), an auxiliary overflow `Vec<OverflowSpan>`, and a contiguous `arena: Vec<u8>` used strictly for escaped or normalized text:
 
-### Borrowed vs. owned inputs
+- Unescaped keys, strings, XML attributes, and numeric/temporal tokens borrow slices directly from the caller's `&'a [u8]` input buffer without copying into `arena`.
+- Containers (`Object`, `Array`, `Element`) record their preorder subtree end index in `val_or_end` (enabling `O(1)` sibling skip) and their enclosing container index in `parent`.
+- Calling `parse_into(&mut doc, raw, ...)` clears logical lengths while retaining allocated capacities in `doc` for zero-allocation steady-state reuse.
+- Calling `doc.into_owned()` promotes all borrowed spans into `arena` and returns an owned `Document<'static>` independent of the original `&'a [u8]` slice.
 
-- Callers passing a borrowed buffer (`std::string_view`, `std::span<const std::byte>`) must keep that backing memory alive and unmodified while any `Document`, `Node`, or decoded view (`std::string_view`, `std::span<const std::byte>`) references it.
-- Passing an rvalue `std::string&&` to DOM parsers transfers buffer ownership into `DocumentStorage`.
-- Direct aggregate/container decoding (`DirectSink<T>`) borrows unescaped slices directly from the input buffer. When decoding into view fields (`std::string_view`, `std::span<const std::byte>`) from an rvalue buffer (`forbid_views = true`) or encountering an escaped string that cannot be represented as a zero-copy slice of the input, decoding must fail deterministically with `ErrorCode::UnbufferedEscapeInView` rather than returning dangling pointers.
+### Rust borrow-checker lifetime guarantees
 
-### Polymorphic sink contracts
-
-Every streaming dialect shares a deterministic single-pass grammar parameterized over `ScopedValueSink`:
-
-- **`ValidateSink`**: zero-allocation syntax, UTF-8, and structural validation.
-- **`TapeValueSink`**: emits the flat 16-byte preorder `Document` tape.
-- **`DirectSink<T>`**: zero-intermediate-tree single-pass typed decoding without whole-file pre-scan veto or `out = T{}` rollback.
-- **`TranscodeSink<Emitter>`**: L1-streaming dialect-to-dialect transcoding without materializing a DOM.
+- Because `Document<'a>` and `Node<'doc, 'a>` carry the input lifetime `'a` directly in Safe Rust (`#[forbid(unsafe_code)]` across `core/` and all 15 wire-format modules), dangling views over dropped temporary buffers are rejected statically at compile time.
+- Validation entry points (`flexser::validate` and `<format>::validate`) check wire syntax, structural limits, duplicate-key rules, and UTF-8 validity without materializing a returned `Document`.
 
 ## UTF-8 and numeric contracts
 
-- All text formats enforce strict RFC 3629 UTF-8 validity through a shift-table DFA: overlong encodings, lone surrogates (`U+D800`–`U+DFFF`), code points above `U+10FFFF`, and truncated multi-byte sequences are rejected.
-- Floating-point parsing uses exact decimal-to-binary conversion (Clinger / Eisel–Lemire with exact fallback) and rejects malformed exponents, leading zeros where forbidden by the format, or trailing garbage.
-- Integer parsing detects signed and unsigned overflow deterministically and never invokes signed-overflow UB.
+- All text formats enforce strict RFC 3629 UTF-8 validity: overlong encodings, lone UTF-16 surrogates (`U+D800`–`U+DFFF`), code points above `U+10FFFF`, and truncated multi-byte sequences are rejected with deterministic byte offsets (`ErrorCode::InvalidUtf8`).
+- Numeric scanners reject malformed exponents, format-forbidden leading zeros, signed/unsigned integer overflow (`ErrorCode::NumberOverflow`), and trailing garbage.
 
 ## Wire-format contracts
 
-### JSON (RFC 8259), JSON5, and HJSON
+### JSON (RFC 8259), JSON5, Hjson, and NDJSON
 
-- **JSON**: strict RFC 8259 compliance — rejects trailing commas, comments, single-quoted strings, unescaped control characters (`0x00`–`0x1F`), invalid surrogate pairs, leading zeros on integers, and trailing non-whitespace bytes.
-- **JSON5** and **HJSON**: share the delimited-tree engine with declarative dialect flags for comments, trailing commas, unquoted keys, and multiline/quoteless strings where specified.
+- **JSON**: strict RFC 8259 compliance — rejects trailing commas, comments, single-quoted strings, unescaped control characters (`0x00`–`0x1F`), invalid UTF-16 surrogate pairs in `\uXXXX` escapes, leading zeros on integers, and trailing non-whitespace bytes.
+- **JSON5** (ECMA-51) and **Hjson**: support line/block comments, trailing commas, single-quoted strings, unquoted identifier keys, hexadecimal integers (`JSON5`), and multiline/quoteless strings (`Hjson`) per their specifications.
+- **NDJSON**: parses newline-delimited RFC 8259 JSON records into a root `NodeKind::Array` document.
 
-### Strict XML 1.0 + XPath
+### Strict XML 1.0 + compiled XPath
 
-- Enforces W3C XML 1.0 Fifth Edition well-formedness by default, including strict tag nesting, duplicate-attribute rejection, XML name/character ranges, CDATA, comments, processing instructions, and internal DTD entity declarations.
-- **Safety bounds**: entity expansion is strictly bounded against billion-laughs amplification, and external entities are never fetched or loaded over the network or filesystem.
-- **Incremental parsing & XPath**: `PullParser` and `StreamReader` preserve equivalent event semantics across arbitrary input chunk boundaries; compiled XPath queries operate read-only over `Document` without mutating the arena.
+- Enforces W3C XML 1.0 Fifth Edition well-formedness, including strict tag balance, duplicate-attribute rejection, XML Name/Char production checks, `CDATA`, comments, processing instructions, character references (`&#...;`, `&#x...;`), and internal `<!ENTITY>` declarations.
+- **Safety bounds**: internal entity expansion is depth- and byte-bounded against billion-laughs amplification (`ErrorCode::EntityExpansionLimit`), and external entities (`SYSTEM` / `PUBLIC`) are never fetched over the network or filesystem.
+- **Compiled XPath**: `CompiledXPath` compiles read-only path expressions (`/`, `//`, `.`, `..`, `ancestor::`, `following-sibling::`, positional `[k]`, attribute `@attr`, text/child predicates, and `count(...)`) and evaluates them over `Document<'a>` without mutating the tape.
 
 ### TOML v1.0.0
 
-- Full TOML v1.0.0 compliance: bare/quoted/dotted keys, standard tables, array-of-tables (`[[...]]`), inline tables, multiline basic and literal strings, underscores in numbers, `inf`/`nan`, and all four RFC 3339 temporal kinds (`OffsetDateTime`, `LocalDateTime`, `Date`, `Time`).
-- Rejects duplicate keys, redefining closed tables, mutating inline tables, and invalid date/time fields.
+- Full TOML v1.0.0 compliance: bare/quoted/dotted keys, standard tables (`[a.b]`), array-of-tables (`[[a.b]]`), inline tables (`{ ... }`), multiline basic and literal strings, numeric underscores and radices (`0x`, `0o`, `0b`), `inf`/`nan`, and all four RFC 3339 temporal node kinds (`OffsetDateTime`, `LocalDateTime`, `Date`, `Time`).
+- Rejects duplicate keys, redefining closed tables, mutating inline tables, and invalid calendar dates or leap-year bounds.
 
-### YAML 1.2.2
+### YAML 1.2.2 Core Schema
 
-- Implements YAML 1.2.2 Core Schema plus merge keys (`<<`), anchors and aliases, block and flow collections, explicit keys, chomping/indentation indicators on literal (`|`) and folded (`>`) block scalars, and multi-document markers.
-- Runs in a single forward pass with bounded alias expansion and nesting depth limits.
+- Implements YAML 1.2.2 Core Schema plus merge keys (`<<`), anchors (`&name`) and aliases (`*name`), block and flow collections, explicit keys (`?`), chomping/indentation indicators on literal (`|`) and folded (`>`) block scalars, and document markers (`---` / `...`).
+- Enforces bounded alias expansion and recursion depth limits.
 
-### Canonical Bencode (BEP-0003)
+### Canonical Bencode (BEP-0003) and MessagePack
 
-- Enforces canonical BEP-0003 wire representation: integers reject `-0` and leading zeros (`i03e`, `i-0e`), byte strings validate exact byte counts, and dictionaries strictly reject unsorted or duplicate keys in raw byte-lexicographical order.
-- Typed serialization emits struct fields in compile-time sorted lexicographical key order.
-
-### MessagePack
-
-- Complete MessagePack wire tag coverage: positive/negative `fixint`, `uint8`/`16`/`32`/`64`, `int8`/`16`/`32`/`64`, `float32`/`64`, `nil`, `bool`, `fixstr`/`str8`/`16`/`32`, `bin8`/`16`/`32`, `fixarray`/`array16`/`32`, `fixmap`/`map16`/`32`, and `fixext`/`ext8`/`16`/`32`.
-- Rejects truncated payloads and trailing bytes; supports zero-copy `std::string_view` and `std::span<const std::byte>` views and `O(1)` skipping of unknown map fields during typed decoding.
+- **Bencode**: enforces canonical BEP-0003 wire representation — integers reject `-0` and leading zeros (`i03e`, `i-0e`), byte strings validate exact byte lengths, and dictionaries reject unsorted or duplicate keys in raw byte-lexicographical order.
+- **MessagePack**: covers positive/negative `fixint`, `uint8`/`16`/`32`/`64`, `int8`/`16`/`32`/`64`, `float32`/`64`, `nil`, `bool`, `fixstr`/`str8`/`16`/`32`, `bin8`/`16`/`32`, `fixarray`/`array16`/`32`, `fixmap`/`map16`/`32`, and `fixext`/`ext8`/`16`/`32`, rejecting truncated payloads and trailing bytes.
 
 ### Line, section, stanza, and tabular formats
 
-- **INI** (`inih` dialect + dotted sections), **dotenv** (`dotenvy` grammar), **Java `.properties`**, **Git config**, **DEB822**, and **RFC 4180 CSV**: enforce strict line/quoting termination, deterministic escape handling, and identical rvalue lifetime guards.
+- **INI** (dotted/sectioned key-values), **dotenv** (`env`), **Java `.properties`**, **Git config** (`[section "subsection"]`), **DEB822** (blank-line-separated stanzas with folded continuation lines), and **RFC 4180 CSV** (quoted doubled-quote cells and CRLF/LF rows) enforce deterministic line/quoting termination and escape decoding.
 
 ### Apache Arrow C Data Interface
 
-- Implements the ABI-stable `ArrowSchema` and `ArrowArray` structs (`+s` struct batch layout) with zero `libarrow` dependency.
-- `RecordBatch<T>` exports columns in `O(1)` without copying column buffers and installs a release callback that safely frees owned buffers once imported consumers release the array.
-- `RecordBatchView<T>` validates schema format strings, buffer counts, lengths, and null bitmaps before exposing `O(1)` typed `column_span<Col>()` and `string_at<Col>()` views.
+- Implements ABI-stable `ArrowSchema` and `ArrowArray` structs (`+s` struct batch layout) in `src/arrow_ffi.rs` with zero `libarrow` or `arrow-rs` dependencies.
+- `arrow::export_to_c(StructBatch)` exports `Int64` (`"l"`), `Float64` (`"g"`), and `Utf8` (`"u"`) columns in `O(1)` without copying column payload buffers and attaches an idempotent C `release` callback.
+- `arrow::import_scoped_view` (safe) and `arrow::import_view_from_c` (`unsafe` external C ABI entry point) validate format strings, buffer counts, lengths, offsets, and UTF-8 payloads before exposing `O(1)` `RecordBatchView<'a>` accessors.
 
-## Conformance suites and oracle verification
+## Conformance CLI and oracle verification
 
-Every language implementation builds a conformance CLI binary accepting `<mode> [path]` (reading stdin when `path` is omitted) with modes `json`, `json-direct`, `toml`, `yaml`, and `xml` (exit `0` on accept, `1` on reject; `toml` emits `toml-test` typed JSON, `yaml` emits JSON).
+`flexser_conformance` (`rust/flexser/src/bin/flexser_conformance.rs`) accepts `<mode> [path]` (reading `stdin` when `path` is omitted) across all 16 wire modes (`json`, `json-direct`, `json5`, `hjson`, `toml`, `yaml`, `xml`, `ndjson`, `ini`, `env`, `properties`, `gitconfig`, `deb822`, `csv`, `bencode`, `msgpack`), verifying `validate(wire).is_ok() == parse(wire).is_ok()` on every input and exiting `0` on valid wire input or `1` on rejected input (`toml` emits `toml-test` typed JSON; `yaml` emits canonical JSON).
 
-### Upstream fixtures
+### Upstream fixture pins
 
 | Suite | Pinned revision or archive |
 |---|---|
@@ -84,42 +74,19 @@ Every language implementation builds a conformance CLI binary accepting `<mode> 
 | [toml-test](https://github.com/toml-lang/toml-test) | `96fd088448ec0f4d9f061c730ed7854399c46faf` |
 | [yaml-test-suite](https://github.com/yaml/yaml-test-suite/tree/data) | `6ad3d2c62885d82fc349026c136ef560838fdf3d` (`data` branch) |
 | [W3C XML Conformance Test Suite](https://www.w3.org/XML/Test/) | `xmlts20130923.tar.gz` (expanded catalog) |
-| [ankerl unordered_dense](https://github.com/martinus/unordered_dense) | `6d8ee70d02c1aed774c0070129ced6e71dfaccbd` |
 
 ### Running conformance checks
 
-Build the C++ conformance executable (`build/cpp/flexser_conformance`) with `-DFLEXSER_BUILD_TESTS=ON`, then invoke the shared Python runners:
-
 ```sh
-# 1. Native unit, regression, dialect, and certification suites
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DFLEXSER_NATIVE_ARCH=ON -DFLEXSER_BUILD_TESTS=ON
-cmake --build build -j
-ctest --test-dir build --output-on-failure
+# 1. Full Rust unit, parity, and regression suites
+cargo test --workspace
 
-# 2. Differential checks against Python's stdlib json and Expat XML oracles
-python3 conformance/check_against_oracles.py build/cpp/flexser_conformance
+# 2. Deterministic differential fuzz/oracle checks against Python stdlib json and Expat XML
+cargo build --release --bin flexser_conformance
+python3 conformance/check_against_oracles.py target/release/flexser_conformance
 
-# 3. Zero-drift Z3 SMT formal invariant proofs anchored to compiled C++ constants & SWAR kernels
-python3 conformance/formal/verify_invariants.py build/cpp/flexser_conformance
-
-# 4. Full upstream fixtures (JSONTestSuite, toml-test, yaml-test-suite, W3C XMLTS)
-xmllint --nonet --noent xmlconf/xmlconf.xml > xmlconf/catalog-expanded.xml
-python3 conformance/run_conformance.py build/cpp/flexser_conformance \
+# 3. Full upstream fixtures (when fixture checkouts are present locally)
+python3 conformance/run_conformance.py target/release/flexser_conformance \
   --json JSONTestSuite --toml toml-test --yaml yaml-test-suite \
-  --xml-catalog xmlconf/catalog-expanded.xml --output conformance.json
-
-# 5. Official toml-test Go harness against TOML 1.0.0
-go run ./cmd/toml-test test -toml=1.0.0 '-decoder=/path/to/build/cpp/flexser_conformance toml'
+  --xml-catalog xmlconf/catalog-expanded.xml --output target/conformance.json
 ```
-
-`run_conformance.py` exits nonzero if any checked case differs from its upstream fixture. XML external-entity cases are tracked separately from local well-formedness cases; the runner maps the 2013 catalog's misplaced `eduni/namespaces/misc/` entries to `eduni/misc/`.
-
-## Language adapters
-
-### C++20 (`cpp/`)
-
-Implemented as `flexser::flexser` (`STATIC`) with C++20 aggregate reflection, compile-time `PreFormattedKeys`, Google Highway SIMD compiled strictly inside `cpp/src/core/`, and zero external C parser or `libarrow` dependencies. See [`cpp/AGENTS.md`](../cpp/AGENTS.md) for C++20 implementation and sanitizer rules.
-
-### Rust (`rust/flexser/`)
-
-Implemented as the safe Rust `flexser` crate (`#[forbid(unsafe_code)] pub mod core;` with portable `fearless_simd` contained inside `src/core/`), sharing the exact 16-byte single-node-per-KV `TapeNode` layout, zero-copy `Document<'a>` borrows, read-only compiled XPath 1.0, full 17/17 `Format` coverage (RFC 8259 JSON, ECMA-51 JSON5, Hjson, NDJSON, strict W3C XML 1.0 Fifth Edition, TOML v1.0.0, YAML 1.2.2 Core Schema, INI, dotenv, Java `.properties`, Git config, DEB822, RFC 4180 CSV, canonical BEP-0003 Bencode, binary MessagePack, `Format::Auto` detection, and ABI-stable `ArrowSchema` / `ArrowArray` C Data Interface FFI), verified via `conformance/check_against_oracles.py` and `flexser_conformance`. See [`rust/AGENTS.md`](../rust/AGENTS.md).
