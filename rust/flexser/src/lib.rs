@@ -11,7 +11,7 @@ pub mod core;
 pub mod formats;
 
 pub use crate::core::error::{Error, ErrorCode, Result};
-pub use crate::core::tape::{
+pub use crate::core::model::{
     AttributeIter, ChildIter, Document, Format, Node, NodeKind, OverflowSpan, ScopedKeyTable,
     TapeNode, detect_format,
 };

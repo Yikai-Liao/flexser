@@ -29,13 +29,6 @@ pub(in crate::core) fn check_utf8_at(bytes: &[u8], base_offset: usize) -> Result
 }
 
 /// Incremental 8-byte stack RFC 3629 UTF-8 validator across arbitrary byte chunks.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Stratum 1 streaming UTF-8 validator consumed by core::model::TextChunks in Proposal 0001"
-    )
-)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(in crate::core) struct Utf8Stream {
     pending: [u8; 4],
@@ -43,13 +36,6 @@ pub(in crate::core) struct Utf8Stream {
     failed: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Stratum 1 streaming UTF-8 methods consumed by core::model::TextChunks in Proposal 0001"
-    )
-)]
 impl Utf8Stream {
     /// Creates a new stream in the initial valid state.
     #[inline]

@@ -5,6 +5,7 @@
 //! zero-copy [`Document`] tape.
 
 use crate::core::error::{Error, ErrorCode, Result};
+use crate::core::model::{DocCursor, ValueCursor, WalkEvent, WalkOrder};
 use crate::core::prim::num::{format_i64, format_u64};
 use crate::core::prim::scan::{ByteSet, Lut16, find_in_set, skip_in_set};
 use crate::core::prim::utf8::{check_utf8_at, decode_hex2_at, decode_utf16_pair_at, strip_bom};
@@ -1912,44 +1913,121 @@ fn is_simple_hjson_key(k: &str) -> bool {
     })
 }
 
-fn write_node_styled<'doc, 'a>(node: Node<'doc, 'a>, style: BraceWriteStyle, out: &mut String) {
-    enum Task<'d, 'b> {
-        Emit(Node<'d, 'b>),
-        Lit(&'static str),
-        Key(&'d str),
+#[inline]
+fn is_canonical_json_int(b: &[u8]) -> bool {
+    let digits = if b.first() == Some(&b'-') { &b[1..] } else { b };
+    if digits.is_empty() || (digits.len() > 1 && digits[0] == b'0') {
+        return false;
     }
+    digits.iter().all(u8::is_ascii_digit)
+}
+
+#[inline]
+fn is_canonical_json_float(b: &[u8]) -> bool {
+    let s = if b.first() == Some(&b'-') { &b[1..] } else { b };
+    if s.is_empty()
+        || !s[0].is_ascii_digit()
+        || (s.len() > 1 && s[0] == b'0' && s[1].is_ascii_digit())
+        || s[s.len() - 1] == b'.'
+    {
+        return false;
+    }
+    for (i, &c) in s.iter().enumerate() {
+        match c {
+            b'0'..=b'9' | b'+' | b'-' | b'e' | b'E' => {}
+            b'.' => {
+                if i + 1 >= s.len() || !s[i + 1].is_ascii_digit() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn write_cursor_styled(cursor: &mut DocCursor<'_>, style: BraceWriteStyle, out: &mut String) {
     let sep = if style == BraceWriteStyle::Hjson {
         "\n"
     } else {
         ","
     };
-    let mut work: Vec<Task<'doc, 'a>> = vec![Task::Emit(node)];
-    while let Some(task) = work.pop() {
-        match task {
-            Task::Lit(s) => out.push_str(s),
-            Task::Key(k) => match style {
-                BraceWriteStyle::Json => {
-                    write_escaped_json_str(k, out);
-                    out.push(':');
-                }
-                BraceWriteStyle::Json5 => {
-                    if is_bare_json5_key(k) {
-                        out.push_str(k);
+    while let Some(ev) = cursor.next_event() {
+        match ev {
+            WalkEvent::BeginMap { empty, .. } => {
+                if empty {
+                    out.push_str("{}");
+                } else {
+                    out.push_str(if style == BraceWriteStyle::Hjson {
+                        "{\n"
                     } else {
-                        write_escaped_json_str(k, out);
-                    }
-                    out.push(':');
+                        "{"
+                    });
                 }
-                BraceWriteStyle::Hjson => {
-                    if is_simple_hjson_key(k) {
-                        out.push_str(k);
+            }
+            WalkEvent::MapKey { key, index } => {
+                if index > 0 {
+                    out.push_str(sep);
+                }
+                match style {
+                    BraceWriteStyle::Json => {
+                        write_escaped_json_str(key, out);
+                        out.push(':');
+                    }
+                    BraceWriteStyle::Json5 => {
+                        if is_bare_json5_key(key) {
+                            out.push_str(key);
+                        } else {
+                            write_escaped_json_str(key, out);
+                        }
+                        out.push(':');
+                    }
+                    BraceWriteStyle::Hjson => {
+                        if is_simple_hjson_key(key) {
+                            out.push_str(key);
+                        } else {
+                            write_escaped_json_str(key, out);
+                        }
+                        out.push_str(": ");
+                    }
+                }
+            }
+            WalkEvent::EndMap { empty } => {
+                if !empty {
+                    out.push_str(if style == BraceWriteStyle::Hjson {
+                        "\n}"
                     } else {
-                        write_escaped_json_str(k, out);
-                    }
-                    out.push_str(": ");
+                        "}"
+                    });
                 }
-            },
-            Task::Emit(n) => match n.kind() {
+            }
+            WalkEvent::BeginSeq { empty, .. } => {
+                if empty {
+                    out.push_str("[]");
+                } else {
+                    out.push_str(if style == BraceWriteStyle::Hjson {
+                        "[\n"
+                    } else {
+                        "["
+                    });
+                }
+            }
+            WalkEvent::SeqItem { index } => {
+                if index > 0 {
+                    out.push_str(sep);
+                }
+            }
+            WalkEvent::EndSeq { empty } => {
+                if !empty {
+                    out.push_str(if style == BraceWriteStyle::Hjson {
+                        "\n]"
+                    } else {
+                        "]"
+                    });
+                }
+            }
+            WalkEvent::BeginElem { .. } | WalkEvent::EndElem { .. } => {}
+            WalkEvent::Scalar(n) => match n.kind() {
                 NodeKind::Null => out.push_str("null"),
                 NodeKind::Bool => out.push_str(if n.as_bool() == Some(true) {
                     "true"
@@ -1958,34 +2036,34 @@ fn write_node_styled<'doc, 'a>(node: Node<'doc, 'a>, style: BraceWriteStyle, out
                 }),
                 NodeKind::Int => {
                     let t = n.text();
-                    if needs_json_int_rewrite(t, style) {
-                        if let Some(iv) = n.as_i64() {
-                            let mut nbuf = [0_u8; 24];
-                            out.push_str(
-                                std::str::from_utf8(format_i64(iv, &mut nbuf)).expect("ASCII i64"),
-                            );
-                        } else if let Some(uv) = n.as_u64() {
-                            let mut nbuf = [0_u8; 24];
-                            out.push_str(
-                                std::str::from_utf8(format_u64(uv, &mut nbuf)).expect("ASCII u64"),
-                            );
-                        } else if let Some(fv) = n.as_f64() {
-                            if fv.is_finite() {
-                                use std::fmt::Write as _;
-                                let _ = write!(out, "{fv:.0}");
-                            } else {
-                                out.push_str("null");
-                            }
+                    if is_canonical_json_int(t.as_bytes()) || !needs_json_int_rewrite(t, style) {
+                        out.push_str(t);
+                    } else if let Some(iv) = n.as_i64() {
+                        let mut nbuf = [0_u8; 24];
+                        out.push_str(
+                            std::str::from_utf8(format_i64(iv, &mut nbuf)).expect("ASCII i64"),
+                        );
+                    } else if let Some(uv) = n.as_u64() {
+                        let mut nbuf = [0_u8; 24];
+                        out.push_str(
+                            std::str::from_utf8(format_u64(uv, &mut nbuf)).expect("ASCII u64"),
+                        );
+                    } else if let Some(fv) = n.as_f64() {
+                        if fv.is_finite() {
+                            use std::fmt::Write as _;
+                            let _ = write!(out, "{fv:.0}");
                         } else {
-                            out.push('0');
+                            out.push_str("null");
                         }
                     } else {
-                        out.push_str(t);
+                        out.push('0');
                     }
                 }
                 NodeKind::Float => {
                     let t = n.text();
-                    if let Some(fv) = n.as_f64() {
+                    if is_canonical_json_float(t.as_bytes()) {
+                        out.push_str(t);
+                    } else if let Some(fv) = n.as_f64() {
                         if !fv.is_finite() {
                             if style == BraceWriteStyle::Json5 {
                                 if fv.is_nan() {
@@ -2012,102 +2090,49 @@ fn write_node_styled<'doc, 'a>(node: Node<'doc, 'a>, style: BraceWriteStyle, out
                         out.push_str(t);
                     }
                 }
-                NodeKind::Object => {
-                    let children: Vec<Node<'doc, 'a>> = n.children().collect();
-                    if children.is_empty() {
-                        out.push_str("{}");
-                    } else {
-                        out.push_str(if style == BraceWriteStyle::Hjson {
-                            "{\n"
-                        } else {
-                            "{"
-                        });
-                        work.push(Task::Lit(if style == BraceWriteStyle::Hjson {
-                            "\n}"
-                        } else {
-                            "}"
-                        }));
-                        for (rev_i, ch) in children.into_iter().rev().enumerate() {
-                            if rev_i > 0 {
-                                work.push(Task::Lit(sep));
-                            }
-                            work.push(Task::Emit(ch));
-                            work.push(Task::Key(ch.key()));
-                        }
-                    }
-                }
-                NodeKind::Array => {
-                    let children: Vec<Node<'doc, 'a>> = n.children().collect();
-                    if children.is_empty() {
-                        out.push_str("[]");
-                    } else {
-                        out.push_str(if style == BraceWriteStyle::Hjson {
-                            "[\n"
-                        } else {
-                            "["
-                        });
-                        work.push(Task::Lit(if style == BraceWriteStyle::Hjson {
-                            "\n]"
-                        } else {
-                            "]"
-                        }));
-                        for (rev_i, ch) in children.into_iter().rev().enumerate() {
-                            if rev_i > 0 {
-                                work.push(Task::Lit(sep));
-                            }
-                            work.push(Task::Emit(ch));
-                        }
-                    }
-                }
-                NodeKind::Element => {
-                    out.push('{');
-                    write_escaped_json_str(n.name(), out);
-                    out.push_str(":[");
-                    work.push(Task::Lit("]}"));
-                    let children: Vec<Node<'doc, 'a>> = n.children().collect();
-                    for (rev_i, ch) in children.into_iter().rev().enumerate() {
-                        if rev_i > 0 {
-                            work.push(Task::Lit(","));
-                        }
-                        work.push(Task::Emit(ch));
-                    }
-                }
                 _ => write_escaped_json_str(n.text(), out),
             },
         }
     }
 }
 
-/// Serializes any [`Node`] subtree to compact RFC 8259 JSON text using an iterative stack.
+fn write_node_styled(node: Node<'_, '_>, style: BraceWriteStyle, out: &mut String) {
+    let mut cursor = DocCursor::new(node, WalkOrder::Source, true);
+    write_cursor_styled(&mut cursor, style, out);
+}
+
+/// Serializes any [`Node`] subtree to compact RFC 8259 JSON text using [`DocCursor`].
 #[inline]
 pub fn write_node_json(node: Node<'_, '_>, out: &mut String) {
     write_node_styled(node, BraceWriteStyle::Json, out);
 }
 
-/// Serializes any [`Node`] subtree to ECMA-51 JSON5 text using an iterative stack.
+/// Serializes any [`Node`] subtree to ECMA-51 JSON5 text using [`DocCursor`].
 #[inline]
 pub fn write_node_json5(node: Node<'_, '_>, out: &mut String) {
     write_node_styled(node, BraceWriteStyle::Json5, out);
 }
 
-/// Serializes any [`Node`] subtree to canonical Hjson text using an iterative stack.
+/// Serializes any [`Node`] subtree to canonical Hjson text using [`DocCursor`].
 #[inline]
 pub fn write_node_hjson(node: Node<'_, '_>, out: &mut String) {
     write_node_styled(node, BraceWriteStyle::Hjson, out);
 }
 
-/// Serializes a [`Document`] as Newline-Delimited JSON (`\n` after each record).
+/// Serializes a [`Document`] as Newline-Delimited JSON (`\n` after each record), reusing one [`DocCursor`].
 pub fn write_doc_ndjson(doc: &Document<'_>, out: &mut String) {
     let Some(root) = doc.root() else {
         return;
     };
+    let mut cursor = DocCursor::new(root, WalkOrder::Source, true);
     if root.is_array() {
         for item in root.children() {
-            write_node_json(item, out);
+            cursor.reset(item, WalkOrder::Source, true);
+            write_cursor_styled(&mut cursor, BraceWriteStyle::Json, out);
             out.push('\n');
         }
     } else {
-        write_node_json(root, out);
+        write_cursor_styled(&mut cursor, BraceWriteStyle::Json, out);
         out.push('\n');
     }
 }

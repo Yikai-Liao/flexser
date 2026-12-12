@@ -6,6 +6,8 @@
 use std::fmt::Write as _;
 
 use crate::core::error::{Error, ErrorCode, Result};
+use crate::core::model::{DocCursor, ValueCursor, WalkEvent, WalkOrder};
+use crate::core::prim::num::format_u64;
 use crate::core::prim::pack::{Endian, read_array, read_u16, read_u32, read_u64};
 use crate::core::prim::utf8::check_utf8_at;
 use crate::core::tape::{Document, Format, Node, NodeKind, RawSpan, TapeNode};
@@ -380,50 +382,41 @@ pub fn parse_bencode_into<'a>(doc: &mut Document<'a>, raw: &'a [u8]) -> Result<(
     run_bencode(raw, Some(doc), DEFAULT_TLV_MAX_DEPTH)
 }
 
-/// Serializes any [`Node`] subtree as canonical BEP-0003 Bencode (sorting object keys by raw bytes).
+#[inline]
+fn write_bencode_len_prefixed(bytes: &[u8], out: &mut Vec<u8>) {
+    let mut nbuf = [0_u8; 24];
+    out.extend_from_slice(format_u64(bytes.len() as u64, &mut nbuf));
+    out.push(b':');
+    out.extend_from_slice(bytes);
+}
+
+/// Serializes any [`Node`] subtree as canonical BEP-0003 Bencode using [`DocCursor`] (`WalkOrder::LexBytes`).
 pub fn write_node_bencode(node: Node<'_, '_>, out: &mut Vec<u8>) {
-    match node.kind() {
-        NodeKind::Int => {
-            out.push(b'i');
-            out.extend_from_slice(node.text().as_bytes());
-            out.push(b'e');
-        }
-        NodeKind::Bool => {
-            out.extend_from_slice(if node.as_bool() == Some(true) {
-                b"i1e"
-            } else {
-                b"i0e"
-            });
-        }
-        NodeKind::Array => {
-            out.push(b'l');
-            for ch in node.children() {
-                write_node_bencode(ch, out);
+    let mut cursor = DocCursor::new(node, WalkOrder::LexBytes, true);
+    while let Some(ev) = cursor.next_event() {
+        match ev {
+            WalkEvent::BeginMap { .. } => out.push(b'd'),
+            WalkEvent::MapKey { key, .. } => write_bencode_len_prefixed(key.as_bytes(), out),
+            WalkEvent::EndMap { .. } => out.push(b'e'),
+            WalkEvent::BeginSeq { .. } => out.push(b'l'),
+            WalkEvent::SeqItem { .. } | WalkEvent::BeginElem { .. } | WalkEvent::EndElem { .. } => {
             }
-            out.push(b'e');
-        }
-        NodeKind::Object => {
-            out.push(b'd');
-            let mut entries: Vec<(&[u8], Node<'_, '_>)> = node
-                .children()
-                .map(|ch| (ch.key().as_bytes(), ch))
-                .collect();
-            entries.sort_by(|a, b| a.0.cmp(b.0));
-            for (k, ch) in entries {
-                let mut len_buf = String::new();
-                let _ = write!(len_buf, "{}:", k.len());
-                out.extend_from_slice(len_buf.as_bytes());
-                out.extend_from_slice(k);
-                write_node_bencode(ch, out);
-            }
-            out.push(b'e');
-        }
-        _ => {
-            let bytes = node.as_bytes().unwrap_or_default();
-            let mut len_buf = String::new();
-            let _ = write!(len_buf, "{}:", bytes.len());
-            out.extend_from_slice(len_buf.as_bytes());
-            out.extend_from_slice(bytes);
+            WalkEvent::EndSeq { .. } => out.push(b'e'),
+            WalkEvent::Scalar(n) => match n.kind() {
+                NodeKind::Int => {
+                    out.push(b'i');
+                    out.extend_from_slice(n.text().as_bytes());
+                    out.push(b'e');
+                }
+                NodeKind::Bool => {
+                    out.extend_from_slice(if n.as_bool() == Some(true) {
+                        b"i1e"
+                    } else {
+                        b"i0e"
+                    });
+                }
+                _ => write_bencode_len_prefixed(n.as_bytes().unwrap_or_default(), out),
+            },
         }
     }
 }
@@ -1070,89 +1063,93 @@ fn write_msgpack_bin(b: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(b);
 }
 
-/// Serializes any [`Node`] subtree into canonical compact MessagePack wire bytes.
+/// Serializes any [`Node`] subtree into canonical compact MessagePack wire bytes using [`DocCursor`].
 pub fn write_node_msgpack(node: Node<'_, '_>, out: &mut Vec<u8>) {
-    match node.kind() {
-        NodeKind::Null => out.push(0xC0),
-        NodeKind::Bool => out.push(if node.as_bool() == Some(true) {
-            0xC3
-        } else {
-            0xC2
-        }),
-        NodeKind::Int => {
-            if let Some(u) = node.as_u64() {
-                if u <= 0x7F {
-                    out.push(u as u8);
-                } else if u <= u8::MAX as u64 {
-                    out.push(0xCC);
-                    out.push(u as u8);
-                } else if u <= u16::MAX as u64 {
-                    out.push(0xCD);
-                    out.extend_from_slice(&(u as u16).to_be_bytes());
-                } else if u <= u32::MAX as u64 {
-                    out.push(0xCE);
-                    out.extend_from_slice(&(u as u32).to_be_bytes());
+    let mut cursor = DocCursor::new(node, WalkOrder::Source, true);
+    while let Some(ev) = cursor.next_event() {
+        match ev {
+            WalkEvent::BeginMap { children, .. } => {
+                let n = children.count();
+                if n <= 15 {
+                    out.push(0x80 | (n as u8));
+                } else if n <= u16::MAX as usize {
+                    out.push(0xDE);
+                    out.extend_from_slice(&(n as u16).to_be_bytes());
                 } else {
-                    out.push(0xCF);
-                    out.extend_from_slice(&u.to_be_bytes());
+                    out.push(0xDF);
+                    out.extend_from_slice(&(n as u32).to_be_bytes());
                 }
-            } else if let Some(i) = node.as_i64() {
-                if (-32..=0).contains(&i) {
-                    out.push(i as i8 as u8);
-                } else if i >= i8::MIN as i64 {
-                    out.push(0xD0);
-                    out.push(i as i8 as u8);
-                } else if i >= i16::MIN as i64 {
-                    out.push(0xD1);
-                    out.extend_from_slice(&(i as i16).to_be_bytes());
-                } else if i >= i32::MIN as i64 {
-                    out.push(0xD2);
-                    out.extend_from_slice(&(i as i32).to_be_bytes());
+            }
+            WalkEvent::MapKey { key, .. } => write_msgpack_str(key, out),
+            WalkEvent::BeginSeq { children, .. } => {
+                let n = children.count();
+                if n <= 15 {
+                    out.push(0x90 | (n as u8));
+                } else if n <= u16::MAX as usize {
+                    out.push(0xDC);
+                    out.extend_from_slice(&(n as u16).to_be_bytes());
                 } else {
-                    out.push(0xD3);
-                    out.extend_from_slice(&i.to_be_bytes());
+                    out.push(0xDD);
+                    out.extend_from_slice(&(n as u32).to_be_bytes());
                 }
-            } else {
-                write_msgpack_str(node.text(), out);
             }
+            WalkEvent::EndMap { .. }
+            | WalkEvent::SeqItem { .. }
+            | WalkEvent::EndSeq { .. }
+            | WalkEvent::BeginElem { .. }
+            | WalkEvent::EndElem { .. } => {}
+            WalkEvent::Scalar(n) => match n.kind() {
+                NodeKind::Null => out.push(0xC0),
+                NodeKind::Bool => out.push(if n.as_bool() == Some(true) {
+                    0xC3
+                } else {
+                    0xC2
+                }),
+                NodeKind::Int => {
+                    if let Some(u) = n.as_u64() {
+                        if u <= 0x7F {
+                            out.push(u as u8);
+                        } else if u <= u8::MAX as u64 {
+                            out.push(0xCC);
+                            out.push(u as u8);
+                        } else if u <= u16::MAX as u64 {
+                            out.push(0xCD);
+                            out.extend_from_slice(&(u as u16).to_be_bytes());
+                        } else if u <= u32::MAX as u64 {
+                            out.push(0xCE);
+                            out.extend_from_slice(&(u as u32).to_be_bytes());
+                        } else {
+                            out.push(0xCF);
+                            out.extend_from_slice(&u.to_be_bytes());
+                        }
+                    } else if let Some(i) = n.as_i64() {
+                        if (-32..=0).contains(&i) {
+                            out.push(i as i8 as u8);
+                        } else if i >= i8::MIN as i64 {
+                            out.push(0xD0);
+                            out.push(i as i8 as u8);
+                        } else if i >= i16::MIN as i64 {
+                            out.push(0xD1);
+                            out.extend_from_slice(&(i as i16).to_be_bytes());
+                        } else if i >= i32::MIN as i64 {
+                            out.push(0xD2);
+                            out.extend_from_slice(&(i as i32).to_be_bytes());
+                        } else {
+                            out.push(0xD3);
+                            out.extend_from_slice(&i.to_be_bytes());
+                        }
+                    } else {
+                        write_msgpack_str(n.text(), out);
+                    }
+                }
+                NodeKind::Float => {
+                    let f = n.as_f64().unwrap_or(0.0);
+                    out.push(0xCB);
+                    out.extend_from_slice(&f.to_be_bytes());
+                }
+                NodeKind::Bytes => write_msgpack_bin(n.as_bytes().unwrap_or_default(), out),
+                _ => write_msgpack_str(n.text(), out),
+            },
         }
-        NodeKind::Float => {
-            let f = node.as_f64().unwrap_or(0.0);
-            out.push(0xCB);
-            out.extend_from_slice(&f.to_be_bytes());
-        }
-        NodeKind::Bytes => write_msgpack_bin(node.as_bytes().unwrap_or_default(), out),
-        NodeKind::Array => {
-            let n = node.len();
-            if n <= 15 {
-                out.push(0x90 | (n as u8));
-            } else if n <= u16::MAX as usize {
-                out.push(0xDC);
-                out.extend_from_slice(&(n as u16).to_be_bytes());
-            } else {
-                out.push(0xDD);
-                out.extend_from_slice(&(n as u32).to_be_bytes());
-            }
-            for ch in node.children() {
-                write_node_msgpack(ch, out);
-            }
-        }
-        NodeKind::Object => {
-            let n = node.len();
-            if n <= 15 {
-                out.push(0x80 | (n as u8));
-            } else if n <= u16::MAX as usize {
-                out.push(0xDE);
-                out.extend_from_slice(&(n as u16).to_be_bytes());
-            } else {
-                out.push(0xDF);
-                out.extend_from_slice(&(n as u32).to_be_bytes());
-            }
-            for ch in node.children() {
-                write_msgpack_str(ch.key(), out);
-                write_node_msgpack(ch, out);
-            }
-        }
-        _ => write_msgpack_str(node.text(), out),
     }
 }

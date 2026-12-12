@@ -22,8 +22,7 @@ rust/flexser/
 | Module | Current Responsibility | Downstream Format Facades |
 |---|---|---|
 | `core/prim/` (`bit64`, `scan`, `utf8`, `num`, `pack`) | Stratum 1 (`pub(super)` inside `core/`): domain-blind `GF(2)^64` parity/odd-follower algebra, `ByteSet` / `Lut16` / `BytePlan4` behind leaf-kernel `fearless_simd` dispatch, RFC 3629 `Utf8Stream` & hex codecs, radix/float/Hinnant calendar math, and endian slice readers | All `core/` parsers, validators, and serializers (`M = 1` SIMD monomorphization outside `core::prim`) |
-| `core/tape.rs`, `core/error.rs` | 16-byte `#[repr(C, align(16))]` `TapeNode`, zero-copy `Document<'a>` + overflow arena, `ScopedKeyTable`, format auto-detection, and byte-offset `Error` / `ErrorCode` | All 15 byte-wire formats |
-| `core/columnar.rs` | Safe SoA `ColumnBuffer`, `NamedColumn`, `StructBatch`, and validated zero-copy `RecordBatchView<'a>` | `formats/arrow.rs` + `arrow_ffi.rs` |
+| `core/model/` (`mod`, `tape`, `columnar`, `validate`, `sink`, `cursor`) + `core/error.rs` | Stratum 2 narrow waist (`ValueSink<'a>`, `ValueCursor<'c>`, 128B `CoalescedChunks`, `PathStream` + `PathPolicy`) and co-located physical targets (16-byte `TapeNode` `Document<'a>`, `DocBuilder`, 256-level 0-heap `Validator`, `'static` `TapeSlab`, iterative zero-per-container-`Vec` `DocCursor`, and Arrow `StructBatch` / `RecordBatchView<'a>`) | All 15 byte-wire formats + `formats/arrow.rs` + `arrow_ffi.rs` |
 | `core/xpath.rs` | Compiled read-only XPath evaluator (`CompiledXPath`, `XPathHit`, `xpath`, `xpath_count`) over `Document<'a>` | `formats/xml.rs` and root `flexser::*` (scheduled for 15-format Quotient-Tree generalization in `Proposal 0001`) |
 | `core/brace_engine.rs` | Delimited brace/bracket and newline-record parsing, validation, and JSON emission | `formats/json.rs`, `formats/json5.rs`, `formats/hjson.rs`, `formats/ndjson.rs` |
 | `core/line_engine.rs` | Key-value line, section, and stanza parsing, validation, and emission | `formats/ini.rs`, `formats/env.rs`, `formats/properties.rs`, `formats/gitconfig.rs`, `formats/deb822.rs` |
@@ -45,5 +44,5 @@ rust/flexser/
 Foundry tracks handwritten **Core Engine Production SLOC** across `rust/flexser/src/core/**/*.rs` (`[code]` and `[code.languages.rust]` in [`policy.toml`](../../policy.toml)), grouped on `HEAD` into:
 
 - `prim`: `core/prim/{mod,bit64,scan,utf8,num,pack}.rs` (Stratum 1 domain-blind hardware & scalar algebra)
-- `tape_and_columnar`: `mod.rs`, `error.rs`, `tape.rs`, and `columnar.rs`
+- `model`: `mod.rs`, `error.rs`, and `core/model/{mod,tape,columnar,validate,sink,cursor}.rs` (Stratum 2 narrow waist & co-located targets)
 - `simd_and_engines`: `xpath.rs` and the seven legacy `*_engine.rs` modules scheduled for retirement under [`Proposal 0001`](../proposals/0001-rust-core-meta-primitives.md)
