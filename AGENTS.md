@@ -8,6 +8,7 @@ Build a small, principled multi-format parsing, serialization, and columnar brid
 |---|---|
 | Wire-format contracts, lifetimes, UTF-8, or Arrow C Data Interface | [Shared semantics](conformance/semantics.md) |
 | Core structural engines, sinks, or architectural invariants | [Engine reference](docs/design/engine.md) |
+| Extending `core/` meta-language primitives or `Spec` surfaces | [Meta-language proposals](docs/proposals/README.md) |
 | C++20 implementation, Highway SIMD isolation, or sanitizers | [C++ guide](cpp/AGENTS.md) |
 | Adding or modifying a format binding | [Engine reference](docs/design/engine.md#core-structural-engines) and `cpp/include/flexser/formats/` |
 | Paired benchmarks or peer anchor comparisons (`yyjson`, `pugixml`) | [Benchmark protocol](docs/development/benchmarking.md) |
@@ -37,6 +38,7 @@ Judge maintainability by change amplification, cognitive load, and hidden depend
 - **Optimize the shared core, never overfit a format or benchmark.** Trace redundant branches, memory traffic, or cursor spills to the `core/` primitive that owns them so optimizing once accelerates every dialect. Strictly forbid bespoke single-format fast paths or hardcoded benchmark-shape branches (such as unrolling specific struct field counts `2/4/5/6` instead of general `2x` pipelining).
 - **Proportional binding complexity.** Streaming format headers in `cpp/include/flexser/formats/*.hpp` stay thin declarative specifications (`<= 260` production SLOC), and `cpp/src/formats/*.cpp` exists only for irreducible non-streaming specifications (`toml.cpp`, `xml.cpp`, `yaml.cpp`).
 - **Clean mechanism naming.** Name `core/` primitives by mechanism (`num::parse_i64`, `escape::decode_backslash_step`, `dsl::scan_quoted`, `core::ScopeKeyGuard`), never after a single consumer format or with marketing adjectives (`parse_fast_*`).
+- **Mandatory meta-language proposal gate.** Never smuggle format-specific parsers, keyword tables, or dialect specs into `core/` to keep `formats/` files short, and never leak SIMD/SWAR, `RawSpan`/`in_arena`, or hash-slot optimization plumbing into `formats/`. Whenever a format cannot be expressed cleanly (`<= 260` SLOC) using existing `core/` primitives, stop and obtain approval on a proposal under [`docs/proposals/`](docs/proposals/README.md) (`>= 2` consumer grammars) before modifying `core/` or `policy.toml`.
 
 ## Quality boundaries
 
