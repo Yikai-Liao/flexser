@@ -6,7 +6,8 @@
 use std::fmt::Write as _;
 
 use crate::core::error::{Error, ErrorCode, Result};
-use crate::core::simd_scan::validate_utf8_at;
+use crate::core::prim::pack::{Endian, read_array, read_u16, read_u32, read_u64};
+use crate::core::prim::utf8::check_utf8_at;
 use crate::core::tape::{Document, Format, Node, NodeKind, RawSpan, TapeNode};
 
 /// Maximum default container nesting depth for binary/TLV formats.
@@ -454,6 +455,15 @@ fn take_bytes<'a>(raw: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8]> 
     Ok(s)
 }
 
+#[inline]
+fn mp_eof(off: usize) -> Error {
+    Error::new(
+        ErrorCode::UnexpectedEof,
+        off,
+        "truncated MessagePack payload",
+    )
+}
+
 fn parse_msgpack_key<'a>(
     raw: &'a [u8],
     pos: &mut usize,
@@ -472,14 +482,22 @@ fn parse_msgpack_key<'a>(
     let str_len: Option<usize> = match tag {
         0xA0..=0xBF => Some((tag & 0x1F) as usize),
         0xD9 => Some(take_bytes(raw, pos, 1)?[0] as usize),
-        0xDA => Some(u16::from_be_bytes(take_bytes(raw, pos, 2)?.try_into().unwrap()) as usize),
-        0xDB => Some(u32::from_be_bytes(take_bytes(raw, pos, 4)?.try_into().unwrap()) as usize),
+        0xDA => {
+            let v = read_u16(raw, *pos, Endian::Big).ok_or_else(|| mp_eof(*pos))?;
+            *pos += 2;
+            Some(v as usize)
+        }
+        0xDB => {
+            let v = read_u32(raw, *pos, Endian::Big).ok_or_else(|| mp_eof(*pos))?;
+            *pos += 4;
+            Some(v as usize)
+        }
         _ => None,
     };
     if let Some(n) = str_len {
         let start = *pos;
         let bytes = take_bytes(raw, pos, n)?;
-        let _ = validate_utf8_at(bytes, start)?;
+        let _ = check_utf8_at(bytes, start)?;
         return Ok(RawSpan {
             off: start as u32,
             len: n as u32,
@@ -507,7 +525,8 @@ fn parse_msgpack_key<'a>(
             let _ = write!(scratch, "{}", v);
         }
         0xCF => {
-            let v = u64::from_be_bytes(take_bytes(raw, pos, 8)?.try_into().unwrap());
+            let v = read_u64(raw, *pos, Endian::Big).ok_or_else(|| mp_eof(*pos))?;
+            *pos += 8;
             let _ = write!(scratch, "{}", v);
         }
         0xD0 => {
@@ -522,7 +541,8 @@ fn parse_msgpack_key<'a>(
             let _ = write!(scratch, "{}", v);
         }
         0xD3 => {
-            let v = i64::from_be_bytes(take_bytes(raw, pos, 8)?.try_into().unwrap());
+            let v = i64::from_be_bytes(read_array::<8>(raw, *pos).ok_or_else(|| mp_eof(*pos))?);
+            *pos += 8;
             let _ = write!(scratch, "{}", v);
         }
         _ => {
@@ -791,7 +811,7 @@ fn run_msgpack<'a>(
                 };
                 let start = pos;
                 let bytes = take_bytes(raw, &mut pos, n)?;
-                let _ = validate_utf8_at(bytes, start)?;
+                let _ = check_utf8_at(bytes, start)?;
                 if let Some(d) = doc.as_deref_mut() {
                     d.push_leaf(
                         NodeKind::String,

@@ -33,15 +33,14 @@ core = ["rust/flexser/src/core/**/*.rs"]
 exclude = ["rust/flexser/src/bin/**", "rust/flexser/tests/**", "bench/**"]
 
 [code.subsystems]
+prim = ["rust/flexser/src/core/prim/**/*.rs"]
 tape_and_columnar = [
   "rust/flexser/src/core/mod.rs",
   "rust/flexser/src/core/error.rs",
-  "rust/flexser/src/core/escape.rs",
   "rust/flexser/src/core/tape.rs",
   "rust/flexser/src/core/columnar.rs",
 ]
 simd_and_engines = [
-  "rust/flexser/src/core/simd_scan.rs",
   "rust/flexser/src/core/brace_engine.rs",
   "rust/flexser/src/core/line_engine.rs",
   "rust/flexser/src/core/markup_engine.rs",
@@ -57,15 +56,14 @@ core = ["rust/flexser/src/core/**/*.rs"]
 exclude = ["rust/flexser/src/bin/**", "rust/flexser/tests/**"]
 
 [code.languages.rust.subsystems]
+prim = ["rust/flexser/src/core/prim/**/*.rs"]
 tape_and_columnar = [
   "rust/flexser/src/core/mod.rs",
   "rust/flexser/src/core/error.rs",
-  "rust/flexser/src/core/escape.rs",
   "rust/flexser/src/core/tape.rs",
   "rust/flexser/src/core/columnar.rs",
 ]
 simd_and_engines = [
-  "rust/flexser/src/core/simd_scan.rs",
   "rust/flexser/src/core/brace_engine.rs",
   "rust/flexser/src/core/line_engine.rs",
   "rust/flexser/src/core/markup_engine.rs",
@@ -112,12 +110,13 @@ reason = "Keep core/ and all 15 byte-wire format modules 100% Safe Rust (#[forbi
 [[boundaries]]
 name = "strict-rust-simd-containment"
 files = [
+  "rust/flexser/src/core/*.rs",
   "rust/flexser/src/formats/**/*.rs",
   "rust/flexser/src/lib.rs",
   "rust/flexser/src/arrow_ffi.rs",
 ]
 forbid_patterns = ["fearless_simd", "core::arch", "std::arch"]
-reason = "Zero SIMD or arch intrinsic leakage outside rust/flexser/src/core/."
+reason = "Zero SIMD or arch intrinsic leakage outside Stratum 1 (rust/flexser/src/core/prim/)."
 
 [[boundaries]]
 name = "flexser-sole-dependency"

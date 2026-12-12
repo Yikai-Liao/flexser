@@ -6,8 +6,7 @@
 
 use crate::core::brace_engine::write_escaped_json_str;
 use crate::core::error::{Error, ErrorCode, Result};
-use crate::core::escape::decode_unicode_scalar_hex;
-use crate::core::simd_scan::{strip_utf8_bom, validate_utf8_at};
+use crate::core::prim::utf8::{check_utf8_at, decode_scalar_hex_at, strip_bom};
 use crate::core::tape::{Document, Format, Node, NodeKind, RawSpan, TapeNode, hash_key_bytes};
 
 /// Maximum collection and merge nesting depth in YAML 1.2.2 documents, synchronized with C++.
@@ -445,7 +444,7 @@ fn decode_yaml_dq_escape(
                 _ => 8,
             };
             let mut utf8_buf = [0u8; 4];
-            let enc = decode_unicode_scalar_hex(
+            let enc = decode_scalar_hex_at(
                 &src[*pos..],
                 digits,
                 base_off + *pos,
@@ -629,7 +628,7 @@ impl<'a> YamlParser<'a> {
         while !self.eof() && !is_yaml_eol(self.src[self.pos]) {
             let b = self.src[self.pos];
             if is_yaml_forbidden_ctrl(b) {
-                let _ = validate_utf8_at(&self.src[start..self.pos], self.abs_off(start))?;
+                let _ = check_utf8_at(&self.src[start..self.pos], self.abs_off(start))?;
                 return Err(Error::new(
                     ErrorCode::InvalidSyntax,
                     self.abs_off(self.pos),
@@ -638,7 +637,7 @@ impl<'a> YamlParser<'a> {
             }
             self.pos += 1;
         }
-        let _ = validate_utf8_at(&self.src[start..self.pos], self.abs_off(start))?;
+        let _ = check_utf8_at(&self.src[start..self.pos], self.abs_off(start))?;
         Ok(())
     }
 
@@ -674,7 +673,7 @@ impl<'a> YamlParser<'a> {
         } else {
             let b = self.src[self.pos];
             if b >= 0x80 {
-                let _ = validate_utf8_at(
+                let _ = check_utf8_at(
                     &self.src[self.pos..(self.pos + 4).min(self.src.len())],
                     self.abs_off(self.pos),
                 )?;
@@ -776,7 +775,7 @@ impl<'a> YamlParser<'a> {
                 self.pos += 1;
             }
             let dname = &self.src[ns..self.pos];
-            let _ = validate_utf8_at(dname, self.abs_off(ns))?;
+            let _ = check_utf8_at(dname, self.abs_off(ns))?;
             if dname == b"YAML" {
                 if saw_yaml {
                     return Err(Error::new(
@@ -822,14 +821,14 @@ impl<'a> YamlParser<'a> {
                     self.pos += 1;
                 }
                 let handle = self.src[hs..self.pos].to_vec();
-                let _ = validate_utf8_at(&handle, self.abs_off(hs))?;
+                let _ = check_utf8_at(&handle, self.abs_off(hs))?;
                 self.skip_inline_ws();
                 let ps = self.pos;
                 while !self.eof() && !is_yaml_ws(self.peek(0)) && !is_yaml_eol(self.peek(0)) {
                     self.pos += 1;
                 }
                 let prefix = self.src[ps..self.pos].to_vec();
-                let _ = validate_utf8_at(&prefix, self.abs_off(ps))?;
+                let _ = check_utf8_at(&prefix, self.abs_off(ps))?;
                 if prefix.is_empty() {
                     return Err(Error::new(
                         ErrorCode::InvalidSyntax,
@@ -860,7 +859,7 @@ impl<'a> YamlParser<'a> {
             if !self.eof() && !self.at_doc_marker(b'.') {
                 let b = self.src[self.pos];
                 if b >= 0x80 {
-                    let _ = validate_utf8_at(
+                    let _ = check_utf8_at(
                         &self.src[self.pos..(self.pos + 4).min(self.src.len())],
                         self.abs_off(self.pos),
                     )?;
@@ -1053,7 +1052,7 @@ impl<'a> YamlParser<'a> {
             self.pos += 1;
         }
         let slice = &self.src[st..self.pos];
-        let _ = validate_utf8_at(slice, self.abs_off(st))?;
+        let _ = check_utf8_at(slice, self.abs_off(st))?;
         if slice.is_empty() {
             return Err(Error::new(
                 ErrorCode::InvalidSyntax,
@@ -1084,7 +1083,7 @@ impl<'a> YamlParser<'a> {
                     self.pos += 1;
                 }
                 let slice = &self.src[st..self.pos];
-                let _ = validate_utf8_at(slice, self.abs_off(st))?;
+                let _ = check_utf8_at(slice, self.abs_off(st))?;
                 if slice.is_empty() {
                     return Err(Error::new(
                         ErrorCode::InvalidSyntax,
@@ -1115,7 +1114,7 @@ impl<'a> YamlParser<'a> {
                         ));
                     }
                     let slice = &self.src[us..self.pos];
-                    let _ = validate_utf8_at(slice, self.abs_off(us))?;
+                    let _ = check_utf8_at(slice, self.abs_off(us))?;
                     self.pos += 1;
                     props.tag = slice.to_vec();
                 } else {
@@ -1129,7 +1128,7 @@ impl<'a> YamlParser<'a> {
                         self.pos += 1;
                     }
                     let rest = &self.src[ts..self.pos];
-                    let _ = validate_utf8_at(rest, self.abs_off(ts))?;
+                    let _ = check_utf8_at(rest, self.abs_off(ts))?;
                     if rest.is_empty() {
                         props.tag = b"!".to_vec();
                     } else if rest[0] == b'!' {
@@ -1253,7 +1252,7 @@ impl<'a> YamlParser<'a> {
             let c = self.src[self.pos];
             if c == q {
                 if q == b'\'' && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'\'' {
-                    let _ = validate_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
+                    let _ = check_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
                     if !multi_or_esc {
                         scratch.extend_from_slice(&self.src[raw_start..self.pos]);
                         multi_or_esc = true;
@@ -1266,7 +1265,7 @@ impl<'a> YamlParser<'a> {
                     continue;
                 }
                 let qc = self.pos;
-                let _ = validate_utf8_at(&self.src[chunk..qc], self.abs_off(chunk))?;
+                let _ = check_utf8_at(&self.src[chunk..qc], self.abs_off(chunk))?;
                 self.pos += 1;
                 let span = if multi_or_esc {
                     scratch.extend_from_slice(&self.src[chunk..qc]);
@@ -1288,7 +1287,7 @@ impl<'a> YamlParser<'a> {
                 });
             }
             if c == b'\\' && q == b'"' {
-                let _ = validate_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
+                let _ = check_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
                 if !multi_or_esc {
                     scratch.extend_from_slice(&self.src[raw_start..self.pos]);
                     multi_or_esc = true;
@@ -1312,7 +1311,7 @@ impl<'a> YamlParser<'a> {
                 continue;
             }
             if is_yaml_eol(c) {
-                let _ = validate_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
+                let _ = check_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
                 if !multi_or_esc {
                     scratch.extend_from_slice(&self.src[raw_start..self.pos]);
                     multi_or_esc = true;
@@ -1362,7 +1361,7 @@ impl<'a> YamlParser<'a> {
                 continue;
             }
             if is_yaml_forbidden_ctrl(c) {
-                let _ = validate_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
+                let _ = check_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
                 return Err(Error::new(
                     ErrorCode::InvalidSyntax,
                     self.abs_off(self.pos),
@@ -1371,7 +1370,7 @@ impl<'a> YamlParser<'a> {
             }
             self.pos += 1;
         }
-        let _ = validate_utf8_at(&self.src[chunk..], self.abs_off(chunk))?;
+        let _ = check_utf8_at(&self.src[chunk..], self.abs_off(chunk))?;
         Err(Error::new(
             ErrorCode::UnclosedQuote,
             self.abs_off(q_open),
@@ -1486,7 +1485,7 @@ impl<'a> YamlParser<'a> {
                 self.pos += 1;
             }
             let sl_len = self.pos - cb;
-            let _ = validate_utf8_at(&self.src[cb..cb + sl_len], self.abs_off(cb))?;
+            let _ = check_utf8_at(&self.src[cb..cb + sl_len], self.abs_off(cb))?;
             let _ = self.consume_newline();
             let more = sp > content_ind || (sl_len > 0 && self.src[cb] == b'\t');
             blines.push(BlockLine {
@@ -1579,7 +1578,7 @@ impl<'a> YamlParser<'a> {
                 break;
             }
             if is_yaml_forbidden_ctrl(c) {
-                let _ = validate_utf8_at(&self.src[seg_start..self.pos], self.abs_off(seg_start))?;
+                let _ = check_utf8_at(&self.src[seg_start..self.pos], self.abs_off(seg_start))?;
                 return Err(Error::new(
                     ErrorCode::InvalidSyntax,
                     self.abs_off(self.pos),
@@ -1602,7 +1601,7 @@ impl<'a> YamlParser<'a> {
         while seg_end > seg_start && is_yaml_ws(self.src[seg_end - 1]) {
             seg_end -= 1;
         }
-        let _ = validate_utf8_at(&self.src[seg_start..seg_end], self.abs_off(seg_start))?;
+        let _ = check_utf8_at(&self.src[seg_start..seg_end], self.abs_off(seg_start))?;
         Ok((seg_end, hit_colon))
     }
 
@@ -2675,7 +2674,7 @@ impl<'a> YamlParser<'a> {
 /// Validates YAML 1.2.2 input without constructing a DOM tape.
 pub fn validate_yaml(raw: &[u8]) -> Result<()> {
     Document::check_input_size(raw.len())?;
-    let (sv, bom) = strip_utf8_bom(raw);
+    let (sv, bom) = strip_bom(raw);
     let mut parser = YamlParser::new(raw, sv, bom);
     let _ = parser.parse_stream()?;
     Ok(())
@@ -2684,7 +2683,7 @@ pub fn validate_yaml(raw: &[u8]) -> Result<()> {
 /// Parses YAML 1.2.2 input into `doc` using 16-byte zero-copy spans.
 pub fn parse_yaml_into<'a>(doc: &mut Document<'a>, raw: &'a [u8]) -> Result<()> {
     Document::check_input_size(raw.len())?;
-    let (sv, bom) = strip_utf8_bom(raw);
+    let (sv, bom) = strip_bom(raw);
     let mut parser = YamlParser::new(raw, sv, bom);
     let root_id = parser.parse_stream()?;
     doc.reset_for_input(raw, Format::Yaml, parser.tree.nodes.len() + 8);

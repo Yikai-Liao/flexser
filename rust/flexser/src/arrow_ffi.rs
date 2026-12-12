@@ -8,7 +8,6 @@ use std::ptr;
 
 use crate::core::columnar::{ColumnBuffer, ColumnView, NamedColumn, RecordBatchView, StructBatch};
 use crate::core::error::{Error, ErrorCode, Result};
-use crate::core::simd_scan::validate_utf8_at;
 
 /// Standard ABI-stable Apache Arrow C Data Interface schema descriptor.
 #[repr(C)]
@@ -461,7 +460,13 @@ pub(crate) unsafe fn import_batch_view_from_c<'a>(
                     // SAFETY: `dp` is non-null and covers `byte_end` bytes.
                     unsafe { std::slice::from_raw_parts(dp, byte_end) }
                 };
-                let _ = validate_utf8_at(&data[offs[0] as usize..byte_end], ci)?;
+                if let Err(e) = std::str::from_utf8(&data[offs[0] as usize..byte_end]) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidUtf8,
+                        ci + e.valid_up_to(),
+                        "invalid UTF-8",
+                    ));
+                }
                 ColumnView::Utf8 {
                     offsets: offs,
                     data,

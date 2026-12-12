@@ -7,9 +7,11 @@
 use std::borrow::Cow;
 
 use crate::core::error::{Error, ErrorCode, Result};
-use crate::core::simd_scan::strip_utf8_bom;
+use crate::core::prim::num::{ParsedNum, Radix, parse_f64, parse_int, parse_radix_f64};
+use crate::core::prim::pack::{Endian, read_u32, read_u64};
+use crate::core::prim::utf8::strip_bom;
 
-/// Supported wire formats in the unified Flexser runtime, synchronized with C++ `flexser::Format`.
+/// Supported wire formats in the unified Flexser runtime.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -49,9 +51,9 @@ pub enum Format {
     Ndjson = 16,
 }
 
-/// Detects [`Format`] from leading lexical structure, synchronized with C++ `flexser::detect_format`.
+/// Detects [`Format`] from leading lexical structure.
 pub fn detect_format(raw: &[u8]) -> Format {
-    let (src, _) = strip_utf8_bom(raw);
+    let (src, _) = strip_bom(raw);
     let mut pos = 0usize;
     while pos < src.len() {
         while pos < src.len() && src[pos] <= 0x20 {
@@ -1021,10 +1023,8 @@ impl<'doc> Iterator for AttributeIter<'doc> {
                     return None;
                 }
                 *remaining -= 1;
-                let nlen =
-                    u32::from_le_bytes(arena[*cursor..*cursor + 4].try_into().ok()?) as usize;
-                let vlen =
-                    u32::from_le_bytes(arena[*cursor + 4..*cursor + 8].try_into().ok()?) as usize;
+                let nlen = read_u32(arena, *cursor, Endian::Little)? as usize;
+                let vlen = read_u32(arena, *cursor + 4, Endian::Little)? as usize;
                 *cursor += 8;
                 let name = std::str::from_utf8(&arena[*cursor..*cursor + nlen]).ok()?;
                 *cursor += nlen;
@@ -1134,7 +1134,7 @@ impl ScopedKeyTable {
 }
 
 #[inline]
-fn split_sign_and_radix(s: &str) -> (bool, u32, &str) {
+fn split_sign_and_radix(s: &str) -> (bool, Radix, &str) {
     let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
         (true, r)
     } else if let Some(r) = s.strip_prefix('+') {
@@ -1143,40 +1143,29 @@ fn split_sign_and_radix(s: &str) -> (bool, u32, &str) {
         (false, s)
     };
     if let Some(d) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
-        (neg, 16, d)
+        (neg, Radix::Hex, d)
     } else if let Some(d) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
-        (neg, 8, d)
+        (neg, Radix::Oct, d)
     } else if let Some(d) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
-        (neg, 2, d)
+        (neg, Radix::Bin, d)
     } else {
-        (neg, 10, rest)
+        (neg, Radix::Dec, rest)
     }
 }
 
 #[inline]
-fn parse_radix_mag_u64(radix: u32, digits: &str) -> Option<u64> {
-    if digits.is_empty() {
+fn parse_radix_mag(radix: Radix, digits: &str) -> Option<u64> {
+    if digits
+        .as_bytes()
+        .first()
+        .is_some_and(|b| matches!(b, b'+' | b'-'))
+    {
         return None;
     }
-    let mut acc = 0u64;
-    let mut saw_digit = false;
-    for b in digits.bytes() {
-        if b == b'_' {
-            continue;
-        }
-        let nib = match b {
-            b'0'..=b'9' => (b - b'0') as u32,
-            b'a'..=b'f' => (b - b'a' + 10) as u32,
-            b'A'..=b'F' => (b - b'A' + 10) as u32,
-            _ => return None,
-        };
-        if nib >= radix {
-            return None;
-        }
-        saw_digit = true;
-        acc = acc.checked_mul(radix as u64)?.checked_add(nib as u64)?;
+    match parse_int(digits.as_bytes(), radix, true)? {
+        ParsedNum::I64(v) => u64::try_from(v).ok(),
+        ParsedNum::U64(v) => Some(v),
     }
-    saw_digit.then_some(acc)
 }
 
 #[inline]
@@ -1185,13 +1174,13 @@ fn parse_radix_or_sep_u64(s: &str) -> Option<u64> {
     if neg {
         return None;
     }
-    parse_radix_mag_u64(radix, digits)
+    parse_radix_mag(radix, digits)
 }
 
 #[inline]
 fn parse_radix_or_sep_i64(s: &str) -> Option<i64> {
     let (neg, radix, digits) = split_sign_and_radix(s);
-    let mag = parse_radix_mag_u64(radix, digits)?;
+    let mag = parse_radix_mag(radix, digits)?;
     if neg {
         if mag == (i64::MAX as u64) + 1 {
             Some(i64::MIN)
@@ -1200,10 +1189,8 @@ fn parse_radix_or_sep_i64(s: &str) -> Option<i64> {
         } else {
             None
         }
-    } else if mag <= i64::MAX as u64 {
-        Some(mag as i64)
     } else {
-        None
+        i64::try_from(mag).ok()
     }
 }
 
@@ -1211,28 +1198,15 @@ fn parse_radix_or_sep_i64(s: &str) -> Option<i64> {
 fn parse_extended_f64(s: &str, kind: NodeKind) -> Option<f64> {
     if kind == NodeKind::Int {
         let (neg, radix, digits) = split_sign_and_radix(s);
-        if digits.is_empty() {
+        if digits
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b'+' | b'-'))
+        {
             return None;
         }
-        let mut acc = 0.0f64;
-        let mut saw_digit = false;
-        for b in digits.bytes() {
-            if b == b'_' {
-                continue;
-            }
-            let nib = match b {
-                b'0'..=b'9' => (b - b'0') as u32,
-                b'a'..=b'f' => (b - b'a' + 10) as u32,
-                b'A'..=b'F' => (b - b'A' + 10) as u32,
-                _ => return None,
-            };
-            if nib >= radix {
-                return None;
-            }
-            saw_digit = true;
-            acc = acc * (radix as f64) + (nib as f64);
-        }
-        return saw_digit.then_some(if neg { -acc } else { acc });
+        let mag = parse_radix_f64(digits.as_bytes(), radix, true)?;
+        return Some(if neg { -mag } else { mag });
     }
     let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
         (true, r)
@@ -1251,11 +1225,7 @@ fn parse_extended_f64(s: &str, kind: NodeKind) -> Option<f64> {
     if s.eq_ignore_ascii_case(".nan") {
         return Some(f64::NAN);
     }
-    if s.contains('_') {
-        let cleaned: String = s.chars().filter(|&c| c != '_').collect();
-        return cleaned.parse::<f64>().ok();
-    }
-    None
+    parse_f64(s.as_bytes(), true)
 }
 
 #[inline(always)]
@@ -1275,7 +1245,7 @@ pub(crate) fn hash_key_bytes(key: &[u8]) -> u64 {
 fn mix_key_hash(first8: u64, key: &[u8]) -> u64 {
     let mut h = first8 ^ ((key.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     if key.len() > 8 {
-        let tail = u64::from_le_bytes(key[key.len() - 8..].try_into().unwrap_or([0; 8]));
+        let tail = read_u64(key, key.len() - 8, Endian::Little).unwrap_or(0);
         h ^= tail.rotate_left(29);
         if key.len() > 16 {
             for chunk in key[8..key.len() - 8].chunks(8) {

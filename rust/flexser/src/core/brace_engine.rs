@@ -4,13 +4,26 @@
 //! `JSON`, `NDJSON`, ECMA-51 `JSON5`, and `Hjson` over zero-DOM validation and the 16-byte
 //! zero-copy [`Document`] tape.
 
-use fearless_simd::Level;
-
 use crate::core::error::{Error, ErrorCode, Result};
-use crate::core::escape::{decode_hex2_u8, decode_utf16_escape};
-use crate::core::simd_scan::{
-    find_byte, find_quoted_stop, skip_json_ws, strip_utf8_bom, validate_utf8_at,
-};
+use crate::core::prim::num::{format_i64, format_u64};
+use crate::core::prim::scan::{ByteSet, Lut16, find_in_set, skip_in_set};
+use crate::core::prim::utf8::{check_utf8_at, decode_hex2_at, decode_utf16_pair_at, strip_bom};
+
+const NL_LUT: Lut16 = Lut16::from_set(ByteSet::byte(b'\n'));
+const ASCII_WS4_LUT: Lut16 = Lut16::from_set(ByteSet::from_bytes(b" \t\r\n"));
+const DQUOTE_STOP_LUT: Lut16 =
+    Lut16::from_set(ByteSet::range(0x00, 0x1F).union(ByteSet::two(b'"', b'\\')));
+const SQUOTE_STOP_LUT: Lut16 =
+    Lut16::from_set(ByteSet::range(0x00, 0x1F).union(ByteSet::two(b'\'', b'\\')));
+
+#[inline(always)]
+fn find_quoted_stop(bytes: &[u8], quote_byte: u8) -> usize {
+    if quote_byte == b'\'' {
+        find_in_set(bytes, &SQUOTE_STOP_LUT)
+    } else {
+        find_in_set(bytes, &DQUOTE_STOP_LUT)
+    }
+}
 use crate::core::tape::{Document, Format, Node, NodeKind, RawSpan, TapeNode};
 
 /// Configurable structural limits for brace-delimited text parsers.
@@ -295,14 +308,13 @@ fn unicode_ws_len(bytes: &[u8]) -> (usize, bool) {
 
 #[inline]
 fn skip_trivia(
-    level: Level,
     src: &[u8],
     mut pos: usize,
     base_off: usize,
     spec: BraceSpec,
 ) -> Result<(usize, bool)> {
     if spec.is_strict_json() {
-        return Ok((skip_json_ws(src, pos), false));
+        return Ok(((pos + skip_in_set(&src[pos..], &ASCII_WS4_LUT)), false));
     }
     let mut saw_nl = false;
     while pos < src.len() {
@@ -316,8 +328,8 @@ fn skip_trivia(
             0x0B | 0x0C if spec.vtab_ff_ws => pos += 1,
             b'#' if spec.hash_comment => {
                 let start = pos;
-                let rel = find_byte(level, &src[pos..], b'\n').unwrap_or(src.len() - pos);
-                let _ = validate_utf8_at(&src[start..start + rel], base_off + start)?;
+                let rel = find_in_set(&src[pos..], &NL_LUT);
+                let _ = check_utf8_at(&src[start..start + rel], base_off + start)?;
                 pos += rel;
             }
             b'/' if pos + 1 < src.len() && src[pos + 1] == b'/' && spec.slash_line_comment => {
@@ -338,7 +350,7 @@ fn skip_trivia(
                     }
                     pos += 1;
                 }
-                let _ = validate_utf8_at(&src[comment_start..pos], base_off + comment_start)?;
+                let _ = check_utf8_at(&src[comment_start..pos], base_off + comment_start)?;
                 let _ = start;
             }
             b'/' if pos + 1 < src.len() && src[pos + 1] == b'*' && spec.slash_block_comment => {
@@ -348,7 +360,7 @@ fn skip_trivia(
                 let mut closed = false;
                 while pos + 1 < src.len() {
                     if src[pos] == b'*' && src[pos + 1] == b'/' {
-                        let _ = validate_utf8_at(&src[body_start..pos], base_off + body_start)?;
+                        let _ = check_utf8_at(&src[body_start..pos], base_off + body_start)?;
                         pos += 2;
                         closed = true;
                         break;
@@ -365,7 +377,7 @@ fn skip_trivia(
                     pos += 1;
                 }
                 if !closed {
-                    let _ = validate_utf8_at(&src[body_start..], base_off + body_start)?;
+                    let _ = check_utf8_at(&src[body_start..], base_off + body_start)?;
                     return Err(Error::new(
                         ErrorCode::UnclosedComment,
                         base_off + open_pos,
@@ -399,7 +411,6 @@ fn is_allowed_raw_ctrl(b: u8, spec: BraceSpec) -> bool {
 }
 
 fn scan_quoted_string<S: BraceSink>(
-    level: Level,
     src: &[u8],
     quote_pos: usize,
     base_off: usize,
@@ -410,10 +421,10 @@ fn scan_quoted_string<S: BraceSink>(
     let start = quote_pos + 1;
     let mut scan_from = start;
     let hit = loop {
-        let rel = find_quoted_stop(level, &src[scan_from..], quote_byte);
+        let rel = find_quoted_stop(&src[scan_from..], quote_byte);
         let h = scan_from + rel;
         if h >= src.len() {
-            let _ = validate_utf8_at(&src[start..], base_off + start)?;
+            let _ = check_utf8_at(&src[start..], base_off + start)?;
             return Err(Error::new(
                 ErrorCode::UnclosedQuote,
                 base_off + quote_pos,
@@ -430,7 +441,7 @@ fn scan_quoted_string<S: BraceSink>(
 
     let b = src[hit];
     if b == quote_byte {
-        let _ = validate_utf8_at(&src[start..hit], base_off + start)?;
+        let _ = check_utf8_at(&src[start..hit], base_off + start)?;
         return Ok((
             RawSpan {
                 off: (base_off + start) as u32,
@@ -441,7 +452,7 @@ fn scan_quoted_string<S: BraceSink>(
         ));
     }
     if b < 0x20 {
-        let _ = validate_utf8_at(&src[start..hit], base_off + start)?;
+        let _ = check_utf8_at(&src[start..hit], base_off + start)?;
         return Err(Error::new(
             ErrorCode::InvalidSyntax,
             base_off + hit,
@@ -449,7 +460,7 @@ fn scan_quoted_string<S: BraceSink>(
         ));
     }
 
-    let _ = validate_utf8_at(&src[start..hit], base_off + start)?;
+    let _ = check_utf8_at(&src[start..hit], base_off + start)?;
     let arena_start = if sink.needs_unescape_buf() {
         let arena = sink.unescape_scratch().expect("arena available");
         let off = arena.len() as u32;
@@ -510,7 +521,7 @@ fn scan_quoted_string<S: BraceSink>(
                 ));
             }
             b'x' if spec.json5_escapes => {
-                let byte_val = decode_hex2_u8(&src[cur..], base_off + cur)?;
+                let byte_val = decode_hex2_at(&src[cur..], base_off + cur)?;
                 cur += 2;
                 let ch = char::from(byte_val);
                 ch.encode_utf8(&mut utf8_buf).as_bytes()
@@ -531,7 +542,7 @@ fn scan_quoted_string<S: BraceSink>(
                 b""
             }
             b'u' => {
-                let (encoded, consumed) = decode_utf16_escape(
+                let (encoded, consumed) = decode_utf16_pair_at(
                     &src[cur..],
                     base_off + cur,
                     base_off + esc_pos,
@@ -545,7 +556,7 @@ fn scan_quoted_string<S: BraceSink>(
                     single_buf[0] = other;
                     &single_buf
                 } else {
-                    let tail = validate_utf8_at(&src[cur - 1..], base_off + cur - 1)?;
+                    let tail = check_utf8_at(&src[cur - 1..], base_off + cur - 1)?;
                     let first_ch = tail.chars().next().expect("non-empty UTF-8");
                     cur += first_ch.len_utf8() - 1;
                     first_ch.encode_utf8(&mut utf8_buf).as_bytes()
@@ -568,10 +579,10 @@ fn scan_quoted_string<S: BraceSink>(
         let seg_start = cur;
         let mut s_from = seg_start;
         let next_hit = loop {
-            let rel = find_quoted_stop(level, &src[s_from..], quote_byte);
+            let rel = find_quoted_stop(&src[s_from..], quote_byte);
             let nh = s_from + rel;
             if nh >= src.len() {
-                let _ = validate_utf8_at(&src[seg_start..], base_off + seg_start)?;
+                let _ = check_utf8_at(&src[seg_start..], base_off + seg_start)?;
                 return Err(Error::new(
                     ErrorCode::UnclosedQuote,
                     base_off + quote_pos,
@@ -585,7 +596,7 @@ fn scan_quoted_string<S: BraceSink>(
             }
             break nh;
         };
-        let _ = validate_utf8_at(&src[seg_start..next_hit], base_off + seg_start)?;
+        let _ = check_utf8_at(&src[seg_start..next_hit], base_off + seg_start)?;
         let nb = src[next_hit];
         if nb < 0x20 {
             return Err(Error::new(
@@ -647,7 +658,7 @@ fn scan_triple_single_multiline<S: BraceSink>(
 
     let content_start = cur;
     let Some(close_rel) = src[content_start..].windows(3).position(|w| w == b"'''") else {
-        let _ = validate_utf8_at(&src[content_start..], base_off + content_start)?;
+        let _ = check_utf8_at(&src[content_start..], base_off + content_start)?;
         return Err(Error::new(
             ErrorCode::UnclosedQuote,
             base_off + open_pos,
@@ -656,7 +667,7 @@ fn scan_triple_single_multiline<S: BraceSink>(
     };
     let close_pos = content_start + close_rel;
     let body = &src[content_start..close_pos];
-    let _ = validate_utf8_at(body, base_off + content_start)?;
+    let _ = check_utf8_at(body, base_off + content_start)?;
 
     if !at_line_start && !body.contains(&b'\n') && !body.contains(&b'\r') {
         return Ok((
@@ -745,7 +756,7 @@ fn scan_ecma_ident_key<S: BraceSink>(
     if b0 != b'\\' && !is_ascii_ecma_start(b0) && (b0 < 0x80 || unicode_ws_len(&src[pos..]).0 != 0)
     {
         if b0 >= 0x80 {
-            let _ = validate_utf8_at(&src[pos..(pos + 4).min(src.len())], base_off + pos)?;
+            let _ = check_utf8_at(&src[pos..(pos + 4).min(src.len())], base_off + pos)?;
         }
         return Err(Error::new(
             ErrorCode::InvalidSyntax,
@@ -768,7 +779,7 @@ fn scan_ecma_ident_key<S: BraceSink>(
             continue;
         }
         if b >= 0x80 && unicode_ws_len(&src[pos..]).0 == 0 {
-            let tail = validate_utf8_at(&src[pos..], base_off + pos)?;
+            let tail = check_utf8_at(&src[pos..], base_off + pos)?;
             let ch = tail.chars().next().expect("non-empty UTF-8");
             if !ch.is_alphanumeric()
                 && ch != '_'
@@ -788,7 +799,7 @@ fn scan_ecma_ident_key<S: BraceSink>(
             break;
         }
         if !has_escape {
-            let _ = validate_utf8_at(&src[start..pos], base_off + start)?;
+            let _ = check_utf8_at(&src[start..pos], base_off + start)?;
             scratch.extend_from_slice(&src[start..pos]);
             has_escape = true;
         }
@@ -801,7 +812,7 @@ fn scan_ecma_ident_key<S: BraceSink>(
             ));
         }
         pos += 2;
-        let (encoded, consumed) = decode_utf16_escape(
+        let (encoded, consumed) = decode_utf16_pair_at(
             &src[pos..],
             base_off + pos,
             base_off + esc_pos,
@@ -839,7 +850,7 @@ fn scan_ecma_ident_key<S: BraceSink>(
                 "empty JSON5 identifier key",
             ));
         }
-        let _ = validate_utf8_at(&src[start..pos], base_off + start)?;
+        let _ = check_utf8_at(&src[start..pos], base_off + start)?;
         return Ok((
             RawSpan {
                 off: (base_off + start) as u32,
@@ -889,7 +900,7 @@ fn scan_hjson_quoteless_key(src: &[u8], start: usize, base_off: usize) -> Result
         pos += 1;
     }
     if pos >= src.len() || src[pos] != b':' {
-        let _ = validate_utf8_at(&src[start..pos], base_off + start)?;
+        let _ = check_utf8_at(&src[start..pos], base_off + start)?;
         return Err(Error::new(
             ErrorCode::InvalidSyntax,
             base_off + start,
@@ -914,7 +925,7 @@ fn scan_hjson_quoteless_key(src: &[u8], start: usize, base_off: usize) -> Result
             "invalid tab character inside Hjson quoteless key",
         ));
     }
-    let _ = validate_utf8_at(&src[start..start + len], base_off + start)?;
+    let _ = check_utf8_at(&src[start..start + len], base_off + start)?;
     Ok((
         RawSpan {
             off: (base_off + start) as u32,
@@ -1167,7 +1178,7 @@ fn scan_hjson_bare_scalar(
     while slen > 0 && matches!(src[start + slen - 1], b' ' | b'\t') {
         slen -= 1;
     }
-    let _ = validate_utf8_at(&src[start..start + slen], base_off + start)?;
+    let _ = check_utf8_at(&src[start..start + slen], base_off + start)?;
     Ok((
         NodeKind::String,
         RawSpan {
@@ -1181,7 +1192,6 @@ fn scan_hjson_bare_scalar(
 }
 
 fn parse_object_key<S: BraceSink>(
-    level: Level,
     src: &[u8],
     pos: usize,
     base_off: usize,
@@ -1204,12 +1214,12 @@ fn parse_object_key<S: BraceSink>(
                 "multiline ''' string is not permitted as an object key",
             ));
         }
-        scan_quoted_string(level, src, pos, base_off, spec, sink)?
+        scan_quoted_string(src, pos, base_off, spec, sink)?
     } else {
         match spec.key_mode {
             BraceKeyMode::DoubleQuotedOnly => {
                 if b >= 0x80 {
-                    let _ = validate_utf8_at(&src[pos..(pos + 4).min(src.len())], base_off + pos)?;
+                    let _ = check_utf8_at(&src[pos..(pos + 4).min(src.len())], base_off + pos)?;
                 }
                 return Err(Error::new(
                     ErrorCode::InvalidSyntax,
@@ -1222,7 +1232,7 @@ fn parse_object_key<S: BraceSink>(
         }
     };
 
-    let (colon_pos, _) = skip_trivia(level, src, after_key, base_off, spec)?;
+    let (colon_pos, _) = skip_trivia(src, after_key, base_off, spec)?;
     if colon_pos >= src.len() {
         return Err(Error::new(
             ErrorCode::UnexpectedEof,
@@ -1237,12 +1247,11 @@ fn parse_object_key<S: BraceSink>(
             "expected ':' after object key",
         ));
     }
-    let (val_pos, _) = skip_trivia(level, src, colon_pos + 1, base_off, spec)?;
+    let (val_pos, _) = skip_trivia(src, colon_pos + 1, base_off, spec)?;
     Ok((key_span, val_pos))
 }
 
 fn looks_like_braceless_root(
-    level: Level,
     src: &[u8],
     pos: usize,
     base_off: usize,
@@ -1260,7 +1269,7 @@ fn looks_like_braceless_root(
     }
     let after_key = if b == b'"' || (spec.allow_single_quote && b == b'\'') {
         let mut probe_sink = ValidateBraceSink;
-        match scan_quoted_string(level, src, pos, base_off, spec, &mut probe_sink) {
+        match scan_quoted_string(src, pos, base_off, spec, &mut probe_sink) {
             Ok((_, next)) => next,
             Err(_) => return Ok(false),
         }
@@ -1270,12 +1279,11 @@ fn looks_like_braceless_root(
             Err(_) => return Ok(false),
         }
     };
-    let (colon_pos, _) = skip_trivia(level, src, after_key, base_off, spec)?;
+    let (colon_pos, _) = skip_trivia(src, after_key, base_off, spec)?;
     Ok(colon_pos < src.len() && src[colon_pos] == b':')
 }
 
 fn parse_brace_unit<S: BraceSink>(
-    level: Level,
     src: &[u8],
     origin: (usize, u32),
     spec: BraceSpec,
@@ -1285,7 +1293,7 @@ fn parse_brace_unit<S: BraceSink>(
 ) -> Result<()> {
     let (base_off, initial_parent) = origin;
     stack.clear();
-    let (mut pos, _) = skip_trivia(level, src, 0, base_off, spec)?;
+    let (mut pos, _) = skip_trivia(src, 0, base_off, spec)?;
     if pos >= src.len() {
         return Err(Error::new(
             ErrorCode::UnexpectedEof,
@@ -1297,13 +1305,13 @@ fn parse_brace_unit<S: BraceSink>(
     let mut current_parent = initial_parent;
     let mut pending_key = RawSpan::default();
 
-    if spec.allow_braceless_root && looks_like_braceless_root(level, src, pos, base_off, spec)? {
+    if spec.allow_braceless_root && looks_like_braceless_root(src, pos, base_off, spec)? {
         let obj_idx = sink.open_container(NodeKind::Object, current_parent, RawSpan::default());
         stack.push(StackFrame::Object {
             node_idx: obj_idx,
             braceless: true,
         });
-        let (kspan, next_pos) = parse_object_key(level, src, pos, base_off, spec, sink)?;
+        let (kspan, next_pos) = parse_object_key(src, pos, base_off, spec, sink)?;
         pending_key = kspan;
         current_parent = obj_idx;
         pos = next_pos;
@@ -1328,7 +1336,7 @@ fn parse_brace_unit<S: BraceSink>(
                     ));
                 }
                 let obj_idx = sink.open_container(NodeKind::Object, current_parent, pending_key);
-                let (p_after, _) = skip_trivia(level, src, pos + 1, base_off, spec)?;
+                let (p_after, _) = skip_trivia(src, pos + 1, base_off, spec)?;
                 pos = p_after;
                 if pos >= src.len() {
                     return Err(Error::new(
@@ -1345,8 +1353,7 @@ fn parse_brace_unit<S: BraceSink>(
                         node_idx: obj_idx,
                         braceless: false,
                     });
-                    let (kspan, next_pos) =
-                        parse_object_key(level, src, pos, base_off, spec, sink)?;
+                    let (kspan, next_pos) = parse_object_key(src, pos, base_off, spec, sink)?;
                     pending_key = kspan;
                     current_parent = obj_idx;
                     pos = next_pos;
@@ -1362,7 +1369,7 @@ fn parse_brace_unit<S: BraceSink>(
                     ));
                 }
                 let arr_idx = sink.open_container(NodeKind::Array, current_parent, pending_key);
-                let (p_after, _) = skip_trivia(level, src, pos + 1, base_off, spec)?;
+                let (p_after, _) = skip_trivia(src, pos + 1, base_off, spec)?;
                 pos = p_after;
                 if pos >= src.len() {
                     return Err(Error::new(
@@ -1387,12 +1394,12 @@ fn parse_brace_unit<S: BraceSink>(
                 pos = next_pos;
             }
             b'"' => {
-                let (vspan, next_pos) = scan_quoted_string(level, src, pos, base_off, spec, sink)?;
+                let (vspan, next_pos) = scan_quoted_string(src, pos, base_off, spec, sink)?;
                 sink.emit_leaf(NodeKind::String, current_parent, pending_key, vspan, false);
                 pos = next_pos;
             }
             b'\'' if spec.allow_single_quote => {
-                let (vspan, next_pos) = scan_quoted_string(level, src, pos, base_off, spec, sink)?;
+                let (vspan, next_pos) = scan_quoted_string(src, pos, base_off, spec, sink)?;
                 sink.emit_leaf(NodeKind::String, current_parent, pending_key, vspan, false);
                 pos = next_pos;
             }
@@ -1490,7 +1497,7 @@ fn parse_brace_unit<S: BraceSink>(
             }
             _ => {
                 if b >= 0x80 {
-                    let _ = validate_utf8_at(&src[pos..(pos + 4).min(src.len())], base_off + pos)?;
+                    let _ = check_utf8_at(&src[pos..(pos + 4).min(src.len())], base_off + pos)?;
                 }
                 return Err(Error::new(
                     ErrorCode::InvalidSyntax,
@@ -1502,10 +1509,10 @@ fn parse_brace_unit<S: BraceSink>(
 
         loop {
             let Some(&frame) = stack.last() else {
-                let (end_pos, _) = skip_trivia(level, src, pos, base_off, spec)?;
+                let (end_pos, _) = skip_trivia(src, pos, base_off, spec)?;
                 if end_pos != src.len() {
                     if src[end_pos] >= 0x80 {
-                        let _ = validate_utf8_at(
+                        let _ = check_utf8_at(
                             &src[end_pos..(end_pos + 4).min(src.len())],
                             base_off + end_pos,
                         )?;
@@ -1519,7 +1526,7 @@ fn parse_brace_unit<S: BraceSink>(
                 return Ok(());
             };
 
-            let (next_p, saw_nl) = skip_trivia(level, src, pos, base_off, spec)?;
+            let (next_p, saw_nl) = skip_trivia(src, pos, base_off, spec)?;
             pos = next_p;
 
             match frame {
@@ -1546,7 +1553,7 @@ fn parse_brace_unit<S: BraceSink>(
                         continue;
                     }
                     if src[pos] == b',' {
-                        let (after_c, _) = skip_trivia(level, src, pos + 1, base_off, spec)?;
+                        let (after_c, _) = skip_trivia(src, pos + 1, base_off, spec)?;
                         pos = after_c;
                         if spec.allow_trailing_comma {
                             if braceless && pos >= src.len() {
@@ -1561,16 +1568,14 @@ fn parse_brace_unit<S: BraceSink>(
                                 continue;
                             }
                         }
-                        let (kspan, next_pos) =
-                            parse_object_key(level, src, pos, base_off, spec, sink)?;
+                        let (kspan, next_pos) = parse_object_key(src, pos, base_off, spec, sink)?;
                         pending_key = kspan;
                         current_parent = node_idx;
                         pos = next_pos;
                         continue 'parse_value;
                     }
                     if spec.allow_newline_sep && saw_nl {
-                        let (kspan, next_pos) =
-                            parse_object_key(level, src, pos, base_off, spec, sink)?;
+                        let (kspan, next_pos) = parse_object_key(src, pos, base_off, spec, sink)?;
                         pending_key = kspan;
                         current_parent = node_idx;
                         pos = next_pos;
@@ -1597,7 +1602,7 @@ fn parse_brace_unit<S: BraceSink>(
                         continue;
                     }
                     if src[pos] == b',' {
-                        let (after_c, _) = skip_trivia(level, src, pos + 1, base_off, spec)?;
+                        let (after_c, _) = skip_trivia(src, pos + 1, base_off, spec)?;
                         pos = after_c;
                         if pos >= src.len() {
                             return Err(Error::new(
@@ -1643,15 +1648,13 @@ fn parse_brace_unit<S: BraceSink>(
 pub fn validate_brace(raw: &[u8], spec: BraceSpec, opts: BraceParseOptions) -> Result<()> {
     Document::check_input_size(raw.len())?;
     let (sv, bom) = if spec.strip_utf8_bom {
-        strip_utf8_bom(raw)
+        strip_bom(raw)
     } else {
         (raw, 0)
     };
-    let level = Level::new();
     let mut sink = ValidateBraceSink;
     let mut stack = Vec::with_capacity(32);
     parse_brace_unit(
-        level,
         sv,
         (bom, TapeNode::NULL_IDX),
         spec,
@@ -1670,17 +1673,15 @@ pub fn parse_brace_into<'a>(
 ) -> Result<()> {
     Document::check_input_size(raw.len())?;
     let (sv, bom) = if spec.strip_utf8_bom {
-        strip_utf8_bom(raw)
+        strip_bom(raw)
     } else {
         (raw, 0)
     };
     let est = (raw.len() / 2) + 8;
     doc.reset_for_input(raw, spec.format, est);
-    let level = Level::new();
     let mut sink = TapeBraceSink { doc };
     let mut stack = Vec::with_capacity(32);
     parse_brace_unit(
-        level,
         sv,
         (bom, TapeNode::NULL_IDX),
         spec,
@@ -1744,11 +1745,10 @@ where
     F: FnMut(&[u8], usize) -> Result<()>,
 {
     Document::check_input_size(raw.len())?;
-    let (sv, bom) = strip_utf8_bom(raw);
-    let level = Level::new();
+    let (sv, bom) = strip_bom(raw);
     let mut pos = 0usize;
     while pos < sv.len() {
-        let rel_nl = find_byte(level, &sv[pos..], b'\n').unwrap_or(sv.len() - pos);
+        let rel_nl = find_in_set(&sv[pos..], &NL_LUT);
         let mut line = &sv[pos..pos + rel_nl];
         let line_off = bom + pos;
         pos += if pos + rel_nl < sv.len() {
@@ -1759,7 +1759,7 @@ where
         if line.last() == Some(&b'\r') {
             line = &line[..line.len() - 1];
         }
-        if skip_json_ws(line, 0) == line.len() {
+        if skip_in_set(line, &ASCII_WS4_LUT) == line.len() {
             continue;
         }
         on_line(line, line_off)?;
@@ -1769,12 +1769,10 @@ where
 
 /// Validates an NDJSON byte stream without allocating a DOM tape.
 pub fn validate_ndjson(raw: &[u8], opts: BraceParseOptions) -> Result<()> {
-    let level = Level::new();
     let mut sink = ValidateBraceSink;
     let mut stack = Vec::with_capacity(32);
     for_each_ndjson_line(raw, |line, line_off| {
         parse_brace_unit(
-            level,
             line,
             (line_off, TapeNode::NULL_IDX),
             JSON_SPEC,
@@ -1802,13 +1800,11 @@ pub fn parse_ndjson_into<'a>(
         0,
         false,
     );
-    let level = Level::new();
     let mut stack = Vec::with_capacity(32);
     {
         let mut sink = TapeBraceSink { doc };
         for_each_ndjson_line(raw, |line, line_off| {
             parse_brace_unit(
-                level,
                 line,
                 (line_off, root_idx),
                 JSON_SPEC,
@@ -1826,33 +1822,39 @@ pub fn parse_ndjson_into<'a>(
 pub fn write_escaped_json_str(s: &str, out: &mut String) {
     out.push('"');
     let bytes = s.as_bytes();
-    let mut clean_start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        let esc: Option<&str> = match b {
-            b'"' => Some("\\\""),
-            b'\\' => Some("\\\\"),
-            b'\x08' => Some("\\b"),
-            b'\x0C' => Some("\\f"),
-            b'\n' => Some("\\n"),
-            b'\r' => Some("\\r"),
-            b'\t' => Some("\\t"),
-            0x00..=0x1F => None,
-            _ => continue,
-        };
-        if clean_start < i {
-            out.push_str(&s[clean_start..i]);
-        }
-        match esc {
-            Some(seq) => out.push_str(seq),
-            None => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", b);
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let rel = find_in_set(&bytes[pos..], &DQUOTE_STOP_LUT);
+        if rel > 0 {
+            out.push_str(&s[pos..pos + rel]);
+            pos += rel;
+            if pos >= bytes.len() {
+                break;
             }
         }
-        clean_start = i + 1;
-    }
-    if clean_start < bytes.len() {
-        out.push_str(&s[clean_start..]);
+        let b = bytes[pos];
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\x08' => out.push_str("\\b"),
+            b'\x0C' => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let esc = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0F) as usize],
+                ];
+                out.push_str(std::str::from_utf8(&esc).expect("ASCII hex escape"));
+            }
+        }
+        pos += 1;
     }
     out.push('"');
 }
@@ -1958,11 +1960,15 @@ fn write_node_styled<'doc, 'a>(node: Node<'doc, 'a>, style: BraceWriteStyle, out
                     let t = n.text();
                     if needs_json_int_rewrite(t, style) {
                         if let Some(iv) = n.as_i64() {
-                            use std::fmt::Write as _;
-                            let _ = write!(out, "{iv}");
+                            let mut nbuf = [0_u8; 24];
+                            out.push_str(
+                                std::str::from_utf8(format_i64(iv, &mut nbuf)).expect("ASCII i64"),
+                            );
                         } else if let Some(uv) = n.as_u64() {
-                            use std::fmt::Write as _;
-                            let _ = write!(out, "{uv}");
+                            let mut nbuf = [0_u8; 24];
+                            out.push_str(
+                                std::str::from_utf8(format_u64(uv, &mut nbuf)).expect("ASCII u64"),
+                            );
                         } else if let Some(fv) = n.as_f64() {
                             if fv.is_finite() {
                                 use std::fmt::Write as _;

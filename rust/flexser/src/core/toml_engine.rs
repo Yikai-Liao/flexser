@@ -5,8 +5,8 @@
 
 use crate::core::brace_engine::write_escaped_json_str;
 use crate::core::error::{Error, ErrorCode, Result};
-use crate::core::escape::decode_unicode_scalar_hex;
-use crate::core::simd_scan::{strip_utf8_bom, validate_utf8_at};
+use crate::core::prim::num::ymd_to_epoch_days;
+use crate::core::prim::utf8::{check_utf8_at, decode_scalar_hex_at, strip_bom};
 use crate::core::tape::{Document, Format, Node, NodeKind, RawSpan, TapeNode, hash_key_bytes};
 
 /// Maximum dotted-key and nested container depth in TOML v1.0.0 documents, synchronized with C++.
@@ -368,13 +368,10 @@ fn is_valid_ymd_date(bytes: &[u8]) -> bool {
     ) else {
         return false;
     };
-    const DAYS: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    if !(1..=12).contains(&m) || d == 0 {
-        return false;
-    }
-    let leap = y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
-    let max_d = DAYS[(m - 1) as usize] + u32::from(m == 2 && leap);
-    d <= max_d
+    u8::try_from(m)
+        .ok()
+        .zip(u8::try_from(d).ok())
+        .is_some_and(|(mm, dd)| ymd_to_epoch_days(y as i16, mm, dd).is_some())
 }
 
 #[inline]
@@ -633,7 +630,7 @@ impl<'a> TomlParser<'a> {
                 if self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'\n' {
                     break;
                 }
-                let _ = validate_utf8_at(&self.src[start..self.pos], self.abs_off(start))?;
+                let _ = check_utf8_at(&self.src[start..self.pos], self.abs_off(start))?;
                 return Err(Error::new(
                     ErrorCode::InvalidSyntax,
                     self.abs_off(self.pos),
@@ -641,7 +638,7 @@ impl<'a> TomlParser<'a> {
                 ));
             }
             if is_toml_forbidden_ctrl(b) {
-                let _ = validate_utf8_at(&self.src[start..self.pos], self.abs_off(start))?;
+                let _ = check_utf8_at(&self.src[start..self.pos], self.abs_off(start))?;
                 return Err(Error::new(
                     ErrorCode::InvalidSyntax,
                     self.abs_off(self.pos),
@@ -650,7 +647,7 @@ impl<'a> TomlParser<'a> {
             }
             self.pos += 1;
         }
-        let _ = validate_utf8_at(&self.src[start..self.pos], self.abs_off(start))?;
+        let _ = check_utf8_at(&self.src[start..self.pos], self.abs_off(start))?;
         Ok(())
     }
 
@@ -678,7 +675,7 @@ impl<'a> TomlParser<'a> {
         } else {
             let b = self.src[self.pos];
             if b >= 0x80 {
-                let _ = validate_utf8_at(
+                let _ = check_utf8_at(
                     &self.src[self.pos..(self.pos + 4).min(self.src.len())],
                     self.abs_off(self.pos),
                 )?;
@@ -729,7 +726,7 @@ impl<'a> TomlParser<'a> {
             b'u' | b'U' => {
                 let digits = if c == b'u' { 4 } else { 8 };
                 let mut utf8_buf = [0u8; 4];
-                let enc = decode_unicode_scalar_hex(
+                let enc = decode_scalar_hex_at(
                     &self.src[self.pos..],
                     digits,
                     self.abs_off(self.pos),
@@ -786,7 +783,7 @@ impl<'a> TomlParser<'a> {
                         extra += 1;
                     }
                     let content_end = self.pos + extra;
-                    let _ = validate_utf8_at(&self.src[chunk..content_end], self.abs_off(chunk))?;
+                    let _ = check_utf8_at(&self.src[chunk..content_end], self.abs_off(chunk))?;
                     self.pos = content_end + if multiline { 3 } else { 1 };
                     if changed {
                         decoded.extend_from_slice(&self.src[chunk..content_end]);
@@ -809,7 +806,7 @@ impl<'a> TomlParser<'a> {
                 continue;
             }
             if b == b'\\' && basic {
-                let _ = validate_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
+                let _ = check_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
                 decoded.extend_from_slice(&self.src[chunk..self.pos]);
                 let esc_off = self.pos;
                 self.pos += 1;
@@ -819,7 +816,7 @@ impl<'a> TomlParser<'a> {
                 continue;
             }
             if b == b'\r' {
-                let _ = validate_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
+                let _ = check_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
                 if multiline && self.pos + 1 < self.src.len() && self.src[self.pos + 1] == b'\n' {
                     decoded.extend_from_slice(&self.src[chunk..self.pos]);
                     decoded.push(b'\n');
@@ -836,7 +833,7 @@ impl<'a> TomlParser<'a> {
             }
             if b == b'\n' {
                 if !multiline {
-                    let _ = validate_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
+                    let _ = check_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
                     return Err(Error::new(
                         ErrorCode::UnclosedQuote,
                         self.abs_off(open_pos),
@@ -847,7 +844,7 @@ impl<'a> TomlParser<'a> {
                 continue;
             }
             if is_toml_forbidden_ctrl(b) {
-                let _ = validate_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
+                let _ = check_utf8_at(&self.src[chunk..self.pos], self.abs_off(chunk))?;
                 return Err(Error::new(
                     ErrorCode::InvalidSyntax,
                     self.abs_off(self.pos),
@@ -856,7 +853,7 @@ impl<'a> TomlParser<'a> {
             }
             self.pos += 1;
         }
-        let _ = validate_utf8_at(&self.src[chunk..], self.abs_off(chunk))?;
+        let _ = check_utf8_at(&self.src[chunk..], self.abs_off(chunk))?;
         Err(Error::new(
             ErrorCode::UnclosedQuote,
             self.abs_off(open_pos),
@@ -882,7 +879,7 @@ impl<'a> TomlParser<'a> {
             }
             if self.pos == start {
                 if b >= 0x80 {
-                    let _ = validate_utf8_at(
+                    let _ = check_utf8_at(
                         &self.src[start..(start + 4).min(self.src.len())],
                         self.abs_off(start),
                     )?;
@@ -1021,7 +1018,7 @@ impl<'a> TomlParser<'a> {
             ));
         }
         let tok = &self.src[start..self.pos];
-        let _ = validate_utf8_at(tok, self.abs_off(start))?;
+        let _ = check_utf8_at(tok, self.abs_off(start))?;
         let span = RawSpan {
             off: self.abs_off(start) as u32,
             len: tok.len() as u32,
@@ -1241,7 +1238,7 @@ fn check_utf16_bom(raw: &[u8]) -> Result<()> {
 pub fn validate_toml(raw: &[u8]) -> Result<()> {
     Document::check_input_size(raw.len())?;
     check_utf16_bom(raw)?;
-    let (sv, bom) = strip_utf8_bom(raw);
+    let (sv, bom) = strip_bom(raw);
     let mut parser = TomlParser::new(raw, sv, bom);
     parser.parse_all()
 }
@@ -1250,7 +1247,7 @@ pub fn validate_toml(raw: &[u8]) -> Result<()> {
 pub fn parse_toml_into<'a>(doc: &mut Document<'a>, raw: &'a [u8]) -> Result<()> {
     Document::check_input_size(raw.len())?;
     check_utf16_bom(raw)?;
-    let (sv, bom) = strip_utf8_bom(raw);
+    let (sv, bom) = strip_bom(raw);
     let mut parser = TomlParser::new(raw, sv, bom);
     parser.parse_all()?;
     doc.reset_for_input(raw, Format::Toml, parser.tree.nodes.len() + 8);
