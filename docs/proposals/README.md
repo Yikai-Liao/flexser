@@ -1,27 +1,20 @@
-# Core Meta-Language Extension Proposals
+# Core Meta-Language Basis & Extension Proposals
 
-Flexser's core thesis is that a small, orthogonal set of **format-agnostic meta-language primitives** in `core/` delivers multi-GB/s throughput to **thin, declarative format adapters** in `formats/` (`<= 260` production SLOC) without exposing SIMD, SWAR, span-lifetime, or hash-table optimization plumbing to the adapter layer.
+Flexser's core thesis is mathematical, not taxonomic: **do not partition wire formats into single-format "meta-engine" silos inside `core/`.** Instead, `core/` provides a minimal, closed **4-Axis Orthogonal Basis**—(A) 64-byte SIMD structural bitmasks, `ScanCursor`, and `EmitBuf`, (B) bidirectional zero-copy lexical/scalar transducers, (C) polymorphic `ValueSink` / `ValueSource` event algebra, and (D) policy-free container topology (`ScopeKeySet`, `OverlayTree<Tag>`, delimited combinators)—so every wire grammar in `formats/` runs at multi-GB/s without exposing optimization plumbing or byte-at-a-time loops.
 
 ## Mandatory Proposal Gate
 
-1. **Adapters first (`formats/`):** A new wire format must be implemented strictly in `formats/` by instantiating or composing existing `core/` meta-language specifications (`Spec` structs and pure token predicates).
-2. **Stop before extending `core/`:** Whenever a target format cannot be expressed within `<= 260` SLOC in `formats/` without adding a `core/` module, widening a `core/` `Spec`, or adding a new `core/` primitive, **stop implementation and submit a proposal** (`docs/proposals/NNNN-<mechanism>.md`) for explicit maintainer approval before modifying `core/` or `policy.toml`.
-3. **Zero format smuggling in `core/`:** Moving format-specific parsers, keyword tables, directives, or serializers into `core/` (such as `yaml_engine` or `toml_engine`) to keep `formats/*.rs` or `formats/*.hpp` artificially short is strictly forbidden.
+1. **Adapters first (`formats/`):** Every wire format—and any DOM query language over a format, such as XPath over XML—lives in `formats/` by composing `core/` basis primitives. Regular streaming/binary formats stay `<= 280` production SLOC in a single file (`formats/<fmt>.rs`); high-entropy context-sensitive grammars (`toml`, `xml`, `yaml`) split into allowlisted role modules (`<= 380` production SLOC per file) under `formats/<fmt>/`.
+2. **Stop before touching `core/` or `policy.toml`:** Whenever a format or optimization appears to require a new `core/` file, a new `core/` public type/trait, or a new configuration field/variant on an existing `core/` primitive, **stop implementation and submit a proposal** (`docs/proposals/NNNN-<mechanism>.md`) for explicit maintainer approval first.
+3. **Zero nominal disguises in `core/`:** Renaming a single-format parser or query evaluator into generic nouns (`yaml_engine` -> `indent_engine`, `xml` -> `markup_engine`, `csv` -> `tabular_engine`) is a boundary violation and is rejected on sight.
 
-## Four Admission Criteria for Any `core/` Primitive
+## Six Anti-Disguise Admission Laws
 
-Every proposal in `docs/proposals/NNNN-<mechanism>.md` must satisfy all four gates:
+Every proposal in `docs/proposals/NNNN-<mechanism>.md` must pass all six laws:
 
-1. **Mechanism Identity (Zero Format Naming):** The module, types, states, and functions are named and specified strictly by structural or lexical mechanism (`IndentBlockEngine`, `PathStagingGraph`, `BlockScalarSpec`, `TemporalLexSpec`), never after a consumer format (`yaml`, `toml`, `json5`, `ini`, `msgpack`).
-2. **Multi-Grammar Generality (`>= 2` Distinct Formats):** The primitive must serve at least two distinct wire grammars (or compose orthogonally with an existing structural engine, such as `LinePathEngine` + `BraceTreeEngine`). Renaming a single format's state machine into generic-sounding nouns without genuine multi-format reuse is rejected.
-3. **Optimization-Opaque Adapter Surface:** The `formats/` adapter declares *what* the grammar is (delimiters, escape profiles, comment markers, state-transition tables, scalar/tag classifiers), never *how* it runs fast. `formats/` must never manipulate `fearless_simd` / Highway vectors, `RawSpan` / `in_arena` flags, `OverflowSpan`, open-addressing hash slots, or manual UTF-8 DFA cursors.
-4. **Core SLOC & Multi-GB/s Leverage:** The proposal must record the expected Core Engine Production SLOC delta (`foundry code`) and explain how optimizing the primitive once accelerates every attached format.
-
-## Proposal Template (`docs/proposals/NNNN-<mechanism>.md`)
-
-- **Status:** `Proposed` | `Approved` | `Implemented` | `Rejected`
-- **Mechanism & Layer:** Physical Substrate | Lexical & Scalar | Staging & Bounded DAG | Structural Meta-Engine
-- **Consumer Grammars (`>= 2`):** Concrete mapping for each format consumer
-- **Declarative `Spec` Surface (`formats/`):** Exact fields/hooks exposed to adapters (confirming zero optimization plumbing)
-- **Hidden `core/` Invariants:** SIMD/SWAR kernels, zero-copy vs. arena promotion, key deduplication, and single-pass UTF-8 enforcement owned inside `core/`
-- **Mechanical `policy.toml` Guards:** Allowlists, forbidden-pattern boundaries, and Core SLOC delta
+1. **Live-Consumer Proof (Zero Vaporware Excuses):** Every `core/` module and public primitive must be called by **`>= 2` (and `>= 3` for `scan`/`lex`/`sink` primitives) distinct wire formats already shipped in `formats/`**. Citing unimplemented hypothetical consumers ("future StrictYAML", "future TSV", "future HTML") is an automatic rejection.
+2. **Sub-Field Orthogonality (Zero Single-Format Policy Smuggling):** Every behavioral flag or state enum variant on a `core/` configuration struct must also be exercised by `>= 2` shipped formats (pure byte/delimiter masks excluded). Format-specific state transitions (e.g., TOML table-reopening epochs or YAML block-chomping/merge keys) must remain in `formats/<fmt>/` via generic caller tags (`OverlayTree<Tag>`).
+3. **Read <-> Write Duality & `ValueSink` Polymorphism:** Read-only `Document`-locked primitives are forbidden. Parsing primitives must drive a generic monomorphized `S: ValueSink` (`ValidateSink`, `TapeSink`, `ColumnarSink`, `TranscodeSink`) and pair with their `ValueSource -> EmitBuf` serialization dual.
+4. **17th-Format Basis Completeness Test:** Include `<= 10` lines of pseudocode showing how an unseen format (such as CBOR, HCL, or RON) composes the proposed primitive with existing `core/` axes without adding a parallel engine.
+5. **Whole-Crate SLOC Conservation (`Delta <= 0`):** Extracting a primitive into `core/` must not inflate total crate production SLOC (`SLOC(core) + SLOC(formats)` must stay flat or decrease) and must pass local paired benchmarks against `origin/main` with `0` crashes and `0` unapproved regressions.
+6. **Zero-Plumbing, Zero-Byte-Loop Caller Surface:** Include a `<= 15`-line `formats/` caller snippet proving zero `fearless_simd` / Highway imports, zero `RawSpan` / `in_arena` / `OverflowSpan` / hash-slot manipulation, and zero byte-by-byte payload loops.
