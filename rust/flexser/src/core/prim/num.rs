@@ -16,13 +16,15 @@ pub(in crate::core) enum Radix {
     Hex = 16,
 }
 
-/// Exact parsed integer value without intermediate heap allocation.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(in crate::core) enum ParsedNum {
+/// Exact parsed numeric scalar without intermediate heap allocation.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ParsedNum {
     /// Signed 64-bit integer.
     I64(i64),
     /// Unsigned 64-bit integer (`> i64::MAX`).
     U64(u64),
+    /// IEEE-754 64-bit floating-point value (binary wire formats such as MessagePack).
+    F64(f64),
 }
 
 /// Parses a signed or unsigned integer in `radix`, optionally permitting interior single `_` separators.
@@ -91,6 +93,7 @@ pub(in crate::core) fn parse_radix_f64(
         return Some(match exact {
             ParsedNum::I64(v) => v as f64,
             ParsedNum::U64(v) => v as f64,
+            ParsedNum::F64(v) => v,
         });
     }
     if bytes.is_empty() {
@@ -230,13 +233,6 @@ pub(in crate::core) const fn ymd_to_epoch_days(year: i16, month: u8, day: u8) ->
 }
 
 /// Converts days since `1970-01-01` back into Gregorian `(year, month, day)`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Stratum 1 calendar inverse consumed by core::model::TemporalVal formatting in Proposal 0001"
-    )
-)]
 #[must_use]
 pub(in crate::core) const fn epoch_days_to_ymd(days: i32) -> (i16, u8, u8) {
     let z = days + 719_468;

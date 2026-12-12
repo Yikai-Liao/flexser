@@ -644,7 +644,7 @@ impl<'a> Document<'a> {
     }
 
     #[inline]
-    fn key_bytes(&self, idx: u32) -> &[u8] {
+    pub(crate) fn key_bytes(&self, idx: u32) -> &[u8] {
         let n = self.nodes[idx as usize];
         let klen = self.resolve_key_len(idx, n) as usize;
         if klen == 0 {
@@ -660,7 +660,7 @@ impl<'a> Document<'a> {
     }
 
     #[inline]
-    fn leaf_bytes(&self, idx: u32) -> &[u8] {
+    pub(crate) fn leaf_bytes(&self, idx: u32) -> &[u8] {
         let n = self.nodes[idx as usize];
         let vlen = self.resolve_val_len(idx, n) as usize;
         if vlen == 0 {
@@ -688,6 +688,11 @@ pub struct Node<'doc, 'a> {
 }
 
 impl<'doc, 'a> Node<'doc, 'a> {
+    #[inline]
+    pub(crate) const fn document(self) -> &'doc Document<'a> {
+        self.doc
+    }
+
     /// Preorder index of this node inside [`Document::nodes`].
     #[inline]
     pub const fn index(self) -> u32 {
@@ -1165,6 +1170,7 @@ fn parse_radix_mag(radix: Radix, digits: &str) -> Option<u64> {
     match parse_int(digits.as_bytes(), radix, true)? {
         ParsedNum::I64(v) => u64::try_from(v).ok(),
         ParsedNum::U64(v) => Some(v),
+        ParsedNum::F64(_) => None,
     }
 }
 

@@ -34,11 +34,10 @@ exclude = ["rust/flexser/src/bin/**", "rust/flexser/tests/**", "bench/**"]
 
 [code.subsystems]
 prim = ["rust/flexser/src/core/prim/**/*.rs"]
-tape_and_columnar = [
+model = [
   "rust/flexser/src/core/mod.rs",
   "rust/flexser/src/core/error.rs",
-  "rust/flexser/src/core/tape.rs",
-  "rust/flexser/src/core/columnar.rs",
+  "rust/flexser/src/core/model/**/*.rs",
 ]
 simd_and_engines = [
   "rust/flexser/src/core/brace_engine.rs",
@@ -57,11 +56,10 @@ exclude = ["rust/flexser/src/bin/**", "rust/flexser/tests/**"]
 
 [code.languages.rust.subsystems]
 prim = ["rust/flexser/src/core/prim/**/*.rs"]
-tape_and_columnar = [
+model = [
   "rust/flexser/src/core/mod.rs",
   "rust/flexser/src/core/error.rs",
-  "rust/flexser/src/core/tape.rs",
-  "rust/flexser/src/core/columnar.rs",
+  "rust/flexser/src/core/model/**/*.rs",
 ]
 simd_and_engines = [
   "rust/flexser/src/core/brace_engine.rs",
@@ -111,6 +109,7 @@ reason = "Keep core/ and all 15 byte-wire format modules 100% Safe Rust (#[forbi
 name = "strict-rust-simd-containment"
 files = [
   "rust/flexser/src/core/*.rs",
+  "rust/flexser/src/core/model/**/*.rs",
   "rust/flexser/src/formats/**/*.rs",
   "rust/flexser/src/lib.rs",
   "rust/flexser/src/arrow_ffi.rs",
