@@ -11,11 +11,11 @@ pub mod core;
 pub mod formats;
 
 pub use crate::core::error::{Error, ErrorCode, Result};
+pub use crate::core::model::xpath::{CompiledXPath, XPathAxis, XPathHit, xpath, xpath_count};
 pub use crate::core::model::{
     AttributeIter, ChildIter, Document, Format, Node, NodeKind, OverflowSpan, ScopedKeyTable,
     TapeNode, detect_format,
 };
-pub use crate::core::xpath::{CompiledXPath, XPathAxis, XPathHit, xpath, xpath_count};
 pub use crate::formats::{
     arrow, bencode, csv, deb822, env, gitconfig, hjson, ini, json, json5, msgpack, ndjson,
     properties, toml, xml, yaml,

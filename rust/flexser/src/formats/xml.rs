@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 
 //! Declarative strict W3C XML 1.0 Fifth Edition and compiled XPath facade over
-//! `crate::core::markup_engine` and `crate::core::xpath`.
+//! `crate::core::markup_engine` and `crate::core::model::xpath`.
 
 use crate::core::error::Result;
 use crate::core::markup_engine::{
     MarkupParseOptions, parse_xml_into, validate_xml, write_node_xml,
 };
+pub use crate::core::model::xpath::{CompiledXPath, XPathAxis, XPathHit, xpath, xpath_count};
 use crate::core::tape::{Document, Node};
-pub use crate::core::xpath::{CompiledXPath, XPathAxis, XPathHit, xpath, xpath_count};
 
 /// Options controlling strict XML 1.0 recursion limits and comment/PI retention.
 pub type ParseOptions = MarkupParseOptions;

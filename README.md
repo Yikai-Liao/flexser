@@ -13,7 +13,7 @@ All 15 byte-stream formats lower into the same zero-copy 16-byte preorder DOM ta
 
 - **Memory-safe core with one dependency.** `core/` and all 15 wire-format modules enforce `#[forbid(unsafe_code)]`, and `rust/flexser/Cargo.toml` depends solely on `fearless_simd = "1.3"`. `unsafe` is confined strictly to the ABI-stable Apache Arrow C Data Interface boundary (`src/arrow_ffi.rs` and `src/formats/arrow.rs`).
 - **Zero-copy 16-byte preorder DOM tape.** Each `TapeNode` (`#[repr(C, align(16))]`) packs one key-value pair or container with `O(1)` subtree skip (`val_or_end`) and parent navigation (`parent`), borrowing unescaped keys, strings, attributes, and numeric slices directly from `&'a [u8]` and touching `Document`'s arena only for escaped or normalized text.
-- **16 unified formats + Arrow C ABI.** Parse, validate, and serialize RFC 8259 JSON, ECMA-51 JSON5, Hjson, NDJSON, W3C XML 1.0 Fifth Edition (+ compiled XPath), TOML v1.0.0, YAML 1.2.2 Core Schema, INI, dotenv, Java `.properties`, Git config, DEB822, RFC 4180 CSV, canonical BEP-0003 Bencode, binary MessagePack, and Apache Arrow `+s` struct batches.
+- **16 unified formats + Arrow C ABI.** Parse, validate, and serialize RFC 8259 JSON, ECMA-51 JSON5, Hjson, NDJSON, W3C XML 1.0 Fifth Edition, with universal 15-format Quotient-Tree compiled XPath, TOML v1.0.0, YAML 1.2.2 Core Schema, INI, dotenv, Java `.properties`, Git config, DEB822, RFC 4180 CSV, canonical BEP-0003 Bencode, binary MessagePack, and Apache Arrow `+s` struct batches.
 
 ## Quick start
 

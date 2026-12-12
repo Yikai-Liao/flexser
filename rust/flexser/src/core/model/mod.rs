@@ -9,6 +9,7 @@ pub mod cursor;
 pub mod sink;
 pub mod tape;
 pub mod validate;
+pub mod xpath;
 
 pub use self::columnar::{ColumnBuffer, ColumnView, NamedColumn, RecordBatchView, StructBatch};
 pub use self::cursor::{DocCursor, ValueCursor, WalkEvent};
@@ -18,6 +19,7 @@ pub use self::tape::{
     TapeNode, detect_format,
 };
 pub use self::validate::Validator;
+pub use self::xpath::{CompiledXPath, XPathAxis, XPathHit, xpath, xpath_count};
 
 use crate::core::error::{Error, ErrorCode, Result};
 pub use crate::core::prim::num::ParsedNum;

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-//! Read-only compiled XPath 1.0 query engine over the 16-byte [`Document`] tape,
-//! applying predicates strictly in written left-to-right order with zero arena mutation.
+//! Universal 15-format read-only compiled XPath 1.0 query engine over the 16-byte [`Document`]
+//! tape via the Named-Array Quotient-Tree Isomorphism (`Proposal 0001`), applying predicates
+//! strictly in written left-to-right order with zero arena mutation.
 
 use std::borrow::Cow;
 
 use crate::core::error::{Error, ErrorCode, Result};
-use crate::core::tape::{Document, Node, NodeKind, TapeNode};
+use crate::core::model::tape::{Document, Node, NodeKind, TapeNode};
 
 /// Navigation axis of a compiled [`XPathStep`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,15 +54,29 @@ struct XPathStep {
     predicates: Vec<Predicate>,
 }
 
-/// Single matched element or attribute hit returned by [`CompiledXPath::eval`].
+/// Single matched principal node or attribute hit returned by [`CompiledXPath::eval`].
 #[derive(Clone, Copy, Debug)]
 pub struct XPathHit<'doc, 'a> {
-    /// Matched element [`Node`] (or owning element when `is_attribute` is `true`).
+    /// Matched principal [`Node`] (or owning node when `is_attribute` is `true`).
     pub node: Node<'doc, 'a>,
-    /// Borrowed attribute value slice when `is_attribute` is `true` (`""` for element hits).
+    /// Borrowed attribute value slice when `is_attribute` is `true` (`""` for node hits).
     pub attr_value: &'doc str,
     /// `true` when the query ended with an `@attr` selector.
     pub is_attribute: bool,
+}
+
+impl<'doc> XPathHit<'doc, '_> {
+    /// Logical XPath string-value of this hit across all 15 DOM formats (`attr_value` for `@attr`
+    /// hits, concatenated character data for XML `Element`s, and scalar text for leaf/container nodes).
+    #[inline]
+    #[must_use]
+    pub fn string_value(&self) -> Cow<'doc, str> {
+        if self.is_attribute {
+            Cow::Borrowed(self.attr_value)
+        } else {
+            node_string_value(self.node)
+        }
+    }
 }
 
 /// Pre-compiled read-only XPath query reusable across multiple [`Document`]s.
@@ -283,9 +298,12 @@ impl CompiledXPath {
                         predicates: Vec::new(),
                     };
                     for &idx in &current {
-                        if idx != TapeNode::NULL_IDX
-                            && doc.nodes()[idx as usize].kind() == NodeKind::Element
-                        {
+                        if idx == TapeNode::NULL_IDX {
+                            if is_unnamed_root(doc, 0) && doc.nodes()[0].kind() == NodeKind::Object
+                            {
+                                next_nodes.push(0);
+                            }
+                        } else if is_principal(doc, idx) {
                             next_nodes.push(idx);
                         }
                         step_from_node(doc, idx, &wild_desc, &mut next_nodes);
@@ -296,21 +314,27 @@ impl CompiledXPath {
                 }
 
                 let mut local_attrs: Vec<XPathHit<'doc, 'a>> = Vec::new();
-                for &idx in &current {
-                    if idx == TapeNode::NULL_IDX {
-                        continue;
-                    }
+                for &raw_idx in &current {
+                    let idx = if raw_idx == TapeNode::NULL_IDX {
+                        if is_unnamed_root(doc, 0) && doc.nodes()[0].kind() == NodeKind::Object {
+                            0
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        raw_idx
+                    };
                     let nd = doc.node_at(idx);
                     local_attrs.clear();
                     if st.attr_name == "*" {
-                        for (_, v) in nd.attributes() {
+                        for_each_node_attr(doc, idx, |v| {
                             local_attrs.push(XPathHit {
                                 node: nd,
                                 attr_value: v,
                                 is_attribute: true,
                             });
-                        }
-                    } else if let Some(v) = nd.attr(&st.attr_name) {
+                        });
+                    } else if let Some(v) = node_attr(doc, idx, &st.attr_name) {
                         local_attrs.push(XPathHit {
                             node: nd,
                             attr_value: v,
@@ -534,74 +558,248 @@ fn parse_predicate(expr: &str, pos: usize) -> Result<(Predicate, usize)> {
     ))
 }
 
-fn element_text<'doc>(node: Node<'doc, '_>) -> Cow<'doc, str> {
-    if !node.is_element() {
-        return Cow::Borrowed(node.text());
+#[inline]
+fn is_unnamed_root(doc: &Document<'_>, idx: u32) -> bool {
+    if idx != 0 {
+        return false;
     }
-    let mut first_slice: Option<&'doc str> = None;
-    let mut owned = String::new();
-    for ch in node.children() {
-        match ch.kind() {
-            NodeKind::Text | NodeKind::CData => {
-                let s = ch.text();
-                if let Some(prev) = first_slice.take() {
-                    owned.push_str(prev);
-                    owned.push_str(s);
-                } else if !owned.is_empty() {
-                    owned.push_str(s);
+    let Some(&n0) = doc.nodes().first() else {
+        return false;
+    };
+    !n0.has_key() && matches!(n0.kind(), NodeKind::Object | NodeKind::Array)
+}
+
+#[inline]
+fn is_carrier(doc: &Document<'_>, idx: u32) -> bool {
+    if idx == 0 {
+        return false;
+    }
+    let tn = doc.nodes()[idx as usize];
+    tn.kind() == NodeKind::Array && tn.has_key()
+}
+
+#[inline]
+fn is_principal(doc: &Document<'_>, idx: u32) -> bool {
+    !is_unnamed_root(doc, idx)
+        && !is_carrier(doc, idx)
+        && !matches!(
+            doc.nodes()[idx as usize].kind(),
+            NodeKind::Text | NodeKind::CData | NodeKind::Comment | NodeKind::PI
+        )
+}
+
+#[inline]
+fn eff_key<'doc>(doc: &'doc Document<'_>, idx: u32) -> Option<&'doc str> {
+    let tn = doc.nodes()[idx as usize];
+    if tn.has_key() {
+        Some(doc.node_at(idx).key())
+    } else {
+        let p = tn.parent_idx();
+        (p != TapeNode::NULL_IDX && is_carrier(doc, p)).then(|| doc.node_at(p).key())
+    }
+}
+
+#[inline]
+fn logical_parent_ctx(doc: &Document<'_>, idx: u32) -> u32 {
+    let nodes = doc.nodes();
+    let mut p = nodes[idx as usize].parent_idx();
+    if p != TapeNode::NULL_IDX && is_carrier(doc, p) {
+        p = nodes[p as usize].parent_idx();
+    }
+    if p == 0 && is_unnamed_root(doc, 0) {
+        TapeNode::NULL_IDX
+    } else {
+        p
+    }
+}
+
+fn for_each_logical_child(doc: &Document<'_>, ctx_idx: u32, mut f: impl FnMut(u32)) {
+    let nodes = doc.nodes();
+    let (mut cur, end) = if ctx_idx == TapeNode::NULL_IDX {
+        if is_unnamed_root(doc, 0) {
+            (1_u32, nodes[0].val_or_end())
+        } else {
+            (0_u32, nodes.len() as u32)
+        }
+    } else if nodes[ctx_idx as usize].is_container() {
+        (ctx_idx + 1, nodes[ctx_idx as usize].val_or_end())
+    } else {
+        return;
+    };
+
+    while cur < end {
+        let cn = nodes[cur as usize];
+        let next_cur = if cn.is_container() {
+            cn.val_or_end()
+        } else {
+            cur + 1
+        };
+        if is_carrier(doc, cur) {
+            let mut inner = cur + 1;
+            let inner_end = cn.val_or_end();
+            while inner < inner_end {
+                let icn = nodes[inner as usize];
+                if is_principal(doc, inner) {
+                    f(inner);
+                }
+                inner = if icn.is_container() {
+                    icn.val_or_end()
                 } else {
-                    first_slice = Some(s);
+                    inner + 1
+                };
+            }
+        } else if is_principal(doc, cur) {
+            f(cur);
+        }
+        cur = next_cur;
+    }
+}
+
+fn node_attr<'doc>(doc: &'doc Document<'_>, idx: u32, key: &str) -> Option<&'doc str> {
+    let nd = doc.node_at(idx);
+    match nd.kind() {
+        NodeKind::Element => nd.attr(key),
+        NodeKind::Object => {
+            for ch in nd.children() {
+                if !ch.is_container() && !ch.is_null() && ch.key().strip_prefix('@') == Some(key) {
+                    return Some(ch.text());
                 }
             }
-            NodeKind::Element => {
-                let sub = element_text(ch);
+            for ch in nd.children() {
+                if !ch.is_container() && !ch.is_null() && ch.key() == key {
+                    return Some(ch.text());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn for_each_node_attr<'doc>(doc: &'doc Document<'_>, idx: u32, mut f: impl FnMut(&'doc str)) {
+    let nd = doc.node_at(idx);
+    match nd.kind() {
+        NodeKind::Element => {
+            for (_, v) in nd.attributes() {
+                f(v);
+            }
+        }
+        NodeKind::Object => {
+            for ch in nd.children() {
+                if !ch.is_container() && !ch.is_null() {
+                    f(ch.text());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn node_string_value<'doc>(node: Node<'doc, '_>) -> Cow<'doc, str> {
+    match node.kind() {
+        NodeKind::Null | NodeKind::Comment | NodeKind::PI => Cow::Borrowed(""),
+        NodeKind::Element => {
+            let mut first_slice: Option<&'doc str> = None;
+            let mut owned = String::new();
+            for ch in node.children() {
+                match ch.kind() {
+                    NodeKind::Text | NodeKind::CData => {
+                        let s = ch.text();
+                        if let Some(prev) = first_slice.take() {
+                            owned.push_str(prev);
+                            owned.push_str(s);
+                        } else if !owned.is_empty() {
+                            owned.push_str(s);
+                        } else {
+                            first_slice = Some(s);
+                        }
+                    }
+                    NodeKind::Element => {
+                        let sub = node_string_value(ch);
+                        if !sub.is_empty() {
+                            if let Some(prev) = first_slice.take() {
+                                owned.push_str(prev);
+                            }
+                            owned.push_str(&sub);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !owned.is_empty() {
+                Cow::Owned(owned)
+            } else {
+                Cow::Borrowed(first_slice.unwrap_or(""))
+            }
+        }
+        NodeKind::Object | NodeKind::Array => {
+            let mut first_slice: Option<&'doc str> = None;
+            let mut owned = String::new();
+            for ch in node.children() {
+                let sub = node_string_value(ch);
                 if !sub.is_empty() {
                     if let Some(prev) = first_slice.take() {
                         owned.push_str(prev);
+                        owned.push_str(&sub);
+                    } else if !owned.is_empty() {
+                        owned.push_str(&sub);
+                    } else {
+                        match sub {
+                            Cow::Borrowed(b) => first_slice = Some(b),
+                            Cow::Owned(o) => owned = o,
+                        }
                     }
-                    owned.push_str(&sub);
                 }
             }
-            _ => {}
+            if !owned.is_empty() {
+                Cow::Owned(owned)
+            } else {
+                Cow::Borrowed(first_slice.unwrap_or(""))
+            }
         }
-    }
-    if !owned.is_empty() {
-        Cow::Owned(owned)
-    } else {
-        Cow::Borrowed(first_slice.unwrap_or(""))
+        _ => Cow::Borrowed(node.text()),
     }
 }
 
 #[inline]
 fn matches_tag(doc: &Document<'_>, idx: u32, tag: &str) -> bool {
-    let tn = doc.nodes()[idx as usize];
-    if tn.kind() != NodeKind::Element {
+    if !is_principal(doc, idx) {
         return false;
     }
-    tag == "*" || tag.is_empty() || doc.node_at(idx).name() == tag
+    tag == "*" || tag.is_empty() || eff_key(doc, idx) == Some(tag)
 }
 
 fn matches_predicate(doc: &Document<'_>, idx: u32, pred: &Predicate) -> bool {
-    let tn = doc.nodes()[idx as usize];
     let nd = doc.node_at(idx);
     match pred {
         Predicate::Position(_) => true,
         Predicate::AttrExists(k) => {
             if k == "*" {
-                tn.has_attrs()
+                let mut any = false;
+                for_each_node_attr(doc, idx, |_| any = true);
+                any
             } else {
-                nd.attr(k).is_some()
+                node_attr(doc, idx, k).is_some()
             }
         }
-        Predicate::AttrEquals { key, val } => nd.attr(key) == Some(val.as_str()),
+        Predicate::AttrEquals { key, val } => node_attr(doc, idx, key) == Some(val.as_str()),
         Predicate::AttrContains { key, val } => {
-            nd.attr(key).is_some_and(|av| av.contains(val.as_str()))
+            node_attr(doc, idx, key).is_some_and(|av| av.contains(val.as_str()))
         }
-        Predicate::TextEquals(val) => element_text(nd).as_ref() == val.as_str(),
-        Predicate::TextContains(val) => element_text(nd).contains(val.as_str()),
-        Predicate::ChildTextEquals { key, val } => nd
-            .get(key)
-            .is_some_and(|ch| element_text(ch).as_ref() == val.as_str()),
+        Predicate::TextEquals(val) => node_string_value(nd).as_ref() == val.as_str(),
+        Predicate::TextContains(val) => node_string_value(nd).contains(val.as_str()),
+        Predicate::ChildTextEquals { key, val } => {
+            let mut matched = false;
+            for_each_logical_child(doc, idx, |ch_idx| {
+                if !matched
+                    && matches_tag(doc, ch_idx, key)
+                    && node_string_value(doc.node_at(ch_idx)).as_ref() == val.as_str()
+                {
+                    matched = true;
+                }
+            });
+            matched
+        }
     }
 }
 
@@ -617,7 +815,7 @@ fn step_from_node(doc: &Document<'_>, ctx_idx: u32, st: &XPathStep, out: &mut Ve
         }
         XPathAxis::Parent => {
             if ctx_idx != TapeNode::NULL_IDX {
-                let p = nodes[ctx_idx as usize].parent_idx();
+                let p = logical_parent_ctx(doc, ctx_idx);
                 if p != TapeNode::NULL_IDX && matches_tag(doc, p, &st.tag) {
                     cands.push(p);
                 }
@@ -625,59 +823,35 @@ fn step_from_node(doc: &Document<'_>, ctx_idx: u32, st: &XPathStep, out: &mut Ve
         }
         XPathAxis::Ancestor => {
             if ctx_idx != TapeNode::NULL_IDX {
-                let mut p = nodes[ctx_idx as usize].parent_idx();
+                let mut p = logical_parent_ctx(doc, ctx_idx);
                 while p != TapeNode::NULL_IDX {
                     if matches_tag(doc, p, &st.tag) {
                         cands.push(p);
                     }
-                    p = nodes[p as usize].parent_idx();
+                    p = logical_parent_ctx(doc, p);
                 }
             }
         }
         XPathAxis::Child => {
-            if ctx_idx == TapeNode::NULL_IDX {
-                if !nodes.is_empty() && matches_tag(doc, 0, &st.tag) {
-                    cands.push(0);
+            for_each_logical_child(doc, ctx_idx, |cur| {
+                if matches_tag(doc, cur, &st.tag) {
+                    cands.push(cur);
                 }
-            } else if nodes[ctx_idx as usize].is_container() {
-                let end = nodes[ctx_idx as usize].val_or_end();
-                let mut cur = ctx_idx + 1;
-                while cur < end {
-                    if matches_tag(doc, cur, &st.tag) {
-                        cands.push(cur);
-                    }
-                    let cn = nodes[cur as usize];
-                    cur = if cn.is_container() {
-                        cn.val_or_end()
-                    } else {
-                        cur + 1
-                    };
-                }
-            }
+            });
         }
         XPathAxis::FollowingSibling => {
             if ctx_idx != TapeNode::NULL_IDX {
-                let par = nodes[ctx_idx as usize].parent_idx();
-                if par != TapeNode::NULL_IDX && nodes[par as usize].is_container() {
-                    let end = nodes[par as usize].val_or_end();
-                    let cn0 = nodes[ctx_idx as usize];
-                    let mut cur = if cn0.is_container() {
-                        cn0.val_or_end()
-                    } else {
-                        ctx_idx + 1
-                    };
-                    while cur < end {
+                let par = logical_parent_ctx(doc, ctx_idx);
+                let mut past_self = false;
+                for_each_logical_child(doc, par, |cur| {
+                    if past_self {
                         if matches_tag(doc, cur, &st.tag) {
                             cands.push(cur);
                         }
-                        let cn = nodes[cur as usize];
-                        cur = if cn.is_container() {
-                            cn.val_or_end()
-                        } else {
-                            cur + 1
-                        };
+                    } else if cur == ctx_idx {
+                        past_self = true;
                     }
-                }
+                });
             }
         }
         XPathAxis::Descendant => {
