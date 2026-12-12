@@ -19,7 +19,7 @@ pub use crate::core::tape::{
 pub use crate::core::xpath::{CompiledXPath, XPathAxis, XPathHit, xpath, xpath_count};
 pub use crate::formats::{
     arrow, bencode, csv, deb822, env, gitconfig, hjson, ini, json, json5, msgpack, ndjson,
-    properties, xml,
+    properties, toml, xml, yaml,
 };
 
 /// Validates `raw` in `fmt` (or auto-detected format when [`Format::Auto`]) without building a DOM.
@@ -30,11 +30,13 @@ pub fn validate(raw: &[u8], fmt: Format) -> Result<()> {
         fmt
     };
     match resolved {
-        Format::Json => json::validate(raw),
+        Format::Json | Format::Auto => json::validate(raw),
         Format::Json5 => json5::validate(raw),
         Format::Hjson => hjson::validate(raw),
         Format::Ndjson => ndjson::validate(raw),
         Format::Xml => xml::validate(raw),
+        Format::Toml => toml::validate(raw),
+        Format::Yaml => yaml::validate(raw),
         Format::Ini => ini::validate(raw),
         Format::Env => env::validate(raw),
         Format::Properties => properties::validate(raw),
@@ -43,10 +45,10 @@ pub fn validate(raw: &[u8], fmt: Format) -> Result<()> {
         Format::Csv => csv::validate(raw),
         Format::Bencode => bencode::validate(raw),
         Format::MsgPack => msgpack::validate(raw),
-        _ => Err(Error::new(
+        Format::Arrow => Err(Error::new(
             ErrorCode::InvalidSyntax,
             0,
-            "format not yet wired in unified Rust validator",
+            "Format::Arrow uses arrow::RecordBatch C Data Interface FFI rather than byte streams",
         )),
     }
 }
@@ -59,11 +61,13 @@ pub fn parse_into<'a>(doc: &mut Document<'a>, raw: &'a [u8], fmt: Format) -> Res
         fmt
     };
     match resolved {
-        Format::Json => json::parse_into(doc, raw, json::ParseOptions::default()),
+        Format::Json | Format::Auto => json::parse_into(doc, raw, json::ParseOptions::default()),
         Format::Json5 => json5::parse_into(doc, raw, json5::ParseOptions::default()),
         Format::Hjson => hjson::parse_into(doc, raw, hjson::ParseOptions::default()),
         Format::Ndjson => ndjson::parse_into(doc, raw, ndjson::ParseOptions::default()),
         Format::Xml => xml::parse_into(doc, raw, xml::ParseOptions::default()),
+        Format::Toml => toml::parse_into(doc, raw),
+        Format::Yaml => yaml::parse_into(doc, raw),
         Format::Ini => ini::parse_into(doc, raw),
         Format::Env => env::parse_into(doc, raw),
         Format::Properties => properties::parse_into(doc, raw),
@@ -72,10 +76,10 @@ pub fn parse_into<'a>(doc: &mut Document<'a>, raw: &'a [u8], fmt: Format) -> Res
         Format::Csv => csv::parse_into(doc, raw, csv::ParseOptions::default()),
         Format::Bencode => bencode::parse_into(doc, raw),
         Format::MsgPack => msgpack::parse_into(doc, raw),
-        _ => Err(Error::new(
+        Format::Arrow => Err(Error::new(
             ErrorCode::InvalidSyntax,
             0,
-            "format not yet wired in unified Rust parser",
+            "Format::Arrow uses arrow::RecordBatch C Data Interface FFI rather than byte streams",
         )),
     }
 }

@@ -1871,12 +1871,27 @@ fn is_bare_json5_key(k: &str) -> bool {
 }
 
 #[inline]
-fn needs_json_float_rewrite(t: &str) -> bool {
-    t.starts_with(['+', '.'])
-        || t.starts_with("-.")
-        || t.ends_with('.')
-        || t.contains(".e")
-        || t.contains(".E")
+fn needs_json_int_rewrite(t: &str, style: BraceWriteStyle) -> bool {
+    let mag = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let leading_zero =
+        mag.len() > 1 && mag.starts_with('0') && !mag.starts_with("0x") && !mag.starts_with("0X");
+    leading_zero
+        || t.contains(['_', 'o', 'O', 'b', 'B'])
+        || (style != BraceWriteStyle::Json5 && (t.starts_with('+') || t.contains(['x', 'X'])))
+}
+
+#[inline]
+fn needs_json_float_rewrite(t: &str, style: BraceWriteStyle) -> bool {
+    let mag = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let leading_zero = mag.len() > 1 && mag.starts_with('0') && !mag.starts_with("0.");
+    leading_zero
+        || t.contains('_')
+        || (style != BraceWriteStyle::Json5
+            && (t.starts_with(['+', '.'])
+                || t.starts_with("-.")
+                || t.ends_with('.')
+                || t.contains(".e")
+                || t.contains(".E")))
 }
 
 #[inline]
@@ -1941,9 +1956,7 @@ fn write_node_styled<'doc, 'a>(node: Node<'doc, 'a>, style: BraceWriteStyle, out
                 }),
                 NodeKind::Int => {
                     let t = n.text();
-                    if style != BraceWriteStyle::Json5
-                        && (t.starts_with('+') || t.contains(['x', 'X']))
-                    {
+                    if needs_json_int_rewrite(t, style) {
                         if let Some(iv) = n.as_i64() {
                             use std::fmt::Write as _;
                             let _ = write!(out, "{iv}");
@@ -1979,7 +1992,7 @@ fn write_node_styled<'doc, 'a>(node: Node<'doc, 'a>, style: BraceWriteStyle, out
                             } else {
                                 out.push_str("null");
                             }
-                        } else if style != BraceWriteStyle::Json5 && needs_json_float_rewrite(t) {
+                        } else if needs_json_float_rewrite(t, style) {
                             use std::fmt::Write as _;
                             if fv.fract() == 0.0 && fv.abs() < 1e16 {
                                 let _ = write!(out, "{fv:.1}");

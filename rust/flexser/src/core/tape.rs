@@ -787,7 +787,7 @@ impl<'doc, 'a> Node<'doc, 'a> {
         (self.kind() == NodeKind::Bool).then(|| self.raw().bool_val())
     }
 
-    /// Parses an integer leaf as `i64` (supporting decimal and signed `0x`/`0X` hexadecimal).
+    /// Parses an integer leaf as `i64` (supporting decimal, `_` separators, and `0x`/`0o`/`0b`).
     #[inline]
     pub fn as_i64(self) -> Option<i64> {
         if self.kind() != NodeKind::Int {
@@ -797,10 +797,10 @@ impl<'doc, 'a> Node<'doc, 'a> {
         if let Ok(v) = s.parse::<i64>() {
             return Some(v);
         }
-        parse_signed_hex_i64(s)
+        parse_radix_or_sep_i64(s)
     }
 
-    /// Parses an integer leaf as `u64` (supporting decimal and `+0x`/`0x` hexadecimal).
+    /// Parses an integer leaf as `u64` (supporting decimal, `_` separators, and `0x`/`0o`/`0b`).
     #[inline]
     pub fn as_u64(self) -> Option<u64> {
         if self.kind() != NodeKind::Int {
@@ -810,11 +810,7 @@ impl<'doc, 'a> Node<'doc, 'a> {
         if let Ok(v) = s.parse::<u64>() {
             return Some(v);
         }
-        let rest = s.strip_prefix('+').unwrap_or(s);
-        let hex = rest
-            .strip_prefix("0x")
-            .or_else(|| rest.strip_prefix("0X"))?;
-        u64::from_str_radix(hex, 16).ok()
+        parse_radix_or_sep_u64(s)
     }
 
     /// Parses a numeric leaf (`Int` or `Float`) as `f64`.
@@ -827,10 +823,7 @@ impl<'doc, 'a> Node<'doc, 'a> {
         if let Ok(v) = s.parse::<f64>() {
             return Some(v);
         }
-        if self.kind() == NodeKind::Int {
-            return parse_hex_f64(s);
-        }
-        None
+        parse_extended_f64(s, self.kind())
     }
 
     /// Next sibling node in O(1) via container `val_or_end` subtree skip.
@@ -1141,7 +1134,7 @@ impl ScopedKeyTable {
 }
 
 #[inline]
-fn parse_signed_hex_i64(s: &str) -> Option<i64> {
+fn split_sign_and_radix(s: &str) -> (bool, u32, &str) {
     let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
         (true, r)
     } else if let Some(r) = s.strip_prefix('+') {
@@ -1149,10 +1142,56 @@ fn parse_signed_hex_i64(s: &str) -> Option<i64> {
     } else {
         (false, s)
     };
-    let hex = rest
-        .strip_prefix("0x")
-        .or_else(|| rest.strip_prefix("0X"))?;
-    let mag = u64::from_str_radix(hex, 16).ok()?;
+    if let Some(d) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        (neg, 16, d)
+    } else if let Some(d) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+        (neg, 8, d)
+    } else if let Some(d) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+        (neg, 2, d)
+    } else {
+        (neg, 10, rest)
+    }
+}
+
+#[inline]
+fn parse_radix_mag_u64(radix: u32, digits: &str) -> Option<u64> {
+    if digits.is_empty() {
+        return None;
+    }
+    let mut acc = 0u64;
+    let mut saw_digit = false;
+    for b in digits.bytes() {
+        if b == b'_' {
+            continue;
+        }
+        let nib = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'f' => (b - b'a' + 10) as u32,
+            b'A'..=b'F' => (b - b'A' + 10) as u32,
+            _ => return None,
+        };
+        if nib >= radix {
+            return None;
+        }
+        saw_digit = true;
+        acc = acc.checked_mul(radix as u64)?.checked_add(nib as u64)?;
+    }
+    saw_digit.then_some(acc)
+}
+
+#[inline]
+fn parse_radix_or_sep_u64(s: &str) -> Option<u64> {
+    let (neg, radix, digits) = split_sign_and_radix(s);
+    if neg {
+        return None;
+    }
+    parse_radix_mag_u64(radix, digits)
+}
+
+#[inline]
+fn parse_radix_or_sep_i64(s: &str) -> Option<i64> {
+    let (neg, radix, digits) = split_sign_and_radix(s);
+    let mag = parse_radix_mag_u64(radix, digits)?;
     if neg {
         if mag == (i64::MAX as u64) + 1 {
             Some(i64::MIN)
@@ -1169,7 +1208,32 @@ fn parse_signed_hex_i64(s: &str) -> Option<i64> {
 }
 
 #[inline]
-fn parse_hex_f64(s: &str) -> Option<f64> {
+fn parse_extended_f64(s: &str, kind: NodeKind) -> Option<f64> {
+    if kind == NodeKind::Int {
+        let (neg, radix, digits) = split_sign_and_radix(s);
+        if digits.is_empty() {
+            return None;
+        }
+        let mut acc = 0.0f64;
+        let mut saw_digit = false;
+        for b in digits.bytes() {
+            if b == b'_' {
+                continue;
+            }
+            let nib = match b {
+                b'0'..=b'9' => (b - b'0') as u32,
+                b'a'..=b'f' => (b - b'a' + 10) as u32,
+                b'A'..=b'F' => (b - b'A' + 10) as u32,
+                _ => return None,
+            };
+            if nib >= radix {
+                return None;
+            }
+            saw_digit = true;
+            acc = acc * (radix as f64) + (nib as f64);
+        }
+        return saw_digit.then_some(if neg { -acc } else { acc });
+    }
     let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
         (true, r)
     } else if let Some(r) = s.strip_prefix('+') {
@@ -1177,27 +1241,21 @@ fn parse_hex_f64(s: &str) -> Option<f64> {
     } else {
         (false, s)
     };
-    let hex = rest
-        .strip_prefix("0x")
-        .or_else(|| rest.strip_prefix("0X"))?;
-    if hex.is_empty() {
-        return None;
+    if rest.eq_ignore_ascii_case(".inf") {
+        return Some(if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
     }
-    if let Ok(v) = u128::from_str_radix(hex, 16) {
-        let f = v as f64;
-        return Some(if neg { -f } else { f });
+    if s.eq_ignore_ascii_case(".nan") {
+        return Some(f64::NAN);
     }
-    let mut acc = 0.0f64;
-    for b in hex.bytes() {
-        let nib = match b {
-            b'0'..=b'9' => (b - b'0') as f64,
-            b'a'..=b'f' => (b - b'a' + 10) as f64,
-            b'A'..=b'F' => (b - b'A' + 10) as f64,
-            _ => return None,
-        };
-        acc = acc * 16.0 + nib;
+    if s.contains('_') {
+        let cleaned: String = s.chars().filter(|&c| c != '_').collect();
+        return cleaned.parse::<f64>().ok();
     }
-    Some(if neg { -acc } else { acc })
+    None
 }
 
 #[inline(always)]

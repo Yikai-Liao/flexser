@@ -13,4 +13,6 @@ pub mod simd_scan;
 pub mod tabular_engine;
 pub mod tape;
 pub mod tlv_engine;
+pub mod toml_engine;
 pub mod xpath;
+pub mod yaml_engine;

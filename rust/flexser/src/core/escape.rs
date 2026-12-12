@@ -111,3 +111,46 @@ pub(crate) fn decode_utf16_escape<'buf>(
     })?;
     Ok((ch.encode_utf8(utf8_buf).as_bytes(), consumed))
 }
+
+/// Decodes `digits` (`2`, `4`, or `8`) hexadecimal digits into a strict Unicode scalar value
+/// (rejecting UTF-16 surrogates `U+D800..=U+DFFF` and code points above `U+10FFFF`, as required
+/// by TOML v1.0.0 and YAML 1.2.2) and encodes it as UTF-8 into `utf8_buf`.
+pub(crate) fn decode_unicode_scalar_hex<'buf>(
+    bytes: &[u8],
+    digits: usize,
+    digits_off: usize,
+    esc_off: usize,
+    utf8_buf: &'buf mut [u8; 4],
+) -> Result<&'buf [u8]> {
+    if bytes.len() < digits {
+        return Err(Error::new(
+            ErrorCode::InvalidEscape,
+            digits_off,
+            "truncated Unicode hex escape",
+        ));
+    }
+    let mut cp = 0u32;
+    for (i, &b) in bytes[..digits].iter().enumerate() {
+        let nib = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'f' => (b - b'a' + 10) as u32,
+            b'A'..=b'F' => (b - b'A' + 10) as u32,
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::InvalidEscape,
+                    digits_off + i,
+                    "invalid hex digit in Unicode escape",
+                ));
+            }
+        };
+        cp = (cp << 4) | nib;
+    }
+    let ch = char::from_u32(cp).ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidEscape,
+            esc_off,
+            "escape is not a valid Unicode scalar value",
+        )
+    })?;
+    Ok(ch.encode_utf8(utf8_buf).as_bytes())
+}

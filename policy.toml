@@ -86,7 +86,9 @@ simd_and_engines = [
   "rust/flexser/src/core/markup_engine.rs",
   "rust/flexser/src/core/tabular_engine.rs",
   "rust/flexser/src/core/tlv_engine.rs",
+  "rust/flexser/src/core/toml_engine.rs",
   "rust/flexser/src/core/xpath.rs",
+  "rust/flexser/src/core/yaml_engine.rs",
 ]
 
 [[boundaries]]
