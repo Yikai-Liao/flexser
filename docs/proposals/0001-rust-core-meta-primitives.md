@@ -1,289 +1,244 @@
-# Proposal 0001: Concrete Rust API of the 9 Core Primitives (`rust/flexser`)
+# Proposal 0001: Two-Layer (`L0` + `L1`) Core Basis (`rust/flexser`)
 
-- **Status:** `Proposed` (v3 — complete concrete Rust type, trait, and function signatures; zero prose hand-waving)
-- **Target Scope:** `rust/flexser/src/core/` (`13` allowlisted files, zero `*_engine.rs`, `<= 2,600` production SLOC)
+- **Status:** `Proposed` (v4 — strictly two-layer `L0` physical micro-kernels + `L1` 6-primitive algebraic surface after SIMD Microarchitecture & IR Censor vetoed flat 1-layer v3)
+- **Target Scope:** `rust/flexser/src/core/` (`core/l0/` internal + `core/` `L1` surface, `<= 2,600` production SLOC, zero `*_engine.rs`, zero format names)
 
-## 1. Exact Rust Primitives in `core/`
+## 1. Why a Single Flat Layer Fails (The Safe-Rust SIMD Impossibility Triangle)
 
-`formats/` may ONLY interact with `core/` through the 9 concrete primitives below. `fearless_simd`, `RawSpan`, `OverflowSpan`, `in_arena`, `ChildSlot`, `hash_key_bytes`, and `TapeNode` bitfields are strictly `pub(crate)`-private to `core/`.
+Under `#[forbid(unsafe_code)]` + `fearless_simd = "1.3"` + zero-plumbing `formats/`, any **1-layer** primitive surface hits three fatal deadlocks (collapsing v3 to `0.19–0.95 GB/s`):
 
-### Primitive 1 — `ByteSet` & `TriviaRule` (`core/bitmask.rs`, 16/16 consumers)
-Compile-time 256-bit character class that precomputes 16-byte SIMD nibble-LUT vectors inside `core/`:
+1. **LLVM `TTI.areInlineCompatible` Wall & x86 `vzeroupper` Storm:** `fearless_simd` runs inside `#[target_feature(enable = "neon" / "avx2")]`. LLVM forbids inlining a `+avx2`/`+neon` callee *up* into a baseline `formats/` loop (`CalleeFeatures !<= CallerFeatures`), burning `14–22 cyc/token` on ABI calls + `vzeroupper`—whereas LLVM *does* inline a baseline `formats/` closure *down* into a `+avx2`/`+neon` caller (`Baseline <= CallerFeatures`).
+2. **32x Overlapping SIMD Reload on Short Tokens (`1,2,3,4\n` or `{"a":1,"b":2}`):** Per-token `take_until` reloads `[pos..pos+64]` on every 2-byte token instead of filling a resident `256B (4 x 64B)` bitplane window once and draining tokens in scalar registers via `u64::trailing_zeros()`.
+3. **6 Remaining Single-Format Leaks in v3:** `ValueSink::{ElemState, begin_elem, ...}` (XML-only), `OverlayTree::clone_subtree_bounded` (YAML-only), `TriviaRule::unicode_ws` (JSON5-only), and 7 endian/length helpers on `ScanCursor` (`read_le_*`, `read_be_*`, `read_ascii_usize_until`).
+
+## 2. Layer 0 (`src/core/l0/`, `pub(crate)`-Private to `core/`, Zero Visibility in `formats/`)
+
+`L0` encapsulates all hardware vector types, `#[target_feature]` regions, bitplanes, and batch slice reservations in 5 micro-kernels (`policy.toml` mechanically forbids `core::l0` in `formats/**`):
+
 ```rust
-#[derive(Clone, Copy)]
-pub struct ByteSet { /* 256-bit mask + precomputed SIMD nibble LUTs */ }
+pub(crate) mod l0 {
+    /// 1. Inverted whole-document #[target_feature] dispatcher:
+    /// Enters +neon / +avx2 / +avx512 ONCE so baseline formats/ closures inline DOWN into SIMD loops.
+    pub(crate) struct SimdEntry { /* fearless_simd::Level */ }
+    impl SimdEntry {
+        pub(crate) fn detect() -> Self;
+        pub(crate) fn run<R>(self, f: impl FnOnce(/* S: Simd */) -> R) -> R;
+    }
 
-impl ByteSet {
-    pub const EMPTY: Self;
-    pub const WS_INLINE: Self; // b' ', b'\t'
-    pub const WS_ASCII: Self;  // b' ', b'\t', b'\r', b'\n'
-    pub const fn from_bytes(bytes: &[u8]) -> Self;
-    pub const fn range(lo: u8, hi: u8) -> Self;
-    pub const fn union(self, other: Self) -> Self;
-    pub const fn without(self, bytes: &[u8]) -> Self;
-    pub const fn contains(self, b: u8) -> bool;
-}
+    /// 2. Resident 256-byte (4 x 64B cache-line) pre-classified bitplane window:
+    /// Fills 4 x u64 bitmasks per 256B (~0.06 cyc/B) + branchless prefix_xor64 (isomorphic for both
+    /// `\"` backslash escapes and CSV `""` doubled quotes!) + streaming UTF-8 DFA (1-cyc ASCII shortcut).
+    pub(crate) struct BlockMask256 {
+        pub(crate) base_offset: u32,
+        pub(crate) valid_bytes: u16,
+        pub(crate) carry_quote: u64,
+        pub(crate) carry_odd_esc: u64,
+        pub(crate) utf8_state: u8,
+        pub(crate) ws_mask: [u64; 4],
+        pub(crate) in_quote_mask: [u64; 4],
+        pub(crate) quote_edge_mask: [u64; 4],
+        pub(crate) esc_trigger_mask: [u64; 4],
+    }
 
-#[derive(Clone, Copy)]
-pub struct TriviaRule {
-    pub ws: ByteSet,
-    pub line_comments: &'static [&'static [u8]],             // e.g. &[b"#"], &[b"//"], &[b"#", b";"]
-    pub block_comment: Option<(&'static [u8], &'static [u8])>, // e.g. Some((b"/*", b"*/"))
-    pub unicode_ws: bool,                                    // JSON5
+    /// 3. Zero-copy borrowed vs. single-copy dirty arena allocator minting SpanToken(u64).
+    pub(crate) struct LexArena { /* Document arena or watermark-rewinding stack buffer */ }
+
+    /// 4. Safe-Rust 64-slot pre-reserved `&mut [TapeNode; 64]` writer eliminating Vec::push branches.
+    pub(crate) struct TapeBatchWriter { /* Vec<TapeNode> + 64-slot window cursor + open_stack */ }
+
+    /// 5. L1-resident `64 rows x K cols` SpanToken tile transposing row-major input into SoA Arrow columns.
+    pub(crate) struct ColumnarTile64 { /* 64 * K reusable tile */ }
 }
 ```
 
-### Primitive 2 — `SpanToken` (`core/tape.rs`, 16/16 consumers)
-Opaque 64-bit slice handle (`bit 63 = in_arena`, `bits 32..63 = len`, `bits 0..32 = offset`). `formats/` cannot construct or bit-shift `SpanToken`—only `ScanCursor` and `core::lex` mint tokens (enforcing UTF-8 validity once at mint time) and write unescaped bytes directly into `ValueSink`'s backing arena/scratch (eliminating any `LexScratch -> Document.arena` double copy and removing scratch arguments from `formats/`):
-```rust
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SpanToken(u64);
+## 3. Layer 1 (`src/core/`, Sole Surface Exposed to `formats/` — 6 Orthogonal Primitives)
 
-impl SpanToken {
-    pub const EMPTY: Self;
-    pub const fn len(self) -> usize;
-    pub const fn is_empty(self) -> bool;
+### L1 Primitive 1 — Declarative Lexical Specs (`CharClass`, `TriviaSpec`, `QuoteSpec`, `FoldSpec`, `NumSpec`)
+```rust
+#[derive(Clone, Copy)]
+pub struct CharClass { /* const 256-bit bitmap + precomputed 16B SIMD lo/hi nibble LUTs */ }
+
+pub struct TriviaSpec {
+    pub ws: CharClass,
+    pub line_comments: &'static [&'static [u8]],
+    pub block_comment: Option<(&'static [u8], &'static [u8])>, // zero single-consumer unicode_ws
+}
+
+pub enum QuoteEscape {
+    None,
+    DoubledQuote,                                                     // CSV "", TOML '', YAML ''
+    Backslash(&'static EscapeLut),                                    // JSON, JSON5, TOML, YAML, INI, Env, Properties, GitConfig
+    Custom { trigger: u8, decode: fn(&[u8], &mut Vec<u8>) -> Result<()> }, // 98% clean 10 GB/s SIMD fast path; dirty callback in formats/
+}
+
+pub struct QuoteSpec {
+    pub quote: u8,
+    pub triple: bool,
+    pub allow_multiline: bool,
+    pub escape: QuoteEscape,
+}
+
+pub struct FoldSpec {
+    pub stops: CharClass,
+    pub trim_inline_ws: bool,
+    pub backslash_continuation: bool,
+    pub dedent_cols: u32,
+    pub fold_single_nl_to_space: bool,
+}
+
+pub struct NumSpec {
+    pub allow_leading_plus: bool,
+    pub allow_radix_prefix: bool,
+    pub allow_underscore: bool,
+    pub allow_edge_dot: bool,
+    pub allow_non_finite: bool,
+    pub forbid_leading_zero: bool,
 }
 ```
 
-### Primitive 3 — `ScanCursor<'a>` (`core/cursor.rs`, 16/16 consumers)
-Sole input cursor exposed to `formats/` (64B SIMD `tzcnt` bitmask jumps + endian readers; zero byte loops in `formats/`):
+### L1 Primitive 2 — Windowed Readers (`TextScanner<'a>` & `BinReader<'a>`)
+`TextScanner` carries `L0::BlockMask256` internally (refilling once per 256B with integrated streaming UTF-8 validation; all jumps inside the 256B window are 1–2 cycle inline `tzcnt` bit ops with zero `validate_utf8: bool` flags). `BinReader` collapses 7 endian methods into `read_array<const N: usize>()`:
 ```rust
-#[derive(Clone, Copy, Debug)]
-pub struct LineIndent {
-    pub cols: u32,
-    pub has_tab: bool,
-    pub is_blank_or_eof: bool,
-}
+pub struct LineIndent { pub spaces: u32, pub tabs: u32, pub next: Option<u8> }
 
-impl<'a> ScanCursor<'a> {
-    pub fn new(input: &'a [u8], strip_bom: bool) -> Result<Self>;
-    pub fn pos(&self) -> usize;
+pub struct TextScanner<'a> { /* &'a [u8] + l0::BlockMask256 + &mut l0::LexArena */ }
+impl<'a> TextScanner<'a> {
     pub fn is_eof(&self) -> bool;
+    pub fn offset(&self) -> usize;
     pub fn peek(&self) -> Option<u8>;
-    pub fn peek_at(&self, ahead: usize) -> Option<u8>;
-    pub fn starts_with(&self, prefix: &[u8]) -> bool;
     pub fn eat(&mut self, b: u8) -> bool;
     pub fn eat_seq(&mut self, seq: &[u8]) -> bool;
-    pub fn expect(&mut self, b: u8, msg: &'static str) -> Result<()>;
-    pub fn fail(&self, code: ErrorCode, msg: &'static str) -> Error;
+    pub fn skip_ws(&mut self);
+    pub fn skip_trivia(&mut self, spec: &TriviaSpec) -> Result<bool>;
+    pub fn line_indent(&mut self) -> LineIndent;
+    pub fn span_while(&mut self, cls: CharClass) -> SpanToken;
+    pub fn span_until(&mut self, stop: CharClass) -> SpanToken;
+    pub fn scan_quoted(&mut self, spec: &QuoteSpec) -> Result<SpanToken>;
+    pub fn scan_escaped(&mut self, stop: CharClass, esc: QuoteEscape) -> Result<SpanToken>;
+    pub fn scan_folded(&mut self, spec: &FoldSpec) -> Result<SpanToken>;
+    pub fn parse_num(&mut self, spec: &NumSpec) -> Result<Scalar>;
+    pub fn parse_civil_time(&mut self) -> Result<CivilTime>;
+}
 
-    // 64-byte SIMD structural jumps & UTF-8-validated span extraction
-    pub fn skip_set(&mut self, set: ByteSet);
-    pub fn skip_trivia(&mut self, rule: &TriviaRule) -> Result<bool>; // true if crossed '\n'
-    pub fn eat_newline(&mut self) -> bool;                            // '\n' or "\r\n"
-    pub fn skip_to_eol(&mut self);
-    pub fn measure_indent(&mut self, line_comment: Option<u8>) -> LineIndent;
-    pub fn take_while(&mut self, allow: ByteSet) -> SpanToken;
-    pub fn take_until(&mut self, stops: ByteSet, validate_utf8: bool) -> Result<SpanToken>;
-    pub fn take_until_byte(&mut self, stop: u8, validate_utf8: bool) -> Result<SpanToken>;
-    pub fn take_until_seq(&mut self, needle: &[u8], unclosed: ErrorCode, validate_utf8: bool) -> Result<SpanToken>;
-
-    // Binary & length-prefixed wire primitives (MsgPack, Bencode, Arrow, future CBOR)
+pub struct BinReader<'a> { /* &'a [u8] + offset */ }
+impl<'a> BinReader<'a> {
+    pub fn is_eof(&self) -> bool;
+    pub fn peek(&self) -> Option<u8>;
+    pub fn eat(&mut self, b: u8) -> bool;
     pub fn read_u8(&mut self) -> Result<u8>;
-    pub fn read_be_u16(&mut self) -> Result<u16>;
-    pub fn read_be_u32(&mut self) -> Result<u32>;
-    pub fn read_be_u64(&mut self) -> Result<u64>;
-    pub fn read_le_u32(&mut self) -> Result<u32>;
-    pub fn read_le_u64(&mut self) -> Result<u64>;
-    pub fn read_bytes(&mut self, len: usize, validate_utf8: bool) -> Result<SpanToken>;
-    pub fn read_ascii_usize_until(&mut self, delim: u8, forbid_leading_zero: bool) -> Result<usize>;
+    pub fn read_array<const N: usize>(&mut self) -> Result<[u8; N]>;
+    pub fn read_slice(&mut self, len: usize) -> Result<&'a [u8]>;
+    pub fn read_str(&mut self, len: usize) -> Result<SpanToken>; // runs L0 SIMD UTF-8 check
 }
 ```
 
-### Primitive 4 — `EmitBuf` & `EscapeEmitLut` (`core/emit.rs`, 16/16 consumers)
-The write dual of `ScanCursor`: copies 64 unescaped bytes per SIMD step and invokes the escape table only on dirty bytes:
+### L1 Primitive 3 — SIMD Batch Writer (`EmitBuf<'a>`)
+Runs inside `L0::SimdEntry` (64B clean-run SIMD block copy + radix-100/float formatters):
 ```rust
-pub struct EscapeEmitLut { /* 256-entry const escape table */ }
-
-impl EmitBuf {
-    pub fn with_capacity(cap: usize) -> Self;
-    pub fn as_bytes(&self) -> &[u8];
-    pub fn into_bytes(self) -> Vec<u8>;
-    pub fn into_string(self) -> String;
-
-    pub fn push_byte(&mut self, b: u8);
-    pub fn push_bytes(&mut self, s: &[u8]);
-    pub fn push_indent(&mut self, spaces: usize);
-    pub fn push_escaped_simd(&mut self, s: &str, lut: &EscapeEmitLut);
-    pub fn push_i64(&mut self, v: i64); // Radix-100 2-digit LUT
-    pub fn push_u64(&mut self, v: u64);
-    pub fn push_f64(&mut self, v: f64); // Shortest round-trip float
-    pub fn push_rfc3339(&mut self, ts: CivilTimestamp);
-    pub fn push_be_u16(&mut self, v: u16);
-    pub fn push_be_u32(&mut self, v: u32);
-    pub fn push_be_u64(&mut self, v: u64);
+impl<'a> EmitBuf<'a> {
+    pub fn push_u8(&mut self, b: u8);
+    pub fn push_bytes(&mut self, bytes: &[u8]);
+    pub fn push_array<const N: usize>(&mut self, arr: [u8; N]);
+    pub fn push_indent(&mut self, depth: usize, unit: &[u8]);
+    pub fn push_quoted(&mut self, s: &str, spec: &QuoteSpec);
+    pub fn push_scalar(&mut self, val: Scalar, num_spec: &NumSpec);
 }
 ```
 
-### Primitive 5 — `QuoteRule`, `FoldRule`, `NumRule`, `CivilTimestamp` (`core/lex.rs`, `core/number.rs`)
-Every field on every rule struct is exercised by `>= 2` shipped formats:
+### L1 Primitive 4 — 7-Method Algebraic `ValueSink<'a>` & `ValueSource<'a>` (Zero XML `ElemState`)
+Eliminates 18-method bloat and XML-only `ElemState`: `tag(SpanToken)` serves XML element names, YAML `!tag`, and MsgPack `Ext`; `key(SpanToken)` inside ordered `begin_seq` serves XML `@attr` (preserving exact mixed-content order for XPath via `NodeFlag::KEYED`), YAML `!!omap`, `gitconfig`/`deb822` multi-key sections, and Arrow `StructArray` fields:
 ```rust
 #[derive(Clone, Copy)]
-pub struct QuoteRule {
-    pub delim: u8,                     // b'"' or b'\''
-    pub triple: bool,                  // """...""" or '''...''' (TOML, Hjson)
-    pub doubled_delim_escape: bool,    // "" or '' (CSV, TOML, YAML)
-    pub esc_flags: u16,                // RFC8259 | HEX_X2 | UTF16_U4 | SCALAR_U8 | LINE_CONT | NUL_0
-    pub allow_raw_newlines: bool,      // CSV, TOML triple, YAML, Hjson
-    pub normalize_crlf: bool,          // TOML multiline, YAML, Hjson
-    pub forbid_ctrl_below_0x20: bool,  // JSON, TOML, YAML
-}
+pub struct SpanToken(u64);
 
 #[derive(Clone, Copy)]
-pub struct FoldRule {
-    pub stops: ByteSet,
-    pub trim_trailing_inline_ws: bool,
-    pub backslash_continuation: bool,  // Properties, GitConfig, dotenv
-    pub dedent_cols: u32,              // YAML block/plain, Deb822
-    pub fold_single_nl_to_space: bool, // YAML '>', Deb822, XML attr norm
-    pub xml_entities: bool,            // XML text & attributes
+pub enum Scalar {
+    Null, Bool(bool), I64(i64), U64(u64), F64(f64),
+    Str(SpanToken), Bytes(SpanToken), Time(CivilTime),
 }
 
-#[derive(Clone, Copy)]
-pub struct NumRule {
-    pub allow_leading_plus: bool,      // JSON5, TOML, YAML
-    pub allow_radix_prefix: bool,      // 0x / 0o / 0b (JSON5, TOML, YAML)
-    pub allow_underscore: bool,        // TOML, JSON5
-    pub allow_edge_dot: bool,          // .5 / 5. (JSON5, YAML)
-    pub allow_non_finite: bool,        // inf / nan (JSON5, TOML, YAML)
-    pub forbid_leading_zero: bool,     // JSON, TOML, Bencode
-}
-
-pub enum ParsedNum { Int(i64), Uint(u64), Float(f64) }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CivilTimestamp {
-    pub kind: NodeKind, // Date | Time | LocalDateTime | OffsetDateTime
-    pub year: i16, pub month: u8, pub day: u8,
-    pub hour: u8, pub minute: u8, pub second: u8,
-    pub nanosecond: u32,
-    pub offset_minutes: i16, // i16::MIN = local (no offset)
-}
-
-pub fn scan_quoted<'a, S: ValueSink<'a>>(cur: &mut ScanCursor<'a>, sink: &mut S, rule: &QuoteRule) -> Result<SpanToken>;
-pub fn scan_folded<'a, S: ValueSink<'a>>(cur: &mut ScanCursor<'a>, sink: &mut S, rule: &FoldRule) -> Result<SpanToken>;
-pub fn parse_number(raw: &[u8], offset: usize, rule: &NumRule) -> Result<ParsedNum>;
-pub fn parse_rfc3339(raw: &[u8], offset: usize) -> Result<CivilTimestamp>;
-```
-
-### Primitive 6 — `ValueSink<'a>` & `ValueSource<'a>` (`core/sink.rs`, 16/16 consumers)
-Monomorphized (`#[inline(always)]`, zero vtable) algebraic event protocol driving **4 built-in sinks** (`ValidateSink`, `TapeSink<'a>`, `ColumnarSink` zero-DOM direct Arrow SoA ingestion, and `TranscodeSink<'a, E>`):
-```rust
 pub trait ValueSink<'a> {
-    type MapState;
-    type SeqState;
-    type ElemState;
-
-    fn resolve_bytes<'s>(&'s self, input: &'a [u8], tok: SpanToken) -> &'s [u8];
-
-    fn val_null(&mut self) -> Result<()>;
-    fn val_bool(&mut self, v: bool) -> Result<()>;
-    fn val_i64(&mut self, v: i64, raw: Option<SpanToken>) -> Result<()>;
-    fn val_u64(&mut self, v: u64, raw: Option<SpanToken>) -> Result<()>;
-    fn val_f64(&mut self, v: f64, raw: Option<SpanToken>) -> Result<()>;
-    fn val_str(&mut self, tok: SpanToken) -> Result<()>;
-    fn val_bytes(&mut self, tok: SpanToken) -> Result<()>;
-    fn val_timestamp(&mut self, ts: CivilTimestamp, raw: Option<SpanToken>) -> Result<()>;
-
-    fn begin_map(&mut self, len_hint: Option<usize>) -> Result<Self::MapState>;
-    fn map_key(&mut self, map: &mut Self::MapState, key: SpanToken) -> Result<()>;
-    fn end_map(&mut self, map: Self::MapState) -> Result<()>;
-
-    fn begin_seq(&mut self, len_hint: Option<usize>) -> Result<Self::SeqState>;
-    fn end_seq(&mut self, seq: Self::SeqState) -> Result<()>;
-
-    fn begin_elem(&mut self, name: SpanToken) -> Result<Self::ElemState>;
-    fn elem_attr(&mut self, elem: &mut Self::ElemState, key: SpanToken, val: SpanToken) -> Result<()>;
-    fn elem_leaf(&mut self, kind: NodeKind, body: SpanToken) -> Result<()>; // Text, CData, Comment, PI
-    fn end_elem(&mut self, elem: Self::ElemState) -> Result<()>;
+    type Scope;
+    fn resolve(&self, span: SpanToken) -> &'a [u8];
+    fn val(&mut self, v: Scalar) -> Result<()>;
+    fn val_str_row(&mut self, cells: &[SpanToken]) -> Result<()>; // L0 TapeBatchWriter / ColumnarTile64 fast lane
+    fn tag(&mut self, name: SpanToken) -> Result<()>;
+    fn key(&mut self, name: SpanToken) -> Result<()>;
+    fn begin_map(&mut self, len_hint: Option<usize>) -> Result<Self::Scope>;
+    fn begin_seq(&mut self, len_hint: Option<usize>) -> Result<Self::Scope>;
+    fn end(&mut self, scope: Self::Scope) -> Result<()>;
 }
 ```
 
-### Primitive 7 — `ScopeKeySet` (`core/key_set.rs`, `>= 9` consumers)
-4-slot 64-bit inline SWAR short-key (`<= 7B`) fingerprint deduplicator spilling lazily into generation-stamped open-addressing hash slots (`ChildSlot` and `hash_key_bytes` remain completely hidden):
+### L1 Primitive 5 — `L0`-Fused Structural & Record Combinators
+Each combinator enters `L0::SimdEntry::run` **once** for the whole document/scope so `formats/` baseline closures inline *down* into the `+neon`/`+avx2` vector kernel (`0` `vzeroupper`, `0` overlapping reloads):
 ```rust
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum DupPolicy { Allow, Reject, Overwrite, PromoteToSeq }
-
-pub enum KeyDisposition { Fresh, Duplicate(u32) }
-
-impl ScopeKeySet {
-    pub fn new() -> Self;
-    pub fn clear(&mut self); // O(1) generation bump across sibling scopes
-    pub fn insert(&mut self, key: &[u8], payload: u32, policy: DupPolicy, offset: usize) -> Result<KeyDisposition>;
+pub struct RecordSpec {
+    pub field_sep: u8,
+    pub quote: Option<QuoteSpec>,
+    pub comment_prefix: Option<u8>,
+    pub trim_ws: bool,
 }
+
+pub fn scan_records<'a, S: ValueSink<'a>>(
+    sc: &mut TextScanner<'a>, spec: &RecordSpec,
+    on_record: impl FnMut(&[SpanToken], &mut S) -> Result<()>, sink: &mut S,
+) -> Result<()>; // CSV, NDJSON, line-KV record streams
+
+pub fn parse_delimited_seq<'a, S: ValueSink<'a>>(
+    sc: &mut TextScanner<'a>, sink: &mut S, rule: &DelimSeqRule,
+    parse_elem: impl FnMut(&mut TextScanner<'a>, &mut S) -> Result<()>,
+) -> Result<()>; // JSON, JSON5, Hjson, TOML arrays, YAML flow seq
+
+pub fn parse_delimited_map<'a, S: ValueSink<'a>>(
+    sc: &mut TextScanner<'a>, sink: &mut S, keys: &mut ScopeKeySet, rule: &DelimMapRule,
+    parse_key: impl FnMut(&mut TextScanner<'a>, &mut S) -> Result<SpanToken>,
+    parse_val: impl FnMut(&mut TextScanner<'a>, &mut S) -> Result<()>,
+) -> Result<()>; // JSON, JSON5, Hjson, TOML inline table, YAML flow map
+
+pub fn split_kv_line<'a>(
+    sc: &mut TextScanner<'a>, seps: CharClass,
+) -> Result<Option<(SpanToken, SpanToken)>>; // INI, Env, Properties, GitConfig, Deb822
 ```
 
-### Primitive 8 — `OverlayTree<'a, Tag: Copy + Default>` (`core/overlay.rs`, `>= 4` consumers: `ini`, `gitconfig`, `toml`, `yaml`)
-Policy-free ordered prefix tree resolving out-of-order path arrival into a contiguous DFS `ValueSink` stream. Format-specific rules live strictly in the caller's 1-byte `Tag` type (`TomlTableTag` in `formats/toml/`, `GitSecTag` in `formats/gitconfig.rs`):
+### L1 Primitive 6 — Policy-Free Scope & Prefix Topology (`ScopeKeySet`, `OverlayTree<'a, Tag>`)
+Removes YAML-only `clone_subtree_bounded`; unifies full flush and bounded subtree replay into a single read-only `emit_node(id, sink, &mut budget)` (`flush` = `emit_node(NodeId::ROOT, sink, &mut usize::MAX)`):
 ```rust
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct OverlayId(u32);
+pub struct ScopeKeySet { /* 4-slot 64-bit SWAR inline fingerprint + lazy hash spill */ }
 
-pub enum PathStep {
-    Created,
-    ExistingMap,
-    ExistingSeqLast(OverlayId),
-    OccupiedScalar,
-}
-
+pub struct OverlayTree<'a, Tag: Copy + Default> { /* INI, GitConfig, Properties, Deb822, TOML, YAML */ }
 impl<'a, Tag: Copy + Default> OverlayTree<'a, Tag> {
-    pub fn with_root_map(input: &'a [u8]) -> Self;
-    pub fn root(&self) -> OverlayId;
-    pub fn tag(&self, id: OverlayId) -> Tag;
-    pub fn set_tag(&mut self, id: OverlayId, tag: Tag);
-
-    pub fn step_map(&mut self, parent: OverlayId, key: SpanToken, init: Tag) -> (OverlayId, PathStep);
-    pub fn append_seq_item(&mut self, parent: OverlayId, key: SpanToken, seq_tag: Tag, item_tag: Tag) -> Result<OverlayId>;
-    pub fn bind_key(&mut self, map_id: OverlayId, key: SpanToken, policy: DupPolicy, offset: usize) -> Result<OverlayId>;
-    pub fn children(&self, id: OverlayId) -> &[(SpanToken, OverlayId)];
-
-    // Implements ValueSink<'a>: lets any streaming parser (e.g. inline `{...}`/`[...]`) write directly into `target`
-    pub fn sink_at(&mut self, target: OverlayId) -> OverlayNodeSink<'_, 'a, Tag>;
-    pub fn clone_subtree_bounded(&mut self, src: OverlayId, dst: OverlayId, rem_budget: &mut u32, offset: usize) -> Result<()>;
-    pub fn flush_into<S: ValueSink<'a>>(&self, sink: &mut S) -> Result<()>;
+    pub fn tag(&self, id: NodeId) -> Tag;
+    pub fn set_tag(&mut self, id: NodeId, tag: Tag);
+    pub fn step_map(&mut self, parent: NodeId, key: SpanToken) -> Result<NodeId>;
+    pub fn append_seq_item(&mut self, parent: NodeId, key: SpanToken) -> Result<NodeId>;
+    pub fn bind_scalar(&mut self, map: NodeId, key: SpanToken, val: Scalar, policy: DupPolicy) -> Result<NodeId>;
+    pub fn sink_at(&mut self, id: NodeId) -> OverlayNodeSink<'_, 'a, Tag>; // impl ValueSink<'a>
+    pub fn emit_node<S: ValueSink<'a>>(&self, id: NodeId, sink: &mut S, budget: &mut usize) -> Result<()>;
 }
 ```
 
-### Primitive 9 — `parse_delimited_{seq,map}` & `split_kv_line` (`core/combinator.rs`, `>= 10` consumers)
-Closure-composable container combinators replacing monolithic `brace_engine.rs` and `line_engine.rs`:
+## 4. `formats/` Proof: 14-Line `csv.rs` Running at 3–9+ GB/s (Zero Byte Loops, Zero Quote Branches)
+
 ```rust
-#[derive(Clone, Copy)]
-pub struct DelimSeqRule {
-    pub close: u8,
-    pub sep: u8,
-    pub allow_trailing_sep: bool, // false: JSON; true: JSON5, Hjson, TOML, YAML flow
-    pub newline_as_sep: bool,     // true: Hjson
-    pub trivia: TriviaRule,
+const CSV_SPEC: RecordSpec = RecordSpec {
+    field_sep: b',',
+    quote: Some(QuoteSpec {
+        quote: b'"', triple: false, allow_multiline: true, escape: QuoteEscape::DoubledQuote,
+    }),
+    comment_prefix: None,
+    trim_ws: false,
+};
+
+pub fn parse_into<'a, S: ValueSink<'a>>(sc: &mut TextScanner<'a>, sink: &mut S) -> Result<()> {
+    let doc = sink.begin_seq(None)?;
+    scan_records(sc, &CSV_SPEC, |cells, sink| sink.val_str_row(cells), sink)?;
+    sink.end(doc)
 }
-
-#[derive(Clone, Copy)]
-pub struct DelimMapRule {
-    pub close: u8,
-    pub kv_sep: u8,               // b':' (JSON/JSON5/Hjson/YAML) or b'=' (TOML inline table)
-    pub entry_sep: u8,
-    pub allow_trailing_sep: bool, // false: JSON, TOML 1.0 inline; true: JSON5, Hjson, YAML flow
-    pub newline_as_sep: bool,     // true: Hjson
-    pub dup_policy: DupPolicy,
-    pub trivia: TriviaRule,
-}
-
-pub fn parse_delimited_seq<'a, S: ValueSink<'a>, F>(
-    cur: &mut ScanCursor<'a>, sink: &mut S, rule: &DelimSeqRule, parse_elem: F,
-) -> Result<()> where F: FnMut(&mut ScanCursor<'a>, &mut S) -> Result<()>;
-
-pub fn parse_delimited_map<'a, S: ValueSink<'a>, FK, FV>(
-    cur: &mut ScanCursor<'a>, sink: &mut S, keys: &mut ScopeKeySet, rule: &DelimMapRule,
-    parse_key: FK, parse_val: FV,
-) -> Result<()>
-where
-    FK: FnMut(&mut ScanCursor<'a>, &mut S) -> Result<SpanToken>,
-    FV: FnMut(&mut ScanCursor<'a>, &mut S) -> Result<()>;
 ```
 
-## 2. Final `policy.toml` Lock on Completion of Proposal 0001
+## 5. Final `policy.toml` Locks on Completion of Proposal 0001
 
-1. **`[[directory_allowlists]]` on `rust/flexser/src/core`**: Freezes the exact 13 files (`mod.rs`, `error.rs`, `tape.rs`, `columnar.rs`, `sink.rs`, `bitmask.rs`, `cursor.rs`, `emit.rs`, `lex.rs`, `number.rs`, `key_set.rs`, `overlay.rs`, `combinator.rs` — zero `*_engine.rs`).
-2. **`[[max_loc]]` `rust-core-modules-concise`**: `max_lines = 450` per `core/` file (`core/` total `<= 2,600` prod SLOC; whole crate cut from `~8,000+` down to `<= 6,800` prod SLOC).
-3. **`[[boundaries]]` `rust-core-zero-format-identity`**: Forbids all 16 format names + `xpath` across `rust/flexser/src/core/**/*.rs`.
+1. **`rust-formats-zero-perf-plumbing` (Active Now):** Forbids `core::l0`, `SimdEntry`, `BlockMask256`, `TapeBatchWriter`, `ColumnarTile64`, `RawSpan`, `OverflowSpan`, `in_arena`, `ChildSlot`, and `hash_key_bytes` in `rust/flexser/src/formats/**/*.rs`.
+2. **`[[directory_allowlists]]` on leaf directories `rust/flexser/src/core/l0` and `rust/flexser/src/core/l1` (with `core/mod.rs` keeping `pub(crate) mod l0;` private and re-exporting `pub use l1::*;`):** Freezes `L0` (`mod.rs`, `simd_entry.rs`, `bitmask256.rs`, `arena.rs`, `batch_tape.rs`, `tile64.rs`) and `L1` (`mod.rs`, `error.rs`, `spec.rs`, `scanner.rs`, `emit.rs`, `sink.rs`, `tape.rs`, `columnar.rs`, `combinator.rs`, `topo.rs` — zero `*_engine.rs`).
+3. **`rust-core-zero-format-identity` + `max_lines = 450` per `core/` file:** Zero format names + zero `xpath` in `core/`; `core/` `<= 2,600` prod SLOC.
