@@ -1965,7 +1965,7 @@ fn write_cursor_styled(cursor: &mut DocCursor<'_>, style: BraceWriteStyle, out: 
                     });
                 }
             }
-            WalkEvent::MapKey { key, index } => {
+            WalkEvent::MapKey { key, index, .. } => {
                 if index > 0 {
                     out.push_str(sep);
                 }

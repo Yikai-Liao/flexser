@@ -47,7 +47,7 @@ impl<'d, 'a> DocBuilder<'d, 'a> {
     /// Resets `doc` for `raw` in `fmt` and returns a zero-copy [`DocBuilder`].
     #[must_use]
     pub fn new(doc: &'d mut Document<'a>, raw: &'a [u8], fmt: Format, max_depth: usize) -> Self {
-        doc.reset_for_input(raw, fmt, (raw.len() / 24) + 8);
+        doc.reset_for_input(raw, fmt, (raw.len() / 8) + 8);
         Self::with_mode(doc, true, max_depth)
     }
 
@@ -106,6 +106,7 @@ impl<'d, 'a> DocBuilder<'d, 'a> {
         });
     }
 
+    #[inline]
     fn pop_open(&mut self, expected: fn(ContainerKind) -> bool, off: usize) -> Result<()> {
         let Some(top) = self.stack.pop() else {
             return Err(syntax_err(off, "closing unopened container"));
@@ -119,12 +120,14 @@ impl<'d, 'a> DocBuilder<'d, 'a> {
                 "dangling map key without value before map close",
             ));
         }
-        self.lex_keys.truncate(top.lex_base);
+        if !self.lex_keys.is_empty() {
+            self.lex_keys.truncate(top.lex_base);
+        }
         self.doc.close_container(top.node_idx);
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn materialize_wire(&mut self, span: WireSpan<'_>) -> RawSpan {
         if self.borrows_input {
             RawSpan {
@@ -154,7 +157,16 @@ impl<'d, 'a> DocBuilder<'d, 'a> {
         })
     }
 
+    #[inline(always)]
     fn flush_pending_elem(&mut self, off: usize) -> Result<()> {
+        if self.pending_elem.is_some() {
+            self.finish_pending_elem(off)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn finish_pending_elem(&mut self, off: usize) -> Result<()> {
         let Some(pe) = self.pending_elem.take() else {
             return Ok(());
         };
@@ -183,6 +195,7 @@ impl<'d, 'a> DocBuilder<'d, 'a> {
         Ok(())
     }
 
+    #[inline(always)]
     fn take_parent_and_key(&mut self, off: usize) -> Result<(u32, RawSpan)> {
         self.flush_pending_elem(off)?;
         let Some(top) = self.stack.last_mut() else {
@@ -199,6 +212,7 @@ impl<'d, 'a> DocBuilder<'d, 'a> {
         }
     }
 
+    #[inline(always)]
     fn accept_key(&mut self, key_span: RawSpan, direct: Option<&[u8]>, off: usize) -> Result<()> {
         self.flush_pending_elem(off)?;
         let Some(top) = self.stack.last_mut() else {
@@ -211,26 +225,41 @@ impl<'d, 'a> DocBuilder<'d, 'a> {
             return Err(syntax_err(off, "duplicate map key without value"));
         }
         if order == KeyOrder::LexBytes {
-            let s = key_span.off as usize;
-            let kb: &[u8] = if let Some(b) = direct {
-                b
-            } else if key_span.in_arena {
-                &self.doc.arena_slice()[s..s + key_span.len as usize]
-            } else {
-                &self.doc.raw_input()[s..s + key_span.len as usize]
-            };
-            if top.has_prev_key && &self.lex_keys[top.lex_base..] >= kb {
-                return Err(syntax_err(
-                    off,
-                    "map keys are not in strict lexicographic byte order",
-                ));
-            }
-            self.lex_keys.truncate(top.lex_base);
-            self.lex_keys.extend_from_slice(kb);
-            top.has_prev_key = true;
+            self.check_lex_key(key_span, direct, off)?;
+            let top = self.stack.last_mut().expect("checked non-empty");
+            top.expect_key = false;
+        } else {
+            top.expect_key = false;
         }
-        top.expect_key = false;
         self.pending_key = key_span;
+        Ok(())
+    }
+
+    #[cold]
+    fn check_lex_key(
+        &mut self,
+        key_span: RawSpan,
+        direct: Option<&[u8]>,
+        off: usize,
+    ) -> Result<()> {
+        let s = key_span.off as usize;
+        let kb: &[u8] = if let Some(b) = direct {
+            b
+        } else if key_span.in_arena {
+            &self.doc.arena_slice()[s..s + key_span.len as usize]
+        } else {
+            &self.doc.raw_input()[s..s + key_span.len as usize]
+        };
+        let top = self.stack.last_mut().expect("checked non-empty");
+        if top.has_prev_key && &self.lex_keys[top.lex_base..] >= kb {
+            return Err(syntax_err(
+                off,
+                "map keys are not in strict lexicographic byte order",
+            ));
+        }
+        self.lex_keys.truncate(top.lex_base);
+        self.lex_keys.extend_from_slice(kb);
+        top.has_prev_key = true;
         Ok(())
     }
 
@@ -258,7 +287,25 @@ impl<'d, 'a> DocBuilder<'d, 'a> {
     }
 }
 
+struct FmtBuf64 {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl core::fmt::Write for FmtBuf64 {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let b = s.as_bytes();
+        let end = (self.len + b.len()).min(self.buf.len());
+        let n = end - self.len;
+        self.buf[self.len..end].copy_from_slice(&b[..n]);
+        self.len = end;
+        Ok(())
+    }
+}
+
 impl<'src> ValueSink<'src> for DocBuilder<'_, '_> {
+    #[inline]
     fn null(&mut self, off: usize) -> Result<()> {
         let (parent, key) = self.take_parent_and_key(off)?;
         self.doc
@@ -266,6 +313,7 @@ impl<'src> ValueSink<'src> for DocBuilder<'_, '_> {
         Ok(())
     }
 
+    #[inline]
     fn bool_val(&mut self, v: bool, off: usize) -> Result<()> {
         let (parent, key) = self.take_parent_and_key(off)?;
         self.doc
@@ -273,6 +321,7 @@ impl<'src> ValueSink<'src> for DocBuilder<'_, '_> {
         Ok(())
     }
 
+    #[inline]
     fn number_raw(&mut self, span: RawNumSpan<'src>) -> Result<()> {
         let (parent, key) = self.take_parent_and_key(span.offset as usize)?;
         let val = self.materialize_wire(WireSpan::new(span.raw, span.offset));
@@ -281,6 +330,7 @@ impl<'src> ValueSink<'src> for DocBuilder<'_, '_> {
         Ok(())
     }
 
+    #[inline]
     fn number_val(&mut self, val: ParsedNum, off: usize) -> Result<()> {
         let (parent, key) = self.take_parent_and_key(off)?;
         let mut buf = [0_u8; 24];
@@ -294,14 +344,13 @@ impl<'src> ValueSink<'src> for DocBuilder<'_, '_> {
                 self.doc.push_leaf(NodeKind::Int, parent, key, vspan, false);
             }
             ParsedNum::F64(f) => {
-                use std::io::Write as _;
-                let start = self.doc.arena_slice().len();
-                let _ = write!(self.doc.arena_mut(), "{f}");
-                let vspan = RawSpan {
-                    off: start as u32,
-                    len: (self.doc.arena_slice().len() - start) as u32,
-                    in_arena: true,
+                use core::fmt::Write as _;
+                let mut fbuf = FmtBuf64 {
+                    buf: [0_u8; 64],
+                    len: 0,
                 };
+                let _ = write!(fbuf, "{f}");
+                let vspan = self.doc.append_arena(&fbuf.buf[..fbuf.len]);
                 self.doc
                     .push_leaf(NodeKind::Float, parent, key, vspan, false);
             }
@@ -309,6 +358,7 @@ impl<'src> ValueSink<'src> for DocBuilder<'_, '_> {
         Ok(())
     }
 
+    #[inline]
     fn str_wire(&mut self, s: WireSpan<'src>) -> Result<()> {
         let (parent, key) = self.take_parent_and_key(s.offset as usize)?;
         let val = self.materialize_wire(s);
@@ -325,6 +375,7 @@ impl<'src> ValueSink<'src> for DocBuilder<'_, '_> {
         Ok(())
     }
 
+    #[inline]
     fn bytes_wire(&mut self, b: WireSpan<'src>) -> Result<()> {
         let (parent, key) = self.take_parent_and_key(b.offset as usize)?;
         let val = self.materialize_wire(b);
@@ -344,6 +395,7 @@ impl<'src> ValueSink<'src> for DocBuilder<'_, '_> {
         Ok(())
     }
 
+    #[inline]
     fn begin_map(&mut self, _len_hint: Option<usize>, order: KeyOrder, off: usize) -> Result<()> {
         self.flush_pending_elem(off)?;
         if self.stack.len() >= self.max_depth {
@@ -361,6 +413,7 @@ impl<'src> ValueSink<'src> for DocBuilder<'_, '_> {
         Ok(())
     }
 
+    #[inline]
     fn key_wire(&mut self, k: WireSpan<'src>) -> Result<()> {
         let span = self.materialize_wire(k);
         self.accept_key(span, Some(k.bytes), k.offset as usize)
@@ -371,10 +424,12 @@ impl<'src> ValueSink<'src> for DocBuilder<'_, '_> {
         self.accept_key(span, None, off)
     }
 
+    #[inline]
     fn end_map(&mut self, off: usize) -> Result<()> {
         self.pop_open(|k| matches!(k, ContainerKind::Map(_)), off)
     }
 
+    #[inline]
     fn begin_seq(&mut self, _len_hint: Option<usize>, off: usize) -> Result<()> {
         self.flush_pending_elem(off)?;
         if self.stack.len() >= self.max_depth {
@@ -392,6 +447,7 @@ impl<'src> ValueSink<'src> for DocBuilder<'_, '_> {
         Ok(())
     }
 
+    #[inline]
     fn end_seq(&mut self, off: usize) -> Result<()> {
         self.pop_open(|k| k == ContainerKind::Seq, off)
     }

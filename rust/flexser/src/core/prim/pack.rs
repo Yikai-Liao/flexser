@@ -4,7 +4,7 @@
 
 /// Byte order for fixed-width multi-byte integer conversion.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(in crate::core) enum Endian {
+pub enum Endian {
     /// Little-endian byte order.
     Little,
     /// Network / big-endian byte order.

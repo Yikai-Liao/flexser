@@ -39,12 +39,11 @@ model = [
   "rust/flexser/src/core/error.rs",
   "rust/flexser/src/core/model/**/*.rs",
 ]
+wire = ["rust/flexser/src/core/wire/**/*.rs"]
 simd_and_engines = [
   "rust/flexser/src/core/brace_engine.rs",
   "rust/flexser/src/core/line_engine.rs",
   "rust/flexser/src/core/markup_engine.rs",
-  "rust/flexser/src/core/tabular_engine.rs",
-  "rust/flexser/src/core/tlv_engine.rs",
   "rust/flexser/src/core/toml_engine.rs",
   "rust/flexser/src/core/yaml_engine.rs",
 ]
@@ -60,12 +59,11 @@ model = [
   "rust/flexser/src/core/error.rs",
   "rust/flexser/src/core/model/**/*.rs",
 ]
+wire = ["rust/flexser/src/core/wire/**/*.rs"]
 simd_and_engines = [
   "rust/flexser/src/core/brace_engine.rs",
   "rust/flexser/src/core/line_engine.rs",
   "rust/flexser/src/core/markup_engine.rs",
-  "rust/flexser/src/core/tabular_engine.rs",
-  "rust/flexser/src/core/tlv_engine.rs",
   "rust/flexser/src/core/toml_engine.rs",
   "rust/flexser/src/core/yaml_engine.rs",
 ]
@@ -108,12 +106,21 @@ name = "strict-rust-simd-containment"
 files = [
   "rust/flexser/src/core/*.rs",
   "rust/flexser/src/core/model/**/*.rs",
+  "rust/flexser/src/core/wire/**/*.rs",
   "rust/flexser/src/formats/**/*.rs",
   "rust/flexser/src/lib.rs",
   "rust/flexser/src/arrow_ffi.rs",
 ]
 forbid_patterns = ["fearless_simd", "core::arch", "std::arch"]
 reason = "Zero SIMD or arch intrinsic leakage outside Stratum 1 (rust/flexser/src/core/prim/)."
+
+[[boundaries]]
+name = "core-wire-zero-format-identity"
+files = ["rust/flexser/src/core/wire/**/*.rs"]
+forbid_patterns = [
+  "\\b([Bb]encode|[Mm]sg[Pp]ack|[Mm]essage[Pp]ack|[Cc][Ss][Vv]|[Jj][Ss][Oo][Nn]5?|[Hh]json|[Nn]djson|[Tt][Oo][Mm][Ll]|[Yy][Aa][Mm][Ll]|[Xx][Mm][Ll]|[Ii][Nn][Ii]|[Dd]otenv|[Gg]itconfig|[Dd]eb822|[Aa]rrow)\\b",
+]
+reason = "Stratum 3 (core::wire) must remain 100% format-blind; format-specific grammars belong exclusively in formats/."
 
 [[boundaries]]
 name = "flexser-sole-dependency"
@@ -155,6 +162,13 @@ forbid_patterns = ["/opt/homebrew", "/Users/", "/home/"]
 reason = "Source code, conformance scripts, and CI workflows must remain host-path agnostic."
 
 [[directory_allowlists]]
+name = "core-rust-wire-allowlist"
+dir = "rust/flexser/src/core/wire"
+extensions = [".rs"]
+allow_files = ["mod.rs", "escape.rs", "scan.rs", "read.rs", "write.rs"]
+reason = "Keep Stratum 3 (core::wire) bounded to mod.rs, escape.rs, scan.rs, read.rs, and write.rs without single-format engine sprawl."
+
+[[directory_allowlists]]
 name = "formats-rust-toml-allowlist"
 dir = "rust/flexser/src/formats/toml"
 extensions = [".rs"]
@@ -174,6 +188,12 @@ dir = "rust/flexser/src/formats/yaml"
 extensions = [".rs"]
 allow_files = ["mod.rs", "block.rs", "scalar.rs", "emit.rs"]
 reason = "Keep YAML 1.2 Core Schema grammar split into bounded role modules outside core/."
+
+[[max_loc]]
+name = "rust-core-wire-bounded"
+files = ["rust/flexser/src/core/wire/**/*.rs"]
+max_lines = 450
+reason = "Keep each Stratum 3 core::wire module <= 450 production SLOC under Proposal 0001."
 
 [[max_loc]]
 name = "rust-regular-format-bindings-concise"
