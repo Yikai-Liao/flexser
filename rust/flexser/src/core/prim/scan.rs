@@ -8,16 +8,16 @@ use fearless_simd::{Level, Simd, dispatch, u8x16};
 
 /// Immutable 256-bit set over all byte values `0x00..=0xFF` supporting `const` Boolean algebra.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(in crate::core) struct ByteSet([u64; 4]);
+pub struct ByteSet([u64; 4]);
 
 impl ByteSet {
     /// Empty byte set containing no bytes.
-    pub(in crate::core) const EMPTY: Self = Self([0; 4]);
+    pub const EMPTY: Self = Self([0; 4]);
 
     /// Singleton set `{b}`.
     #[inline]
     #[must_use]
-    pub(in crate::core) const fn byte(b: u8) -> Self {
+    pub const fn byte(b: u8) -> Self {
         let mut w = [0_u64; 4];
         w[(b >> 6) as usize] = 1_u64 << (b & 63);
         Self(w)
@@ -26,13 +26,13 @@ impl ByteSet {
     /// Two-element set `{a, b}`.
     #[inline]
     #[must_use]
-    pub(in crate::core) const fn two(a: u8, b: u8) -> Self {
+    pub const fn two(a: u8, b: u8) -> Self {
         Self::byte(a).union(Self::byte(b))
     }
 
     /// Inclusive byte range `[lo..=hi]` (empty if `lo > hi`).
     #[must_use]
-    pub(in crate::core) const fn range(lo: u8, hi: u8) -> Self {
+    pub const fn range(lo: u8, hi: u8) -> Self {
         if lo > hi {
             return Self::EMPTY;
         }
@@ -47,7 +47,7 @@ impl ByteSet {
 
     /// Set constructed from an arbitrary byte slice at `const` or runtime.
     #[must_use]
-    pub(in crate::core) const fn from_bytes(bytes: &[u8]) -> Self {
+    pub const fn from_bytes(bytes: &[u8]) -> Self {
         let mut w = [0_u64; 4];
         let mut i = 0;
         while i < bytes.len() {
@@ -61,7 +61,7 @@ impl ByteSet {
     /// Set union `self | other`.
     #[inline]
     #[must_use]
-    pub(in crate::core) const fn union(self, other: Self) -> Self {
+    pub const fn union(self, other: Self) -> Self {
         Self([
             self.0[0] | other.0[0],
             self.0[1] | other.0[1],
@@ -71,23 +71,16 @@ impl ByteSet {
     }
 
     /// Set complement over `0x00..=0xFF`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Stratum 1 ByteSet Boolean complement consumed by core::wire ByteSet algebra in Proposal 0001"
-        )
-    )]
     #[inline]
     #[must_use]
-    pub(in crate::core) const fn invert(self) -> Self {
+    pub const fn invert(self) -> Self {
         Self([!self.0[0], !self.0[1], !self.0[2], !self.0[3]])
     }
 
     /// Tests whether `b` is a member of `self` in `O(1)`.
     #[inline(always)]
     #[must_use]
-    pub(in crate::core) const fn contains(&self, b: u8) -> bool {
+    pub const fn contains(&self, b: u8) -> bool {
         ((self.0[(b >> 6) as usize] >> (b & 63)) & 1) != 0
     }
 

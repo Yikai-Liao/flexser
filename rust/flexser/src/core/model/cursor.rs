@@ -70,8 +70,10 @@ pub enum WalkEvent<'c> {
     },
     /// Key header preceding the `index`-th map entry's value events.
     MapKey {
-        /// Entry key UTF-8 slice.
+        /// Entry key UTF-8 slice (`""` when `raw_key` contains non-UTF-8 binary bytes).
         key: &'c str,
+        /// Lossless raw entry key bytes (preserves non-UTF-8 binary dictionary keys).
+        raw_key: &'c [u8],
         /// Zero-based entry index within the enclosing map.
         index: usize,
     },
@@ -253,6 +255,20 @@ impl<'c> DocCursor<'c> {
                         WalkOrder::LexBytes => {
                             self.order_scratch[base..]
                                 .sort_by(|&a, &b| doc.key_bytes(a).cmp(doc.key_bytes(b)));
+                            let mut write = base;
+                            for read in base..self.order_scratch.len() {
+                                let idx_r = self.order_scratch[read];
+                                if write > base
+                                    && doc.key_bytes(self.order_scratch[write - 1])
+                                        == doc.key_bytes(idx_r)
+                                {
+                                    self.order_scratch[write - 1] = idx_r;
+                                } else {
+                                    self.order_scratch[write] = idx_r;
+                                    write += 1;
+                                }
+                            }
+                            self.order_scratch.truncate(write);
                         }
                         WalkOrder::ScalarsBeforeTables => {
                             self.order_scratch[base..]
@@ -363,8 +379,13 @@ impl<'c> ValueCursor<'c> for DocCursor<'c> {
                     *slot_idx = index + 1;
                 }
                 let key = self.doc.node_at(idx).key();
+                let raw_key = self.doc.key_bytes(idx);
                 self.frames.push(Frame::EmitNode(idx));
-                Some(WalkEvent::MapKey { key, index })
+                Some(WalkEvent::MapKey {
+                    key,
+                    raw_key,
+                    index,
+                })
             }
             Frame::OrderedMap { base, pos, limit } => {
                 if pos >= limit {
@@ -377,9 +398,11 @@ impl<'c> ValueCursor<'c> for DocCursor<'c> {
                     *slot_pos = pos + 1;
                 }
                 let key = self.doc.node_at(idx).key();
+                let raw_key = self.doc.key_bytes(idx);
                 self.frames.push(Frame::EmitNode(idx));
                 Some(WalkEvent::MapKey {
                     key,
+                    raw_key,
                     index: pos - base,
                 })
             }
@@ -413,7 +436,11 @@ impl<'c> ValueCursor<'c> for DocCursor<'c> {
             }
             Frame::ProjectElemKey { tag } => {
                 self.frames.pop();
-                Some(WalkEvent::MapKey { key: tag, index: 0 })
+                Some(WalkEvent::MapKey {
+                    key: tag,
+                    raw_key: tag.as_bytes(),
+                    index: 0,
+                })
             }
             Frame::ProjectElemBeginSeq { cur, end } => {
                 self.frames.pop();
